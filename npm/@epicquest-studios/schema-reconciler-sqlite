@@ -55,15 +55,15 @@
       "sideEffects": false,
       "dist": {
         "tarball": "https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-sqlite-0.11.0.tgz",
-        "integrity": "sha512-tVMThSnlLbls4iBLXsDFSxByHq/CdVvh9HqJRC9egQ3OfPOhiMCZRjJ1NKqndLthrFU/oQ7hrOIcTeQ23sLDEg==",
-        "shasum": "29b1bbf27b870ecd871da6c92d1c47b3879e7ba8",
-        "unpackedSize": 85399
+        "integrity": "sha512-bbL3U+MTCl6v8FMntmCsG3F3a3YOPsKfJO7z22AeC0TzV2+M9uCXYI54GL579oWvOVvTzkXcolgPKTvKX0iZOw==",
+        "shasum": "01fac4f8ae605ea70841ca8d8487e395808f4f66",
+        "unpackedSize": 89268
       }
     }
   },
   "time": {
     "created": "2026-12-01T15:04:31.345Z",
-    "modified": "2026-12-01T15:04:31.345Z",
-    "0.11.0": "2026-12-01T15:04:31.345Z"
+    "modified": "2026-12-01T16:03:05.331Z",
+    "0.11.0": "2026-12-01T16:03:05.331Z"
   }
 }
