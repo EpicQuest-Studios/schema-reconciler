@@ -66,6 +66,9 @@ type Hooks struct {
 	// ColumnAlterSupported is whether the dialect renders safe
 	// in-place column alterations (C-33).
 	ColumnAlterSupported func() bool
+	// ColumnDefaultRebuildDestructive reports that default drift uses a
+	// generalized DESTRUCTIVE table rebuild (C-33).
+	ColumnDefaultRebuildDestructive func() bool
 	// IdentityColumnDdl is DDL for an identity-style column (C-32).
 	IdentityColumnDdl func() string
 	// SerialColumnDdl is DDL for a serial-style column (C-32).
@@ -386,6 +389,17 @@ func (s *suite) reconcilePolicy(script string,
 	return s.mustReconcile(s.reconciler(script, policy))
 }
 
+func (s *suite) reconcileConstraintChange(script string) core.ReconcileReport {
+	if s.h.AtomicConstraintRebuild == nil || !s.h.AtomicConstraintRebuild() {
+		return s.reconcile(script)
+	}
+	s.rejects(core.ErrPolicyViolation, func() error {
+		_, err := s.reconciler(script, core.DefaultPolicy()).Reconcile(s.ctx)
+		return err
+	})
+	return s.reconcilePolicy(script, core.DefaultPolicy().WithDestructive(core.DecisionApply))
+}
+
 // rejects — run must fail with an error matching sentinel; returns the
 // error for message checks.
 func (s *suite) rejects(sentinel error, run func() error) error {
@@ -630,7 +644,7 @@ func c06(s *suite) {
 	s.reconcile(script)
 	s.execute("ALTER TABLE " + s.qualified("users") +
 		" DROP CONSTRAINT users_name_uk")
-	report := s.reconcile(script)
+	report := s.reconcileConstraintChange(script)
 	if report.Outcome != core.OutcomeReconciled {
 		t.Fatalf("outcome = %v", report.Outcome)
 	}
@@ -651,7 +665,7 @@ func c07(s *suite) {
 		" DROP CONSTRAINT users_uk")
 	s.execute("ALTER TABLE " + s.qualified("users") +
 		" ADD CONSTRAINT users_uk UNIQUE (id)")
-	report := s.reconcile(script)
+	report := s.reconcileConstraintChange(script)
 	if report.Outcome != core.OutcomeReconciled {
 		t.Fatalf("outcome = %v", report.Outcome)
 	}
@@ -685,7 +699,7 @@ CREATE TABLE plans (id bigint PRIMARY KEY, owner bigint,
 	s.reconcile(script)
 	s.execute("ALTER TABLE " + s.qualified("plans") +
 		" DROP CONSTRAINT plans_owner_fk")
-	report := s.reconcile(script)
+	report := s.reconcileConstraintChange(script)
 	if report.Outcome != core.OutcomeReconciled {
 		t.Fatalf("outcome = %v", report.Outcome)
 	}
@@ -1269,25 +1283,39 @@ func c33(s *suite) {
 		" note text DEFAULT 'a', req text NOT NULL)")
 	s.execute("INSERT INTO " + s.qualified("t") +
 		" VALUES (1, NULL, 'x'), (2, 'y', 'z')")
-	// both safe directions apply in place
-	report := s.reconcile("CREATE TABLE t (id bigint," +
-		" note text DEFAULT 'b', req text)")
+	destructiveDefault := s.h.ColumnDefaultRebuildDestructive != nil && s.h.ColumnDefaultRebuildDestructive()
+	widened := "CREATE TABLE t (id bigint," +
+		" note text DEFAULT 'b', req text)"
+	policy := core.DefaultPolicy()
+	if destructiveDefault {
+		s.rejects(core.ErrPolicyViolation, func() error {
+			_, err := s.reconciler(widened, core.DefaultPolicy()).Reconcile(s.ctx)
+			return err
+		})
+		policy = policy.WithDestructive(core.DecisionApply)
+	}
+	report := s.reconcilePolicy(widened, policy)
 	if report.Outcome != core.OutcomeReconciled {
 		t.Fatalf("outcome = %v", report.Outcome)
 	}
-	for _, col := range []model.ObjectId{columnID("t", "note"), columnID("t", "req")} {
-		found := false
-		for _, c := range report.Applied {
-			if c.Target == col && c.Action == model.ChangeAlter {
-				found = true
+	if destructiveDefault {
+		s.anyChange(report.Applied, func(c model.PlannedChange) bool {
+			return c.Action == model.ChangeAlter && c.Safety == model.SafetyDestructive
+		}, "expected DESTRUCTIVE table rebuild")
+	} else {
+		for _, col := range []model.ObjectId{columnID("t", "note"), columnID("t", "req")} {
+			found := false
+			for _, c := range report.Applied {
+				if c.Target == col && c.Action == model.ChangeAlter {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("expected an applied ALTER for %s: %v", col, report.Applied)
 			}
 		}
-		if !found {
-			t.Errorf("expected an applied ALTER for %s: %v", col, report.Applied)
-		}
 	}
-	if got := s.reconcile("CREATE TABLE t (id bigint," +
-		" note text DEFAULT 'b', req text)").Outcome; got != core.OutcomeUpToDate {
+	if got := s.reconcilePolicy(widened, policy).Outcome; got != core.OutcomeUpToDate {
 		t.Errorf("re-run = %v", got)
 	}
 	// SET NOT NULL fails on the NULL row — DESTRUCTIVE stays manual

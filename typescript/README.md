@@ -11,6 +11,7 @@ engine works.
 |---|---|
 | `@epicquest-studios/schema-reconciler-core` | API, SPI, core algorithm (Promise-based; see [BINDING.md](BINDING.md)) |
 | `@epicquest-studios/schema-reconciler-postgresql` | PostgreSQL dialect |
+| `@epicquest-studios/schema-reconciler-sqlite` | SQLite 3.37+ dialect and `node:sqlite` adapter |
 | `@epicquest-studios/schema-reconciler-tck` | Dialect conformance suite (`node:test`) |
 
 Zero runtime dependencies. Packages publish compiled ESM (`dist/*.js`)
@@ -30,6 +31,8 @@ same mechanism as the Maven repository. Point your project at it:
 
 ```bash
 npm install @epicquest-studios/schema-reconciler-postgresql@0.11.0   # brings -core transitively
+# or, for SQLite:
+npm install @epicquest-studios/schema-reconciler-sqlite@0.11.0
 ```
 
 Implementing a dialect for another database? Depend on
@@ -46,10 +49,13 @@ into a checkout of the `gh-pages` branch:
 
 ```bash
 npm run build
-node scripts/publish-pages.ts --pages <checkout-of-gh-pages>
+node scripts/publish-pages.ts --pages <checkout-of-gh-pages> [--override]
 # then commit + push gh-pages — removal works the same as Maven:
 # git rm the packument/tarball and push
 ```
+
+`--override` (alias `--force`) replaces an already-published version in
+place; omit it for normal immutable version publishing.
 
 The layout it writes: `npm/tarballs/*.tgz`, plus each packument twice —
 `npm/@epicquest-studios/<name>` and `npm/@epicquest-studios%2f<name>` —
@@ -57,6 +63,8 @@ because whether `%2f` decodes to a path segment depends on the CDN.
 It also creates `.nojekyll` so Pages serves files raw.
 
 ## Usage
+
+### PostgreSQL
 
 ```ts
 import { SchemaReconciler, DesiredState } from "@epicquest-studios/schema-reconciler-core";
@@ -74,6 +82,34 @@ console.log(`schema svc: ${report.applied.length} applied, `
         + `${report.reported.length} reported, `
         + `${report.unexpected.length} unexpected`);
 ```
+
+### SQLite
+
+SQLite uses the package's ready `node:sqlite` adapter. SQLite's default
+target namespace is the `main` database schema; it is passed explicitly —
+the builder itself has no namespace default:
+
+```ts
+import { SchemaReconciler, DesiredState } from "@epicquest-studios/schema-reconciler-core";
+import { SqliteDataSource, SqliteDialect } from "@epicquest-studios/schema-reconciler-sqlite";
+
+const sqliteReconciler = SchemaReconciler.builder()
+        .dataSource(new SqliteDataSource("db/app.db"))
+        .namespace("main")
+        .desiredState(DesiredState.ofPath("db/schema.sql"))
+        .dialect(new SqliteDialect())
+        .build();
+
+await sqliteReconciler.reconcile();
+```
+
+`SqliteDialect` supports SQLite 3.37.0 and later and requires the exact
+engine version reported by `node:sqlite`. On SQLite 3.53.0 and later,
+supported `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named
+`CHECK` constraint additions/drops render in place; older supported
+engines use the generalized table rebuild of [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile).
+
+### Common operations
 
 Dry run for review:
 
@@ -96,14 +132,14 @@ const script = await dumper.dump();   // namespace-neutral desired-state script
 
 `dump()` reads the catalog under the namespace lock and renders it as a `${namespace}`-placeholder script in dependency order — feeding it back via `DesiredState.ofScript(script)` converges the same schema with an empty plan. Objects the dialect cannot express as DDL become `-- folded:` / `-- unsupported:` comment lines rather than being silently dropped.
 
-The connecting role can be least-privilege:
+For PostgreSQL, the connecting role can be least-privilege:
 
 ```sql
 GRANT USAGE, CREATE ON SCHEMA svc TO app_reconciler;
 GRANT CREATE ON DATABASE appdb TO app_reconciler;  -- scratch replay only; see SPEC.md A.4
 ```
 
-Environments that cannot grant `CREATE ON DATABASE` point `scratchDataSource` at a separate scratch database instead.
+PostgreSQL environments that cannot grant `CREATE ON DATABASE` point `scratchDataSource` at a separate scratch database instead.
 
 Objects managed by another tool can be left out of the reconcile entirely:
 
@@ -123,8 +159,11 @@ const scoped = SchemaReconciler.builder()
 The API is driver-agnostic: it works against the `SqlDataSource` /
 `SqlConnection` abstraction from `@epicquest-studios/schema-reconciler-core`, with the
 same transaction semantics JDBC exposes (`setAutoCommit` modeled as
-explicit `BEGIN`/`COMMIT`). A complete `pg` adapter is a few lines —
-see [packages/postgresql/README.md](packages/postgresql/README.md).
+explicit `BEGIN`/`COMMIT`). A complete PostgreSQL `pg` adapter is a few
+lines — see [packages/postgresql/README.md](packages/postgresql/README.md).
+For SQLite, `SqliteDataSource` and `SqliteConnection` are already provided
+by [packages/sqlite](packages/sqlite/README.md) over Node's built-in
+`node:sqlite` module, so no external driver or database service is needed.
 
 ## Build and test
 
@@ -149,8 +188,17 @@ RECONCILER_TEST_URL=postgresql://rcl:rcl@localhost:55999/rcl npm test
 
 (`RECONCILER_TEST_USER`/`RECONCILER_TEST_PASSWORD` override credentials separately.) The fixtures in [`../java/fixtures/`](../java/fixtures/) — deployment and the obfuscated schema corpus — are shared with the Java implementation; corpus-01 needs `pgvector/pgvector:pg*` for the `vector`/`pg_trgm` extension and skips otherwise.
 
+SQLite tests use embedded `node:sqlite` databases (in-memory plus temporary files), so they need no external service and do not read `RECONCILER_TEST_URL`. To run just that package after building:
+
+```bash
+npm run build
+npm test -w @epicquest-studios/schema-reconciler-sqlite
+```
+
+The root `npm test` command builds first and includes the SQLite suite.
+
 Each package carries its own README with package-level usage:
-[core](packages/core/README.md) · [postgresql](packages/postgresql/README.md) · [tck](packages/tck/README.md).
+[core](packages/core/README.md) · [postgresql](packages/postgresql/README.md) · [sqlite](packages/sqlite/README.md) · [tck](packages/tck/README.md).
 
 ## License
 

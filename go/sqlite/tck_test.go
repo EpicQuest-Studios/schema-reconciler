@@ -108,8 +108,12 @@ var createOrReplaceViewRE = regexp.MustCompile(`(?is)^\s*CREATE\s+OR\s+REPLACE\s
 func executeDDL(ctx context.Context, c spi.Conn, q string) error {
 	q = strings.TrimSpace(q)
 	if sl.IsConstraintMutation(q) {
-		ns := namespaceOfMutation(q)
-		return sl.ApplyConstraintMutation(ctx, c, ns, q)
+		mut, _ := sl.ParseConstraintMutation(q)
+		nativeCheck := mut.Add && strings.Contains(strings.ToUpper(mut.Definition), "CHECK") && sl.Alter353Runtime()
+		if !nativeCheck {
+			ns := namespaceOfMutation(q)
+			return sl.ApplyConstraintMutation(ctx, c, ns, q)
+		}
 	}
 	if dropTriggerRE.MatchString(q) {
 		name := dropTriggerRE.FindStringSubmatch(q)[1]
@@ -224,12 +228,13 @@ func TestSQLiteConformance(t *testing.T) {
 				Script:        "CREATE VIRTUAL TABLE unsupported_i USING fts5(x); CREATE VIEW dependent_v AS SELECT x FROM unsupported_i",
 				DependentName: "dependent_v"}
 		},
-		UnsupportedCategory:     func() string { return "virtual" },
-		UnsupportedCategories:   func() []string { return []string{"virtual", "shadow"} },
-		AtomicConstraintRebuild: func() bool { return true },
-		ColumnAlterSupported:    func() bool { return true },
-		SerialColumnDdl:         func() string { return "INTEGER PRIMARY KEY AUTOINCREMENT" },
-		ExecuteDdl:              executeDDL,
+		UnsupportedCategory:             func() string { return "virtual" },
+		UnsupportedCategories:           func() []string { return []string{"virtual", "shadow"} },
+		AtomicConstraintRebuild:         func() bool { return true },
+		ColumnDefaultRebuildDestructive: func() bool { return true },
+		ColumnAlterSupported:            func() bool { return true },
+		SerialColumnDdl:                 func() string { return "INTEGER PRIMARY KEY AUTOINCREMENT" },
+		ExecuteDdl:                      executeDDL,
 		TriggerScript: func() string {
 			return "CREATE TABLE users (id bigint, name text);\nCREATE TRIGGER users_bump BEFORE INSERT ON users BEGIN SELECT 1; END"
 		},

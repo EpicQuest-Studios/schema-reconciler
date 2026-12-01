@@ -7,7 +7,7 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 | Specification version | 0.11 |
 | Implementation version | v0.11.0 |
 | Module | `github.com/EpicQuest-Studios/schema-reconciler/go` |
-| Go baseline | Go 1.24 or later |
+| Go baseline | Go 1.26 or later |
 | Database access | `database/sql` through the SPI's `spi.DB`/`spi.Conn` abstraction |
 | Test runner | the standard `testing` package |
 
@@ -19,9 +19,10 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 | `github.com/EpicQuest-Studios/schema-reconciler/go/core/model` | `model` | Object ids/kinds, definitions, differences, snapshots, plans and JSON serialization |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/core/spi` | `spi` | Dialect SPI, connection abstraction and `database/sql` adapters |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/postgresql` | `postgresql` | PostgreSQL 14+ reference dialect |
+| `github.com/EpicQuest-Studios/schema-reconciler/go/sqlite` | `sqlite` | SQLite 3.37+ dialect and specialized `database/sql` adapters |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-67 conformance-suite runner |
 
-The core and dialect have zero non-standard runtime dependencies. `github.com/jackc/pgx/v5` is a test-only dependency used by the live PostgreSQL tests; applications may use any `database/sql` driver that satisfies the session semantics.
+The core and dialects have zero non-standard runtime dependencies. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are test-only dependencies used by the live PostgreSQL and SQLite tests; applications supply the `database/sql` driver appropriate to their database.
 
 ## Execution and error model
 
@@ -61,11 +62,21 @@ The carried data is idiomatic Go: `PolicyViolationError.Plan`, `StalePlanError.P
 
 ## Database abstraction and `database/sql`
 
-`spi.DB` is the Go analog of the abstract data source: `Conn(ctx)` returns one pinned `spi.Conn`. `spi.Conn` exposes statement execution/query methods, metadata, auto-commit state, commit/rollback and close. `spi.DatabaseMetadata` carries `DatabaseProductName` and `DatabaseMajorVersion`.
+`spi.DB` is the Go analog of the abstract data source: `Conn(ctx)` returns one pinned `spi.Conn`. `spi.Conn` exposes statement execution/query methods, metadata, auto-commit state, commit/rollback and close. `spi.DatabaseMetadata` carries `DatabaseProductName`, `DatabaseMajorVersion`, `DatabaseMinorVersion`, `DatabasePatchVersion` and `SQLiteVersion`.
 
 `spi.NewDB(*sql.DB, probe)` adapts a standard `database/sql` pool; each run pins one `*sql.Conn`. `spi.NewConn(*sql.Conn, probe)` adapts an already pinned session. The adapter implements the specification's JDBC-like auto-commit semantics by lazily opening a `*sql.Tx` when auto-commit is disabled, routing statements through it, and ending it on commit/rollback. `postgresql.MetadataProbe` is the PostgreSQL metadata probe.
 
 A separate scratch database is configured with `Builder.ScratchDataSource`. The application supplies the driver; the core never imports one.
+
+## SQLite dialect and adapters
+
+The SQLite dialect is `sqlite.Dialect`, normally constructed with `sqlite.New()` (equivalent to `sqlite.Dialect{}`). It implements [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile), supports SQLite 3.37.0 and later, and uses SQLite's default `main` database schema as its normal target namespace (still passed explicitly to `Builder.Namespace`).
+
+`sqlite.NewDB(*sql.DB)` adapts a standard pool and `sqlite.NewConn(*sql.Conn)` adapts an already pinned session. Use these SQLite adapters rather than generic `spi.NewDB`/`spi.NewConn` when adapting `database/sql`: the generic adapter lazily opens a `*sql.Tx` before the first statement, while the dialect must be able to execute `BEGIN IMMEDIATE` for lock acquisition. The SQLite adapters implement the same JDBC-like transaction surface with explicit transaction statements and defer scratch-schema `DETACH` cleanup until commit or rollback.
+
+`sqlite.MetadataProbe` queries `SELECT sqlite_version()` and fills `spi.DatabaseMetadata`, including the exact `SQLiteVersion` required by `Dialect.Supports`. The provided adapters call it from `Conn.Metadata`; it is exported for custom adapters. The exact runtime version also gates SQLite 3.53.0 rendering of `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named `CHECK` constraint DDL; older supported versions use the generalized table rebuild.
+
+The `sqlite` package contains no SQLite driver import. Tests blank-import `modernc.org/sqlite` (driver name `"sqlite"`); applications may supply another SQLite `database/sql` driver that honours explicit transaction statements.
 
 ## API spelling
 
@@ -77,9 +88,9 @@ A separate scratch database is configured with `Builder.ScratchDataSource`. The 
 
 ## Dialect SPI and registration
 
-`spi.Dialect` contains the required operations. The specification's optional/default SPI operations are represented by small optional interfaces — `CoreVersioner`, `SessionNamespaceBinder`, `StatementTimeoutSetter`, `AccessChecker`, `RenameRenderer`, `StatementDumper`, `ChildrenCoverer` and `NameScoper` — with helper functions in `spi` applying the required fallback when an interface is absent. `spi.RenderOptions` carries `ConcurrentIndexes` and `RenamedParents`.
+`spi.Dialect` contains the required operations. The specification's optional/default SPI operations are represented by small optional interfaces — `CoreVersioner`, `SessionNamespaceBinder`, `StatementTimeoutSetter`, `AccessChecker`, `ActualRenderer`, `RenameRenderer`, `StatementDumper`, `ChildrenCoverer`, `NameScoper`, `CompoundCoverer` and `ChangeValidator` — with helper functions in `spi` applying the required fallback when an interface is absent. `spi.RenderOptions` carries `ConcurrentIndexes`, `RenamedParents` and `ApprovedDrops`.
 
-Go has no service-loader facility. Dialects are registered explicitly with `core.RegisterDialect` (the PostgreSQL dialect does so on package import) or supplied directly through `Builder.Dialect`. `core.RegisteredDialects` is the deterministic discovery candidate set; `core.UnregisterDialect` is available for tests. Selection semantics are unchanged: explicit first, otherwise the single candidate whose `Supports` accepts connection metadata.
+Go has no service-loader facility. Dialects are registered explicitly with `core.RegisterDialect` (both the PostgreSQL and SQLite dialects do so on package import) or supplied directly through `Builder.Dialect`. `core.RegisteredDialects` is the deterministic discovery candidate set; `core.UnregisterDialect` is available for tests. Selection semantics are unchanged: explicit first, otherwise the single candidate whose `Supports` accepts connection metadata.
 
 ## Lifecycle hooks and PostgreSQL support
 

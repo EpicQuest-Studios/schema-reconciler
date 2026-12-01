@@ -1,4 +1,5 @@
 import type { SqlConnection } from "@epicquest-studios/schema-reconciler-core";
+import { anchoredCreateSql } from "./SqliteCatalog.ts";
 import * as Sql from "./SqliteSql.ts";
 
 /**
@@ -17,6 +18,10 @@ export async function rebuildTableConstraint(connection: SqlConnection,
     if (original === undefined) {
         throw new Error("table " + table + " does not exist in " + namespace);
     }
+    const dependents = await connection.query<{ type: string; sql: string }>(
+            "SELECT type, sql FROM " + qn + ".sqlite_schema"
+            + " WHERE tbl_name = " + Sql.stringLiteral(table)
+            + " AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY rowid");
     const rewritten = mutateConstraint(original, dropConstraint, addConstraint);
     const temp = "__rcl_constraint_" + table;
     const createTemp = replaceTableName(rewritten,
@@ -28,6 +33,11 @@ export async function rebuildTableConstraint(connection: SqlConnection,
             + "; DROP TABLE " + qt
             + "; ALTER TABLE " + qn + "." + Sql.quoteIdentifier(temp)
             + " RENAME TO " + Sql.quoteIdentifier(table));
+    for (const dependent of dependents) {
+        const anchored = anchoredCreateSql(
+                Sql.normalizePreserveCase(dependent.sql, namespace));
+        await connection.execute(anchored.replaceAll("${namespace}", qn));
+    }
 }
 
 function mutateConstraint(createSql: string, dropName: string | undefined,

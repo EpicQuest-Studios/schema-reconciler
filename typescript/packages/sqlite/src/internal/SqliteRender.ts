@@ -1,8 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { ChangeAction, ChangeHazard, ChangeSafety, Definition, LockLevel,
-        ObjectId, ObjectIds, ObjectKind, PlannedChange, PlanningException }
+        ObjectId, ObjectIds, ObjectKind, ObjectSet, PlannedChange, PlanningException,
+        SchemaObject, SchemaSnapshot }
         from "@epicquest-studios/schema-reconciler-core";
-import type { Difference, RenderOptions, SchemaObject, SchemaSnapshot }
+import type { Difference, RenderOptions }
         from "@epicquest-studios/schema-reconciler-core";
 import * as Catalog from "./SqliteCatalog.ts";
 import * as Sql from "./SqliteSql.ts";
@@ -26,16 +27,16 @@ const ALTER_353 = VERSION[0]! > 3 || (VERSION[0] === 3 && VERSION[1]! >= 53);
 
 export function render(difference: Difference, desired: SchemaSnapshot,
         actual: SchemaSnapshot, targetNamespace: string,
-        _options?: RenderOptions): PlannedChange[] {
+        options?: RenderOptions): PlannedChange[] {
     const id = difference.id;
     const object = (difference.type === "UNEXPECTED" ? actual : desired).objects.get(id);
     if (object === undefined) {
         throw new PlanningException("difference " + id + " is not renderable");
     }
     switch (difference.type) {
-        case "MISSING": return missing(id, object, desired, actual, targetNamespace);
-        case "DRIFTED": return drifted(id, object, difference, desired, actual, targetNamespace);
-        case "UNEXPECTED": return unexpected(id, object, desired, actual, targetNamespace);
+        case "MISSING": return missing(id, object, desired, actual, targetNamespace, options);
+        case "DRIFTED": return drifted(id, object, difference, desired, actual, targetNamespace, options);
+        case "UNEXPECTED": return unexpected(id, object, desired, actual, targetNamespace, options);
         default:
             throw new PlanningException("difference " + id + " of type "
                     + difference.type + " is not renderable");
@@ -43,7 +44,7 @@ export function render(difference: Difference, desired: SchemaSnapshot,
 }
 
 function missing(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
-        actual: SchemaSnapshot, ns: string): PlannedChange[] {
+        actual: SchemaSnapshot, ns: string, options?: RenderOptions): PlannedChange[] {
     switch (id.kind) {
         case ObjectKind.TABLE:
             return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
@@ -63,13 +64,11 @@ function missing(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
                         [bind(addConstraint(id, want), ns)], want.definition,
                         "missing " + id, false, VALIDATES)];
             }
-            return [rebuild(id, want, desired, actual, ns, "missing " + id,
-                    ChangeSafety.ADDITIVE)];
+            return [rebuild(id, want, desired, actual, ns, "missing " + id, options)];
         case ObjectKind.PRIMARY_KEY:
         case ObjectKind.UNIQUE:
         case ObjectKind.FOREIGN_KEY:
-            return [rebuild(id, want, desired, actual, ns, "missing " + id,
-                    ChangeSafety.ADDITIVE)];
+            return [rebuild(id, want, desired, actual, ns, "missing " + id, options)];
         default:
             return [manual(id, "missing " + id + " requires a manual change")];
     }
@@ -98,16 +97,17 @@ function missingColumn(id: ObjectId, want: SchemaObject, ns: string): PlannedCha
 }
 
 function drifted(id: ObjectId, want: SchemaObject, difference: Difference,
-        desired: SchemaSnapshot, actual: SchemaSnapshot, ns: string): PlannedChange[] {
+        desired: SchemaSnapshot, actual: SchemaSnapshot, ns: string,
+        options?: RenderOptions): PlannedChange[] {
     switch (id.kind) {
         case ObjectKind.INDEX:
         case ObjectKind.VIEW:
         case ObjectKind.TRIGGER:
             return recreate(id, want, ns, "drifted " + id);
         case ObjectKind.TABLE:
-            return [rebuild(id, want, desired, actual, ns, "drifted " + id)];
+            return [rebuild(id, want, desired, actual, ns, "drifted " + id, options)];
         case ObjectKind.COLUMN:
-            return driftedColumn(id, want, difference, desired, actual, ns);
+            return driftedColumn(id, want, difference, desired, actual, ns, options);
         case ObjectKind.CHECK:
             if (ALTER_353) {
                 return [
@@ -118,19 +118,19 @@ function drifted(id: ObjectId, want: SchemaObject, difference: Difference,
                             [bind(addConstraint(id, want), ns)], want.definition,
                             "drifted " + id, false, VALIDATES)];
             }
-            return [rebuild(id, want, desired, actual, ns, "drifted " + id)];
+            return [rebuild(id, want, desired, actual, ns, "drifted " + id, options)];
         case ObjectKind.PRIMARY_KEY:
         case ObjectKind.UNIQUE:
         case ObjectKind.FOREIGN_KEY:
-            return [rebuild(id, want, desired, actual, ns, "drifted " + id,
-                    ChangeSafety.REBUILD)];
+            return [rebuild(id, want, desired, actual, ns, "drifted " + id, options)];
         default:
             return [manual(id, "drifted " + id + " requires a manual change")];
     }
 }
 
 function driftedColumn(id: ObjectId, want: SchemaObject, difference: Difference,
-        desired: SchemaSnapshot, actual: SchemaSnapshot, ns: string): PlannedChange[] {
+        desired: SchemaSnapshot, actual: SchemaSnapshot, ns: string,
+        options?: RenderOptions): PlannedChange[] {
     const wf = fieldsOf(want.definition.canonical);
     const af = fieldsOf(difference.actual?.canonical ?? "");
     const keys = new Set([...wf.keys(), ...af.keys()]);
@@ -147,35 +147,39 @@ function driftedColumn(id: ObjectId, want: SchemaObject, difference: Difference,
                 "drifted " + id + (set ? " (SET NOT NULL validates existing rows)" : ""),
                 false, set ? VALIDATES : LOCK)];
     }
-    const semanticSafe = changed.every(k => k === "default"
-            || (k === "notnull" && wf.get(k) === "false"));
-    return [rebuild(id, want, desired, actual, ns, "drifted " + id,
-            semanticSafe ? ChangeSafety.REBUILD : ChangeSafety.DESTRUCTIVE)];
+    return [rebuild(id, want, desired, actual, ns, "drifted " + id, options)];
 }
 
 function unexpected(id: ObjectId, have: SchemaObject, desired: SchemaSnapshot,
-        actual: SchemaSnapshot, ns: string): PlannedChange[] {
+        actual: SchemaSnapshot, ns: string, options?: RenderOptions): PlannedChange[] {
+    const parent = options?.renamedParents?.get(id.parent ?? "") ?? id.parent;
     const safety = DESTRUCTIVE_PRUNE.has(id.kind)
             ? ChangeSafety.DESTRUCTIVE : ChangeSafety.REBUILD;
     const reason = "unexpected " + id;
     if (id.kind === ObjectKind.COLUMN) {
         return [new PlannedChange(0, id, ChangeAction.DROP, safety,
-                [bind("ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(id.parent!)
+                [bind("ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(parent!)
                         + " DROP COLUMN " + Sql.quoteIdentifier(id.name), ns)],
                 undefined, reason, false, LOCK)];
     }
     if (id.kind === ObjectKind.CHECK && ALTER_353) {
         return [new PlannedChange(0, id, ChangeAction.DROP, safety,
-                [bind(dropConstraint(id), ns)], undefined, reason, false, LOCK)];
+                [bind(dropConstraint(new ObjectId(id.kind, id.name, parent)), ns)],
+                undefined, reason, false, LOCK)];
     }
     if (id.kind === ObjectKind.PRIMARY_KEY || id.kind === ObjectKind.UNIQUE
             || id.kind === ObjectKind.FOREIGN_KEY || id.kind === ObjectKind.CHECK) {
         // Desired still contains the table without this constraint; the rebuild removes it.
-        const tableId = new ObjectId(ObjectKind.TABLE, id.parent!);
+        const tableId = new ObjectId(ObjectKind.TABLE, parent!);
         const tableWant = desired.objects.get(tableId);
         if (tableWant !== undefined) {
-            return [new PlannedChange(0, id, ChangeAction.DROP, safety,
-                    rebuildStatements(id.parent!, desired, actual, ns), undefined,
+            const renamed = parent !== id.parent && id.parent !== undefined;
+            const rebuildActual = renamed
+                    ? snapshotWithRenamedTable(actual, id.parent!, parent!) : actual;
+            const rebuildOptions = renamed
+                    ? optionsForRenamedTable(options, id.parent!, parent!, id) : options;
+            return [new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
+                    rebuildStatements(parent!, desired, rebuildActual, ns, rebuildOptions), undefined,
                     reason, false, LOCK)];
         }
     }
@@ -198,22 +202,24 @@ function recreate(id: ObjectId, want: SchemaObject, ns: string,
 
 function rebuild(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
         actual: SchemaSnapshot, ns: string, reason: string,
-        safety: ChangeSafety = ChangeSafety.DESTRUCTIVE): PlannedChange {
+        options?: RenderOptions): PlannedChange {
     const table = id.kind === ObjectKind.TABLE ? id.name : id.parent!;
-    return change(id, ChangeAction.ALTER, safety,
-            rebuildStatements(table, desired, actual, ns), want.definition,
-            reason + " (12-step table rebuild)", false, LOCK);
+    return change(id, ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE,
+            rebuildStatements(table, desired, actual, ns, options), want.definition,
+            reason + " (atomic table rebuild)", false, LOCK);
 }
 
 /** SQLite's documented safe ordering: create replacement, copy, drop old, rename replacement. */
 function rebuildStatements(table: string, desired: SchemaSnapshot,
-        actual: SchemaSnapshot, ns: string): string[] {
+        actual: SchemaSnapshot, ns: string, options?: RenderOptions): string[] {
     const desiredTable = desired.objects.get(new ObjectId(ObjectKind.TABLE, table));
     const actualTable = actual.objects.get(new ObjectId(ObjectKind.TABLE, table));
     if (desiredTable === undefined || actualTable === undefined) {
         throw new PlanningException("table " + table + " cannot be rebuilt: "
                 + "its desired or actual definition is missing");
     }
+    enforceUnexpectedDependents(table, desired, actual, options);
+
     const temp = "__rcl_new_" + table;
     const desiredSql = desiredTable.attributes.get(Catalog.TABLE_SQL)!;
     const ts = Sql.tokens(desiredSql);
@@ -235,23 +241,23 @@ function rebuildStatements(table: string, desired: SchemaSnapshot,
                 + " (" + cols + ") SELECT " + cols
                 + " FROM " + TOKEN + "." + q(table));
     }
+    const recreation = recreationDependents(table, desired);
+    const views = recreation.filter(id => id.kind === ObjectKind.VIEW);
+    for (const view of [...views].reverse()) {
+        statements.push("DROP VIEW IF EXISTS " + TOKEN + "." + q(view.name));
+    }
     statements.push("DROP TABLE " + TOKEN + "." + q(table));
     statements.push("ALTER TABLE " + TOKEN + "." + q(temp)
             + " RENAME TO " + q(table));
 
-    const dependents = dependentViews(table, desired);
-    for (const view of [...dependents].reverse()) {
-        statements.push("DROP VIEW IF EXISTS " + TOKEN + "." + q(view.name));
-    }
-    for (const object of desired.objects.values()) {
-        if ((object.id.kind === ObjectKind.INDEX || object.id.kind === ObjectKind.TRIGGER)
-                && object.id.parent === table) {
-            statements.push(object.attributes.get(Catalog.CREATE_SQL)!);
+    for (const dependent of recreation) {
+        const object = desired.objects.get(dependent)!;
+        const create = object.attributes.get(Catalog.CREATE_SQL);
+        if (create === undefined) {
+            throw new PlanningException("dependent " + dependent
+                    + " of table " + table + " has no create statement");
         }
-    }
-    for (const view of dependents) {
-        const object = desired.objects.get(view)!;
-        statements.push(object.attributes.get(Catalog.CREATE_SQL)!);
+        statements.push(create);
     }
     statements.push("PRAGMA " + TOKEN + ".foreign_key_check(" + q(table) + ")");
     return statements.map(s => bind(s, ns));
@@ -276,45 +282,169 @@ function commonColumns(table: string, desired: SchemaSnapshot,
     return out;
 }
 
-/** Desired views transitively depending on table, in create-after-prerequisite order. */
-function dependentViews(table: string, desired: SchemaSnapshot): ObjectId[] {
+const TABLE_CONSTRAINTS: ReadonlySet<ObjectKind> = new Set([
+        ObjectKind.PRIMARY_KEY, ObjectKind.UNIQUE,
+        ObjectKind.FOREIGN_KEY, ObjectKind.CHECK]);
+
+/**
+ * Every object SQLite removes or can invalidate with the old table. Indexes,
+ * triggers and constraints disappear with DROP TABLE; lexically dependent
+ * views survive physically but their stored shape may no longer be valid.
+ */
+function actualRebuildDependents(table: string, actual: SchemaSnapshot): ObjectId[] {
+    const out = new ObjectSet();
+    for (const object of actual.objects.values()) {
+        if (object.id.parent === table
+                && (object.id.kind === ObjectKind.INDEX
+                        || object.id.kind === ObjectKind.TRIGGER
+                        || TABLE_CONSTRAINTS.has(object.id.kind))) {
+            out.add(object.id);
+        }
+    }
+    for (const object of actual.objects.values()) {
+        if (object.id.kind === ObjectKind.VIEW
+                && viewDependsOnTable(object.id, table, actual)) {
+            out.add(object.id);
+        }
+    }
+    return [...out].sort(ObjectIds.ORDER);
+}
+
+function enforceUnexpectedDependents(table: string, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, options?: RenderOptions): void {
+    const approved = new ObjectSet(options?.approvedDrops ?? []);
     const tableId = new ObjectId(ObjectKind.TABLE, table);
-    const memo = new Map<string, boolean>();
-    const depends = (id: ObjectId, seen: Set<string>): boolean => {
-        const key = id.toKey();
-        if (memo.has(key)) return memo.get(key)!;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        const obj = desired.objects.get(id);
-        const result = obj !== undefined && (obj.dependsOn.has(tableId)
-                || [...obj.dependsOn].some(d => depends(d, seen)));
-        memo.set(key, result);
-        return result;
-    };
-    const views = [...desired.objects.values()]
-            .filter(o => o.id.kind === ObjectKind.VIEW && depends(o.id, new Set()))
-            .map(o => o.id)
-            .sort(ObjectIds.ORDER);
-    // dependency-first topological order with ObjectId order as the tie-break
+    for (const dependent of actualRebuildDependents(table, actual)) {
+        if (desired.objects.has(dependent) || approved.has(dependent)) {
+            continue;
+        }
+        throw new PlanningException("unexpected dependent " + dependent
+                + " depends on " + tableId + " but is not part of the desired state");
+    }
+}
+
+/** Desired indexes/triggers plus affected views, in create-after-prerequisite order. */
+function recreationDependents(table: string, desired: SchemaSnapshot): ObjectId[] {
+    const ids = new ObjectSet();
+    for (const object of desired.objects.values()) {
+        if (object.id.parent === table
+                && (object.id.kind === ObjectKind.INDEX
+                        || object.id.kind === ObjectKind.TRIGGER)) {
+            ids.add(object.id);
+        }
+    }
+    for (const object of desired.objects.values()) {
+        if (object.id.kind === ObjectKind.VIEW
+                && viewDependsOnTable(object.id, table, desired)) {
+            ids.add(object.id);
+        }
+    }
+    return dependencyOrder([...ids], desired);
+}
+
+function viewDependsOnTable(view: ObjectId, table: string,
+        snapshot: SchemaSnapshot, memo: Map<string, boolean> = new Map(),
+        seen: Set<string> = new Set()): boolean {
+    const tableId = new ObjectId(ObjectKind.TABLE, table);
+    const keyOf = view.toKey();
+    const memoized = memo.get(keyOf);
+    if (memoized !== undefined) return memoized;
+    if (seen.has(keyOf)) return false;
+    seen.add(keyOf);
+    const object = snapshot.objects.get(view);
+    let result = false;
+    if (object !== undefined) {
+        result = object.dependsOn.has(tableId)
+                || [...object.dependsOn].some(dep => dep.kind === ObjectKind.VIEW
+                        && snapshot.objects.has(dep)
+                        && viewDependsOnTable(dep, table, snapshot, memo, seen));
+    }
+    seen.delete(keyOf);
+    memo.set(keyOf, result);
+    return result;
+}
+
+/** Topological order over the selected objects, with ObjectId order as the tie-break. */
+function dependencyOrder(ids: ObjectId[], snapshot: SchemaSnapshot): ObjectId[] {
+    const members = new ObjectSet(ids);
+    const emitted = new ObjectSet();
     const out: ObjectId[] = [];
-    const remaining = [...views];
+    const remaining = [...ids].sort(ObjectIds.ORDER);
     while (remaining.length > 0) {
         const before = remaining.length;
         for (let i = 0; i < remaining.length; i++) {
             const id = remaining[i]!;
-            const obj = desired.objects.get(id)!;
-            if ([...obj.dependsOn].every(d => d.kind !== ObjectKind.VIEW
-                    || !views.some(v => v.equals(d)) || out.some(v => v.equals(d)))) {
+            const object = snapshot.objects.get(id)!;
+            const blocked = [...object.dependsOn].some(dep => members.has(dep)
+                    && !emitted.has(dep));
+            if (!blocked) {
                 out.push(id);
+                emitted.add(id);
                 remaining.splice(i, 1);
                 break;
             }
         }
         if (remaining.length === before) {
-            throw new PlanningException("dependency cycle involving views of " + table);
+            throw new PlanningException("dependency cycle involving dependents of a table rebuild");
         }
     }
     return out;
+}
+
+/** Desired table internals and dependents recreated by one atomic table rebuild. */
+export function coveredByRebuild(change: PlannedChange, desired: SchemaSnapshot): Iterable<ObjectId> {
+    if (change.action !== ChangeAction.ALTER
+            || !change.statements.some(s => /^\s*PRAGMA\s+defer_foreign_keys\s*=\s*ON\b/i.test(s))) {
+        return [];
+    }
+    const table = change.target.kind === ObjectKind.TABLE
+            ? change.target.name : change.target.parent;
+    if (table === undefined) return [];
+    const out = new ObjectSet();
+    for (const object of desired.objects.values()) {
+        if (object.id.parent === table
+                && (object.id.kind === ObjectKind.COLUMN
+                        || TABLE_CONSTRAINTS.has(object.id.kind))) {
+            out.add(object.id);
+        }
+    }
+    for (const id of recreationDependents(table, desired)) {
+        out.add(id);
+    }
+    return [...out].sort(ObjectIds.ORDER);
+}
+
+
+function renameObjectId(id: ObjectId, from: string, to: string): ObjectId {
+    if (id.kind === ObjectKind.TABLE && id.name === from) {
+        return new ObjectId(ObjectKind.TABLE, to);
+    }
+    if (id.parent === from) {
+        return new ObjectId(id.kind, id.name, to);
+    }
+    return id;
+}
+
+function snapshotWithRenamedTable(actual: SchemaSnapshot,
+        from: string, to: string): SchemaSnapshot {
+    const objects: [ObjectId, SchemaObject][] = [];
+    for (const object of actual.objects.values()) {
+        const id = renameObjectId(object.id, from, to);
+        const deps = [...object.dependsOn].map(dep => renameObjectId(dep, from, to));
+        objects.push([id, new SchemaObject(id, object.definition, deps, object.attributes)]);
+    }
+    return SchemaSnapshot.of(objects);
+}
+
+function optionsForRenamedTable(options: RenderOptions | undefined,
+        from: string, to: string, self: ObjectId): RenderOptions {
+    const approved = new ObjectSet(options?.approvedDrops ?? []);
+    const mapped = new ObjectSet();
+    for (const id of approved) {
+        mapped.add(renameObjectId(id, from, to));
+    }
+    mapped.add(renameObjectId(self, from, to));
+    return { ...(options ?? {}), approvedDrops: [...mapped] };
 }
 
 function addConstraint(id: ObjectId, want: SchemaObject): string {
@@ -395,17 +525,18 @@ export function coveredChildren(created: Difference,
 }
 
 export function nameScopes(id: ObjectId): Iterable<string> {
+    const lower = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
     switch (id.kind) {
         case ObjectKind.TABLE:
         case ObjectKind.VIEW:
         case ObjectKind.INDEX:
-            return ["relation:" + id.name];
+            return ["relation:" + lower(id.name)];
         case ObjectKind.OTHER: {
             const colon = id.name.indexOf(":");
-            return ["relation:" + (colon < 0 ? id.name : id.name.substring(colon + 1))];
+            return ["relation:" + lower(colon < 0 ? id.name : id.name.substring(colon + 1))];
         }
         case ObjectKind.TRIGGER:
-            return ["trigger:" + id.name];
+            return ["trigger:" + lower(id.name)];
         case ObjectKind.PRIMARY_KEY:
         case ObjectKind.UNIQUE:
         case ObjectKind.FOREIGN_KEY:

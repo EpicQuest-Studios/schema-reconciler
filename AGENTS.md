@@ -5,8 +5,8 @@ Vendor-neutral, language-neutral, declarative, data-safe schema reconciler (spec
 ## Layout
 
 - `java/` — Maven aggregator (Java 25, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-67+, automatic module).
-- `typescript/` — npm workspaces (Node ≥ 22.18) implementing `@epicquest-studios/schema-reconciler-{core,postgresql,tck}` under `typescript/BINDING.md`. `pg` is a test-only devDep — runtime deps are zero.
-- `go/` — Go module `github.com/EpicQuest-Studios/schema-reconciler/go` (Go ≥ 1.24) implementing `core`, `core/model`, `core/spi`, `postgresql` and `tck` under `go/BINDING.md`. `pgx` is test-only — runtime deps are zero.
+- `typescript/` — npm workspaces (Node ≥ 22.18) implementing `@epicquest-studios/schema-reconciler-{core,postgresql,sqlite,tck}` under `typescript/BINDING.md`. `pg` is a PostgreSQL test-only devDep and SQLite uses built-in `node:sqlite` — third-party runtime deps are zero.
+- `go/` — Go module `github.com/EpicQuest-Studios/schema-reconciler/go` (Go ≥ 1.26) implementing `core`, `core/model`, `core/spi`, `postgresql`, `sqlite` and `tck` under `go/BINDING.md`. `pgx` and `modernc.org/sqlite` are test-only — runtime deps are zero; `go/sqlite` uses the standard-library `database/sql` surface with a caller-supplied driver.
 - `sql/postgresql/` — shared PostgreSQL catalog SQL queries loaded by Java (Maven resource), TypeScript (`dist/sql/postgresql`) and Go (`//go:embed` copy synced into `go/postgresql/internal/queries/sql/`).
 - `java/fixtures/` — shared `corpus/corpus-*.sql` + `deployment/schema.sql` read by all three test suites.
 - `SPEC.md` — single language-neutral normative contract; `java/BINDING.md`, `typescript/BINDING.md` and `go/BINDING.md` hold language-specific API mappings; `docs/adr/` holds architectural decision records.
@@ -22,6 +22,7 @@ RECONCILER_TEST_URL=postgresql://rcl:rcl@localhost:55999/rcl npm test
 
 - Core (`packages/core`): pure unit tests (`FakeDb`/`FakeDialect`), no DB required.
 - PostgreSQL (`packages/postgresql`): needs PostgreSQL 14+ (defaults to `localhost:55999`, skips if unreachable). `node --test --test-name-pattern "C-32"` filters.
+- SQLite (`packages/sqlite`): uses embedded `node:sqlite` databases, so no external database service is required. After `npm run build`, `npm test -w @epicquest-studios/schema-reconciler-sqlite` runs only that package; the root `npm test` already builds and includes it.
 
 ## Build & Test (Java)
 
@@ -44,12 +45,13 @@ go test ./...
 
 - Core: pure unit tests (fake DB/dialect), no DB required.
 - PostgreSQL: needs PostgreSQL 14+ (skips if unreachable). `RECONCILER_TEST_URL=postgres://rcl:rcl@localhost:55999/rcl?sslmode=disable go test ./...`.
+- SQLite (`go/sqlite`): runs through `database/sql` with `modernc.org/sqlite` imported only by tests, so no external database service is required; `go test ./...` includes it (`go test ./sqlite` for the package alone).
 
 ## Releases
 
 Published to `gh-pages` branch (`maven/`, `npm/` and `go/`):
 - Java: `mvn -f java/pom.xml -DskipTests deploy -DaltDeploymentRepository=pages::default::file:///<gh-pages>/maven`
-- TypeScript: `cd typescript && npm run build && node scripts/publish-pages.ts --pages <gh-pages>`
+- TypeScript: `cd typescript && npm run build && node scripts/publish-pages.ts --pages <gh-pages>`; the script publishes core, PostgreSQL, SQLite and TCK packages. Pass `--override` (alias `--force`) only when intentionally replacing an already-published version in place.
 - Go: `cd go && scripts/publish-pages.sh --pages <gh-pages> --version v<x.y.z>`
 - Versioning: the SPEC.md version sets the implementation version — `0.9.x` patch bumps for small spec changes, bump minor (`0.10.0`) for bigger spec changes (new API surface, newly modeled catalog state, new features).
 

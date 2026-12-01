@@ -21,8 +21,8 @@ What is missing is an embeddable library where the *desired state is declared on
 
 This repository contains two things:
 
-1. **A specification** ([SPEC.md](SPEC.md)) that defines a vendor-neutral reconciliation contract: an API for applications, a `Dialect` SPI implemented once per database product, the reconciliation algorithm shared by all dialects, a 67-scenario conformance suite (TCK) every dialect must pass, and a PostgreSQL profile. The specification exists so the same contract can be implemented for other relational databases and other languages.
-2. **Three implementations** of that specification: Java ([java/](java/)), TypeScript ([typescript/](typescript/)) and Go ([go/](go/)). Their language-specific API mappings are defined by the binding documents in each implementation directory.
+1. **A specification** ([SPEC.md](SPEC.md)) that defines a vendor-neutral reconciliation contract: an API for applications, a `Dialect` SPI implemented once per database product, the reconciliation algorithm shared by all dialects, a 67-scenario conformance suite (TCK) every dialect must pass, and the PostgreSQL reference and SQLite profiles. The specification exists so the same contract can be implemented for other relational databases and other languages.
+2. **Three implementations** of that specification: Java ([java/](java/)), TypeScript ([typescript/](typescript/)) and Go ([go/](go/)). Java currently ships the PostgreSQL dialect; TypeScript and Go ship PostgreSQL and SQLite dialects. Their language-specific API mappings are defined by the binding documents in each implementation directory.
 
 ## How it works
 
@@ -32,6 +32,15 @@ This repository contains two things:
 - **Never lose data by default.** Destructive changes are rejected unless opted in; unexpected objects are reported by default (opt-in `prune` drops them by data risk); explicit rename hints (`-- @reconciler rename` or `Builder.rename`) avoid destructive drop+create; optional `concurrentIndexes(true)` runs `CREATE`/`DROP INDEX CONCURRENTLY` post-commit; external dependents are detected before apply, not discovered as mid-apply errors.
 - **Converge and verify.** After applying, the catalog is re-read and every applied object is proven to match its desired definition; re-running on a converged schema reports `UP_TO_DATE`. `MultiNamespaceReconciler` coordinates multi-schema runs in order.
 
+## Dialect status
+
+| Database | Java | TypeScript | Go | Profile |
+|---|---|---|---|---|
+| PostgreSQL 14+ | `schema-reconciler-postgresql` | `@epicquest-studios/schema-reconciler-postgresql` | `github.com/EpicQuest-Studios/schema-reconciler/go/postgresql` | [SPEC.md Appendix A](SPEC.md#appendix-a-postgresql-profile--reference-implementation) |
+| SQLite 3.37+ | — | `@epicquest-studios/schema-reconciler-sqlite` (`node:sqlite`) | `github.com/EpicQuest-Studios/schema-reconciler/go/sqlite` (`database/sql`) | [SPEC.md Appendix D](SPEC.md#appendix-d-sqlite-profile) |
+
+SQLite's ordinary target namespace is `main` (passed explicitly as the reconciler namespace). TypeScript applications use `SqliteDataSource` with `new SqliteDialect()`; Go applications use `sqlite.New()` with the `sqlite.NewDB` or `sqlite.NewConn` session adapters. SQLite dialect support detection requires exact engine metadata and accepts SQLite 3.37.0 or later. On SQLite 3.53.0 and later, the TypeScript and Go dialects render supported `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named `CHECK` constraint additions/drops in place; older supported engines use the generalized, data-copying table rebuild described in Appendix D.
+
 ## Repository layout
 
 | Path | Contents |
@@ -40,13 +49,13 @@ This repository contains two things:
 | [docs/adr/](docs/adr/) | Architectural decision records |
 | [sql/postgresql/](sql/postgresql/) | Shared PostgreSQL catalog SQL queries loaded by all three implementations |
 | [java/](java/README.md) | Java reference implementation — core, PostgreSQL dialect, TCK |
-| [typescript/](typescript/README.md) | TypeScript implementation — same three packages on `node:test` |
-| [go/](go/README.md) | Go implementation — core, PostgreSQL dialect and `testing`-based TCK |
+| [typescript/](typescript/README.md) | TypeScript implementation — core, PostgreSQL and SQLite dialects, TCK on `node:test` |
+| [go/](go/README.md) | Go implementation — core, PostgreSQL and SQLite dialects, `testing`-based TCK |
 | [java/fixtures/](java/fixtures/) | Shared test fixtures (deployment + obfuscated schema corpus) |
 
 Language bindings are normative in [java/BINDING.md](java/BINDING.md), [typescript/BINDING.md](typescript/BINDING.md) and [go/BINDING.md](go/BINDING.md). Implementation usage and release mechanics are documented in [java/README.md](java/README.md), [typescript/README.md](typescript/README.md) and [go/README.md](go/README.md).
 
-See [SPEC.md](SPEC.md) for the full contract — including the PostgreSQL 14–19 feature-coverage matrix and the schema-corpus description in Appendix C.
+See [SPEC.md](SPEC.md) for the full contract — including the PostgreSQL reference profile in Appendix A, the SQLite profile in Appendix D, and the PostgreSQL 14–19 feature-coverage matrix and schema-corpus description in Appendix C.
 
 ## License
 

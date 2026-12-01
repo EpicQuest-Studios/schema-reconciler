@@ -112,6 +112,7 @@ export class PlanBuilder {
     private readonly pruneFilter: (id: ObjectId) => boolean;
     private readonly options: RenderOptions;
     private renamedParents: ReadonlyMap<string, string> = new Map();
+    private approvedDrops: ObjectSet = new ObjectSet();
 
     constructor(dialect: Dialect, targetNamespace: string,
                 actual: SchemaSnapshot, desired: SchemaSnapshot,
@@ -157,6 +158,10 @@ export class PlanBuilder {
             retireSet.add(id);
         }
         const pruneApproved = this.pruneApproved(differences, retireSet);
+        for (const hint of renamed) {
+            pruneApproved.delete(hint.from);
+        }
+        this.approvedDrops = pruneApproved;
         const pruned = this.suppressedUnexpected(differences, pruneApproved);
 
         // a parent rename carries its same-named children along: their
@@ -213,6 +218,7 @@ export class PlanBuilder {
             changes.push(...rendered.late);
         }
 
+        this.applyCompoundCoverage(changes, coveredByParent);
         this.addDependentRebuilds(changes, coveredByParent, pruned);
         this.validatePairs(changes);
         this.checkNameCollisions(changes);
@@ -448,10 +454,13 @@ export class PlanBuilder {
     }
 
     private render(difference: Difference): PlannedChange[] {
+        const withApproved: RenderOptions = this.approvedDrops.isEmpty
+                ? this.options
+                : { ...this.options, approvedDrops: [...this.approvedDrops] };
         const options = difference.type === DifferenceType.UNEXPECTED
                 && this.renamedParents.size > 0
-                ? { ...this.options, renamedParents: this.renamedParents }
-                : this.options;
+                ? { ...withApproved, renamedParents: this.renamedParents }
+                : withApproved;
         return renderWith(this.dialect, this.targetNamespace, difference,
                 difference.type === DifferenceType.UNEXPECTED ? this.actual : this.desired,
                 this.desired, this.actual, options);
@@ -459,7 +468,8 @@ export class PlanBuilder {
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
     private coverage(differences: Difference[]): ObjectMap<ObjectMap<Definition>> {
-        return PlanBuilder.coverageOf(this.dialect, this.targetNamespace, differences, this.desired);
+        return PlanBuilder.coverageOf(this.dialect, this.targetNamespace, differences,
+                this.desired, [], this.actual);
     }
 
     /**
@@ -470,7 +480,8 @@ export class PlanBuilder {
      */
     static coverageOf(dialect: Dialect, targetNamespace: string,
                       differences: readonly Difference[], desired: SchemaSnapshot,
-                      changes: readonly PlannedChange[] = [])
+                      changes: readonly PlannedChange[] = [],
+                      actual: SchemaSnapshot = desired)
             : ObjectMap<ObjectMap<Definition>> {
         const covered = new ObjectMap<ObjectMap<Definition>>();
         for (const d of differences) {
@@ -501,6 +512,20 @@ export class PlanBuilder {
                 coverRecreatedChildren(dialect, c.target, desired, covered);
             }
         }
+        if (dialect.coveredByCompoundChange !== undefined) {
+            for (const c of changes) {
+                for (const child of dialect.coveredByCompoundChange(c, desired, actual)) {
+                    const object = desired.objects.get(child);
+                    if (object === undefined) continue;
+                    let m = covered.get(c.target);
+                    if (m === undefined) {
+                        m = new ObjectMap();
+                        covered.set(c.target, m);
+                    }
+                    m.set(child, object.definition);
+                }
+            }
+        }
         return covered;
     }
 
@@ -525,6 +550,68 @@ export class PlanBuilder {
             }
         }
         return out;
+    }
+
+    /**
+     * A dialect compound change can recreate dependent objects inside one
+     * atomic unit (SQLite's replacement-table rebuild is the motivating
+     * case). Those objects must not also execute independent DROP/CREATE
+     * halves; their definitions verify through the compound parent instead.
+     */
+    private applyCompoundCoverage(changes: PlannedChange[],
+                                  coveredByParent: ObjectMap<ObjectMap<Definition>>): void {
+        if (this.dialect.coveredByCompoundChange === undefined) {
+            return;
+        }
+        const coveredTargets = new ObjectSet();
+        const representatives = new Set<PlannedChange>();
+        const firstByCoverage = new Map<string, PlannedChange>();
+        const coverage = new Map<PlannedChange, ObjectId[]>();
+        for (const change of changes) {
+            const children = [...this.dialect.coveredByCompoundChange(
+                    change, this.desired, this.actual)];
+            if (children.length === 0) {
+                continue;
+            }
+            coverage.set(change, children);
+            const key = children.map(id => id.toKey()).sort().join("\u0000");
+            if (!firstByCoverage.has(key)) {
+                firstByCoverage.set(key, change);
+                representatives.add(change);
+            }
+            for (const child of children) {
+                coveredTargets.add(child);
+            }
+        }
+        if (coveredTargets.isEmpty) {
+            return;
+        }
+        for (let i = changes.length - 1; i >= 0; i--) {
+            const change = changes[i]!;
+            if (coveredTargets.has(change.target) && !representatives.has(change)) {
+                changes.splice(i, 1);
+            }
+        }
+        for (const change of changes) {
+            const children = coverage.get(change);
+            if (children === undefined || !representatives.has(change)) {
+                continue;
+            }
+            for (const child of children) {
+                const object = this.desired.objects.get(child);
+                if (object === undefined) {
+                    throw new PlanningException("namespace '" + this.targetNamespace
+                            + "': dialect claims compound change " + change.target
+                            + " covers " + child + ", which is not in the desired snapshot");
+                }
+                let m = coveredByParent.get(change.target);
+                if (m === undefined) {
+                    m = new ObjectMap();
+                    coveredByParent.set(change.target, m);
+                }
+                m.set(child, object.definition);
+            }
+        }
     }
 
     /**

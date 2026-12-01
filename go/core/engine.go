@@ -624,6 +624,11 @@ func (e *engine) executeChange(ctx context.Context, session *engineSession,
 				append([]model.PlannedChange(nil), (*applied)...), &change).WithCause(err)
 		}
 	}
+	if err := spi.ValidateChange(ctx, session.dialect, session.conn, change, e.namespace); err != nil {
+		return NewApplyError(fmt.Sprintf(
+			"namespace '%s': change %d failed validation: %s", e.namespace, change.Order, err),
+			append([]model.PlannedChange(nil), (*applied)...), &change).WithCause(err)
+	}
 	*applied = append(*applied, change)
 	return e.notifyApplied(change, time.Since(t0), *applied)
 }
@@ -868,7 +873,8 @@ func (e *engine) loadDesired(ctx context.Context, session *engineSession) (desir
 			return desiredAndHints{}, err
 		}
 		if !processor.HasPlaceholder &&
-			!session.dialect.Capabilities().SessionDefaultNamespace {
+			!session.dialect.Capabilities().SessionDefaultNamespace &&
+			!session.dialect.Capabilities().LexicalNamespaceAnchoring {
 			return desiredAndHints{}, NewDesiredStateErrorf(
 				"namespace '%s': the script contains no ${namespace} placeholder and dialect '%s' has no session default namespace",
 				e.namespace, session.dialect.ID())

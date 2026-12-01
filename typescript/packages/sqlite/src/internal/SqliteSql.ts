@@ -16,18 +16,26 @@ function upperAscii(s: string): string {
     return s.replace(ASCII, c => c.toUpperCase());
 }
 
-function escapeRegex(s: string): string {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Rule 5.3(1) for SQLite identifiers, which compare ASCII-case-insensitively even when quoted. */
 export function replaceNamespaceRefs(text: string, namespace: string): string {
-    const ns = escapeRegex(namespace);
-    const bare = ns.replace(/\\ /g, " ");
-    const pattern = new RegExp(
-            "(?<![A-Za-z0-9_$])(?:\"" + bare + "\"|`" + bare + "|\\[" + bare + "\\]|" + bare + ")\\s*\\.",
-            "gi");
-    return text.replace(pattern, "${namespace}.");
+    const ts = tokens(text);
+    const edits: { start: number; end: number }[] = [];
+    const wanted = upperAscii(namespace);
+    for (let i = 0; i < ts.length - 1; i++) {
+        const token = ts[i]!;
+        if ((token.kind !== "word" && token.kind !== "quoted")
+                || upperAscii(unquoteIdentifier(token.text)) !== wanted
+                || ts[i + 1]!.text !== ".") {
+            continue;
+        }
+        edits.push({ start: token.start, end: ts[i + 1]!.end });
+        i++;
+    }
+    let out = text;
+    for (const edit of edits.reverse()) {
+        out = out.substring(0, edit.start) + "${namespace}." + out.substring(edit.end);
+    }
+    return out;
 }
 
 /**

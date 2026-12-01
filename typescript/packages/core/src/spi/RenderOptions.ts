@@ -1,3 +1,5 @@
+import type { ObjectId } from "../model/ObjectId.ts";
+
 /**
  * Optional render-time flags passed to {@link Dialect.render} as its
  * fourth parameter (spec 6.1). All fields default to `false`/absent.
@@ -18,4 +20,12 @@ export interface RenderOptions {
      * parent name: the old one no longer exists once the rename ran.
      */
     readonly renamedParents?: ReadonlyMap<string, string>;
+
+    /**
+     * Unexpected objects approved for a standalone prune/retire drop in the
+     * current plan. Compound dialect renders (for example SQLite table
+     * rebuilds) use this to distinguish an intentional drop from an
+     * unexpected dependent that must block planning.
+     */
+    readonly approvedDrops?: Iterable<ObjectId>;
 }

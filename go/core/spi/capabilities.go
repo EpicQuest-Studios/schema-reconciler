@@ -6,9 +6,10 @@ import "github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
 // whether its DDL is transactional, whether it can bind a session default
 // namespace, and the object kinds it manages.
 type DialectCapabilities struct {
-	TransactionalDDL        bool
-	SessionDefaultNamespace bool
-	SupportedKinds          map[model.ObjectKind]struct{}
+	TransactionalDDL          bool
+	SessionDefaultNamespace   bool
+	SupportedKinds            map[model.ObjectKind]struct{}
+	LexicalNamespaceAnchoring bool
 }
 
 // NewDialectCapabilities builds capabilities with the supported kinds stored

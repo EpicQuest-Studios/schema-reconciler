@@ -3,15 +3,29 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DesiredState, DesiredStateException, SchemaReconciler }
+import { ApplyException, Decision, DesiredState, DesiredStateException,
+        ObjectId, ObjectKind, PlanningException, ReconcilePolicy, SchemaReconciler }
         from "@epicquest-studios/schema-reconciler-core";
-import { SqliteDataSource, SqliteDialect, sqliteScriptCheck, anchorSqliteScript }
+import { SqliteConnection, SqliteDataSource, SqliteDialect, sqliteScriptCheck,
+        anchorSqliteScript }
         from "../src/index.ts";
+import { rebuildTableConstraint } from "../src/internal/SqliteConstraintRewrite.ts";
+import { scratchName } from "../src/internal/SqliteIdentifiers.ts";
+import { replaceNamespaceRefs } from "../src/internal/SqliteSql.ts";
 
 const dialect = new SqliteDialect();
 const reconciler = (script: string) => SchemaReconciler.builder()
         .dataSource(SqliteDataSource.memory()).namespace("main").dialect(dialect)
         .desiredState(DesiredState.ofScript(script)).build();
+
+async function thrown<T>(promise: Promise<T>): Promise<Error> {
+    try {
+        await promise;
+    } catch (e) {
+        return e as Error;
+    }
+    throw new Error("expected the operation to fail");
+}
 
 test("script check rejects connection and transaction control", () => {
     assert.throws(() => sqliteScriptCheck("ATTACH ':memory:' AS x", "s"), DesiredStateException);
@@ -70,4 +84,230 @@ test("column type drift renders the documented rebuild order", async () => {
             && sql.indexOf("DROP TABLE \"main\".\"users\"")
             < sql.indexOf("RENAME TO \"users\""));
     assert.match(sql, /foreign_key_check/);
+});
+
+
+test("unqualified desired scripts are lexically anchored without a placeholder", async () => {
+    const report = await reconciler(
+            "CREATE TABLE users(id integer primary key, name text);"
+            + "CREATE INDEX users_name_idx ON users(name);").reconcile();
+    assert.equal(report.outcome, "RECONCILED");
+    assert.equal(report.applied.length, 2);
+});
+
+test("rebuild planning rejects an unexpected dependent index when prune is false", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    const seed = await ds.connect();
+    await seed.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
+            + "CREATE INDEX keep_idx ON users(name)");
+    await seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const e = await thrown(SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE users(id integer primary key, name blob)"))
+            .build().reconcile());
+    assert.ok(e instanceof PlanningException, String(e));
+    assert.match(e.message, /keep_idx/);
+    const check = await ds.connect();
+    const rows = await check.query<{ count: number }>(
+            "SELECT count(*) AS count FROM sqlite_schema WHERE type = 'index' AND name = 'keep_idx'");
+    assert.equal(Number(rows[0]!.count), 1, "the unexpected index must survive");
+    await check.close();
+});
+
+test("rebuild recreates desired indexes triggers and views atomically", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    const seed = await ds.connect();
+    await seed.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
+            + "CREATE INDEX users_name_idx ON users(name);"
+            + "CREATE TRIGGER users_tr AFTER INSERT ON users BEGIN SELECT 1; END;"
+            + "CREATE VIEW v_users AS SELECT name FROM users");
+    await seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = "CREATE TABLE users(id integer primary key, name blob);"
+            + "CREATE INDEX users_name_idx ON users(name);"
+            + "CREATE TRIGGER users_tr AFTER INSERT ON users BEGIN SELECT 1; END;"
+            + "CREATE VIEW v_users AS SELECT name FROM users";
+    const policy = ReconcilePolicy.defaults().withDestructive(Decision.APPLY);
+    const report = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(script))
+            .policy(policy).build().reconcile();
+    assert.equal(report.outcome, "RECONCILED");
+    assert.equal(report.applied.length, 1,
+            "dependent recreates must be inside the one atomic rebuild");
+    const check = await ds.connect();
+    const rows = await check.query<{ type: string; name: string }>(
+            "SELECT type, name FROM sqlite_schema WHERE name IN"
+            + " ('users_name_idx', 'users_tr', 'v_users') ORDER BY name");
+    assert.deepEqual(rows.map(r => r.type + ":" + r.name).sort(), [
+            "index:users_name_idx", "trigger:users_tr", "view:v_users"]);
+    await check.close();
+    const second = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(script))
+            .policy(policy).build().reconcile();
+    assert.equal(second.outcome, "UP_TO_DATE");
+});
+
+test("foreign_key_check violations fail a table rebuild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    const seed = await ds.connect();
+    await seed.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+            + "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER);"
+            + "INSERT INTO child VALUES (1, 999)");
+    await seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const policy = ReconcilePolicy.defaults().withDestructive(Decision.APPLY);
+    const e = await thrown(SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE parent(id integer primary key);"
+                    + "CREATE TABLE child(id integer primary key, parent_id integer,"
+                    + "CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id))"))
+            .policy(policy).build().reconcile());
+    assert.ok(e instanceof ApplyException, String(e));
+    assert.match(e.message, /foreign_key_check/);
+    const check = await ds.connect();
+    const rows = await check.query<{ count: number }>("PRAGMA foreign_key_list(child)");
+    assert.equal(rows.length, 0, "the transaction must roll back the added foreign key");
+    await check.close();
+});
+
+test("a reused pooled connection has no detached scratch schema leaks", async () => {
+    const real = SqliteConnection.memory();
+    const pooledConnection: {
+        metadata: typeof real.metadata;
+        execute: typeof real.execute;
+        query: typeof real.query;
+        getAutoCommit: typeof real.getAutoCommit;
+        setAutoCommit: typeof real.setAutoCommit;
+        commit: typeof real.commit;
+        rollback: typeof real.rollback;
+        deferDetach: typeof real.deferDetach;
+        close: () => Promise<void>;
+    } = {
+        metadata: () => real.metadata(),
+        execute: (sql: string) => real.execute(sql),
+        query: <R,>(sql: string, params: readonly unknown[] = []) => real.query<R>(sql, params),
+        getAutoCommit: () => real.getAutoCommit(),
+        setAutoCommit: (on: boolean) => real.setAutoCommit(on),
+        commit: () => real.commit(),
+        rollback: () => real.rollback(),
+        deferDetach: (schema: string) => real.deferDetach(schema),
+        close: () => Promise.resolve(),
+    };
+    const pooled = { connect: () => Promise.resolve(pooledConnection) };
+    try {
+        const report = await SchemaReconciler.builder().dataSource(pooled).namespace("main")
+                .dialect(dialect).desiredState(DesiredState.ofScript("CREATE TABLE t(id integer)"))
+                .build().reconcile();
+        assert.equal(report.outcome, "RECONCILED");
+        const rows = await real.query<{ name: string }>("PRAGMA database_list");
+        assert.equal(rows.filter(r => r.name.includes("__rcl_")).length, 0,
+                "scratch schemas must not remain attached: " + JSON.stringify(rows));
+    } finally {
+        await real.close();
+    }
+});
+
+test("namespace normalization is token-aware across quoting forms", () => {
+    const input = "SELECT 'main.not_sql', main.a, `main`.b, [main].c, \"main\".d";
+    assert.equal(replaceNamespaceRefs(input, "main"),
+            "SELECT 'main.not_sql', ${namespace}.a, ${namespace}.b, ${namespace}.c, ${namespace}.d");
+});
+
+test("lowercase generated collate and autoincrement syntax converges", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    const seed = await ds.connect();
+    await seed.execute("CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + " name TEXT COLLATE NOCASE,"
+            + " upper_name TEXT GENERATED ALWAYS AS (upper(name)) VIRTUAL)");
+    await seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const report = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE users(id integer primary key autoincrement,"
+                    + " name text collate nocase,"
+                    + " upper_name text generated always as (upper(name)) virtual)"))
+            .build().reconcile();
+    assert.equal(report.outcome, "UP_TO_DATE");
+});
+
+test("dump anchors ordinary and virtual table creates with the namespace token", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    const seed = await ds.connect();
+    await seed.execute("CREATE TABLE ordinary_t(id INTEGER);"
+            + "CREATE VIRTUAL TABLE docs USING fts5(body)");
+    await seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const dump = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).build().dump();
+    assert.match(dump, /CREATE TABLE \$\{namespace\}\.ordinary_t/);
+    assert.match(dump, /CREATE VIRTUAL TABLE \$\{namespace\}\.docs/);
+});
+
+test("dialect support fails closed below SQLite 3.37 and without exact metadata", () => {
+    const meta: { databaseProductName: string; databaseMajorVersion: number;
+        sqliteVersion?: string } = { databaseProductName: "SQLite", databaseMajorVersion: 3 };
+    const sqlite336 = { ...meta, sqliteVersion: "3.36.3" };
+    const sqlite337 = { ...meta, sqliteVersion: "3.37.0" };
+    assert.equal(dialect.supports(sqlite336), false);
+    assert.equal(dialect.supports(sqlite337), true);
+    assert.equal(dialect.supports(meta), false);
+});
+
+test("scratch constraint rewrite preserves indexes and triggers", async () => {
+    const c = SqliteConnection.memory();
+    try {
+        await c.execute("ATTACH DATABASE ':memory:' AS s;"
+                + "CREATE TABLE s.t(id INTEGER, name TEXT);"
+                + "INSERT INTO s.t VALUES (1, 'a');"
+                + "CREATE INDEX s.t_name_idx ON t(name);"
+                + "CREATE TRIGGER s.t_tr AFTER INSERT ON t BEGIN SELECT 1; END");
+        await rebuildTableConstraint(c, "s", "t", undefined,
+                { name: "t_name_uk", clause: "UNIQUE(name)" });
+        const rows = await c.query<{ type: string; name: string }>(
+                "SELECT type, name FROM s.sqlite_schema"
+                + " WHERE name IN ('t_name_idx', 't_tr') ORDER BY name");
+        assert.deepEqual(rows.map(r => r.type + ":" + r.name).sort(),
+                ["index:t_name_idx", "trigger:t_tr"]);
+    } finally {
+        await c.close();
+    }
+});
+
+
+test("pruned children of a renamed table drop through the new parent name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    const seed = await ds.connect();
+    await seed.execute("CREATE TABLE old_t(id INTEGER PRIMARY KEY, extra TEXT)");
+    await seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const report = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE new_t(id integer primary key)"))
+            .rename(new ObjectId(ObjectKind.TABLE, "old_t"),
+                    new ObjectId(ObjectKind.TABLE, "new_t"))
+            .policy(ReconcilePolicy.defaults().withPrune(true)
+                    .withDestructive(Decision.APPLY))
+            .build().reconcile();
+    assert.equal(report.outcome, "RECONCILED");
+    assert.ok(report.applied.some(c => c.statements.some(sql =>
+            sql.includes('DROP COLUMN') && sql.includes('"new_t"'))),
+            "the unexpected child must drop through the renamed parent: "
+            + JSON.stringify(report.applied));
+    const check = await ds.connect();
+    const rows = await check.query<{ name: string }>("PRAGMA table_info(new_t)");
+    assert.deepEqual(rows.map(r => r.name), ["id"]);
+    await check.close();
+});
+
+test("long scratch names truncate cleanly at 200 characters", () => {
+    const name = scratchName("x".repeat(300), 0x1234);
+    assert.equal(name.length, 200);
+    assert.match(name, /__rcl_000000001234$/);
 });

@@ -38,16 +38,16 @@ var schemaPragmas = map[string]bool{
 }
 
 // CheckScript is the frozen best-effort lexical guard of the SQLite profile.
-func CheckScript(script string) ScriptCheckReport {
+func CheckScript(script, scratchNamespace string) ScriptCheckReport {
 	for _, st := range SplitStatements(script) {
-		if r := CheckStatement(st); !r.Valid {
+		if r := CheckStatement(st, scratchNamespace); !r.Valid {
 			return r
 		}
 	}
 	return ScriptCheckReport{Valid: true}
 }
 
-func CheckStatement(st Statement) ScriptCheckReport {
+func CheckStatement(st Statement, scratchNamespace string) ScriptCheckReport {
 	t := st.Tokens
 	if len(t) == 0 {
 		return ScriptCheckReport{Valid: true}
@@ -75,7 +75,7 @@ func CheckStatement(st Statement) ScriptCheckReport {
 			name = name[:idx]
 		}
 		if schemaQualified {
-			if schema != NamespaceToken {
+			if !strings.EqualFold(schema, scratchNamespace) {
 				return invalid("ScriptCheck: schema-qualified PRAGMA %s is forbidden", name)
 			}
 			if !schemaPragmas[name] {
@@ -125,7 +125,7 @@ func CheckStatement(st Statement) ScriptCheckReport {
 			}
 			if idx >= 2 {
 				qual := UnquoteIdentifier(t[idx-2].Text)
-				if qual != NamespaceToken {
+				if !strings.EqualFold(qual, scratchNamespace) {
 					return invalid("ScriptCheck: DDL must target ${namespace}, not %s", qual)
 				}
 			}
@@ -154,7 +154,7 @@ func AnchorScript(script, scratchNamespace string) ([]string, error) {
 }
 
 func AnchorStatement(st Statement, scratchNamespace string) (string, error) {
-	if r := CheckStatement(st); !r.Valid {
+	if r := CheckStatement(st, scratchNamespace); !r.Valid {
 		return "", fmt.Errorf("%s", r.Message)
 	}
 	t := st.Tokens

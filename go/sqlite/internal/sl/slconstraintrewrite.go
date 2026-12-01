@@ -186,6 +186,17 @@ func ApplyConstraintMutation(ctx context.Context, conn spi.Conn, namespace, sqlT
 	if original == "" {
 		return fmt.Errorf("table %s not found", mut.Table)
 	}
+	depRows, _ := conn.QueryContext(ctx, "SELECT type, sql FROM "+qn+".sqlite_schema WHERE tbl_name="+StringLiteral(mut.Table)+" AND type IN ('index','trigger') AND sql IS NOT NULL")
+	var dependents []string
+	if depRows != nil {
+		for depRows.Next() {
+			var typ, sqlText string
+			if depRows.Scan(&typ, &sqlText) == nil {
+				dependents = append(dependents, sqlText)
+			}
+		}
+		depRows.Close()
+	}
 	mutated, ok := mutateCreateTable(original, mut)
 	if !ok {
 		return fmt.Errorf("constraint %s not found on %s", mut.Name, mut.Table)
@@ -205,6 +216,15 @@ func ApplyConstraintMutation(ctx context.Context, conn spi.Conn, namespace, sqlT
 	stmts = append(stmts, "DROP TABLE "+qn+"."+QuoteIdentifier(mut.Table), "ALTER TABLE "+qn+"."+QuoteIdentifier(tmp)+" RENAME TO "+QuoteIdentifier(mut.Table))
 	for _, st := range stmts {
 		if _, err := conn.ExecContext(ctx, st); err != nil {
+			return err
+		}
+	}
+	for _, dep := range dependents {
+		anchored, err := AnchorStatement(Statement{Text: dep, Tokens: Tokens(dep)}, namespace)
+		if err != nil {
+			anchored = dep
+		}
+		if _, err := conn.ExecContext(ctx, anchored); err != nil {
 			return err
 		}
 	}

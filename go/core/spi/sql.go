@@ -17,6 +17,9 @@ import (
 type DatabaseMetadata struct {
 	DatabaseProductName  string
 	DatabaseMajorVersion int
+	DatabaseMinorVersion int
+	DatabasePatchVersion int
+	SQLiteVersion        string
 }
 
 // Result is the database/sql driver's statement result — the analog of

@@ -106,6 +106,13 @@ func (c *trackingConn) Rollback(ctx context.Context) error {
 	return c.target.Rollback(ctx)
 }
 
+// DeferDetach forwards the optional SQLite scratch-cleanup hook.
+func (c *trackingConn) DeferDetach(namespace string) {
+	if d, ok := c.target.(interface{ DeferDetach(string) }); ok {
+		d.DeferDetach(namespace)
+	}
+}
+
 func (c *trackingConn) Close() error { return c.target.Close() }
 
 // --- shared assertion helpers -----------------------------------------

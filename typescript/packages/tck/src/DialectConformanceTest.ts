@@ -60,6 +60,8 @@ export interface ConformanceHooks {
     atomicConstraintRebuild?(): boolean;
     /** Whether the dialect renders safe in-place column alterations (C-33). */
     columnAlterSupported?(): boolean;
+    /** Whether a column-default drift requires a DESTRUCTIVE generalized table rebuild (C-33). */
+    columnDefaultRebuildDestructive?(): boolean;
     /** DDL for an identity-style column (C-32). */
     identityColumnDdl?(): string | undefined;
     /** DDL for a serial-style column (C-32). */
@@ -108,18 +110,10 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
         reconcilerOn(dataSource(), script, policy);
 
     const reconcilerOn = (ds: SqlDataSource, script: string,
-            policy: ReconcilePolicy) => {
-        // A dialect without a session default namespace may nevertheless
-        // anchor scratch DDL lexically. The namespace-neutral marker is a
-        // comment, so this does not alter the scenario's SQL semantics.
-        if (!dialect().capabilities().sessionDefaultNamespace
-                && !script.includes("${namespace}")) {
-            script += "\n-- ${namespace}\n";
-        }
-        return SchemaReconciler.builder().dataSource(ds).namespace(namespace)
+            policy: ReconcilePolicy) =>
+        SchemaReconciler.builder().dataSource(ds).namespace(namespace)
                 .desiredState(DesiredState.ofScript(script))
                 .dialect(dialect()).policy(policy).build();
-    };
 
     const reconcilerBuilder = () =>
         SchemaReconciler.builder().dataSource(dataSource())
@@ -136,6 +130,18 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
         } finally {
             await c.close();
         }
+    };
+
+    /** Constraint restoration is in-place for some dialects and an atomic
+     *  data-copying table rebuild for others; the latter is DESTRUCTIVE and
+     *  therefore requires an explicit policy opt-in. */
+    const reconcileConstraintChange = async (script: string) => {
+        if (!(hooks.atomicConstraintRebuild?.() ?? false)) {
+            return reconciler(script).reconcile();
+        }
+        await assert.rejects(reconciler(script).reconcile(), PolicyViolationException);
+        return reconciler(script, ReconcilePolicy.defaults()
+                .withDestructive(Decision.APPLY)).reconcile();
     };
 
     const snapshot = async (): Promise<SchemaSnapshot> => {
@@ -332,8 +338,13 @@ CREATE INDEX users_expr_idx ON users ((lower(name)))`;
             await reconciler(script).reconcile();
             await execute("ALTER TABLE " + qualified("users")
                     + " DROP CONSTRAINT users_name_uk");
-            const report = await reconciler(script).reconcile();
+            const report = await reconcileConstraintChange(script);
             assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+            if (hooks.atomicConstraintRebuild?.() ?? false) {
+                assert.ok(report.plan.changes.some(c => c.target.kind === ObjectKind.UNIQUE
+                        && c.safety === ChangeSafety.DESTRUCTIVE),
+                        "an atomic constraint rebuild must be DESTRUCTIVE");
+            }
             assert.ok(await present(
                     new ObjectId(ObjectKind.UNIQUE, "users_name_uk", "users")));
         });
@@ -347,12 +358,13 @@ CREATE INDEX users_expr_idx ON users ((lower(name)))`;
                     + " DROP CONSTRAINT users_uk");
             await execute("ALTER TABLE " + qualified("users")
                     + " ADD CONSTRAINT users_uk UNIQUE (id)");
-            const report = await reconciler(script).reconcile();
+            const report = await reconcileConstraintChange(script);
             assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
             if (hooks.atomicConstraintRebuild?.() ?? false) {
                 assert.ok(report.plan.changes.some(c => c.action === ChangeAction.ALTER
-                        && c.target.kind === ObjectKind.UNIQUE),
-                        "expected an atomic ALTER rebuild for the unique constraint");
+                        && c.target.kind === ObjectKind.UNIQUE
+                        && c.safety === ChangeSafety.DESTRUCTIVE),
+                        "expected a DESTRUCTIVE atomic ALTER rebuild for the unique constraint");
             } else {
                 assert.ok(report.plan.changes.some(c => c.action === ChangeAction.DROP
                         && c.target.kind === ObjectKind.UNIQUE));
@@ -367,8 +379,13 @@ CREATE TABLE plans (id bigint PRIMARY KEY, owner bigint,
             await reconciler(script).reconcile();
             await execute("ALTER TABLE " + qualified("plans")
                     + " DROP CONSTRAINT plans_owner_fk");
-            const report = await reconciler(script).reconcile();
+            const report = await reconcileConstraintChange(script);
             assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+            if (hooks.atomicConstraintRebuild?.() ?? false) {
+                assert.ok(report.plan.changes.some(c => c.target.kind === ObjectKind.FOREIGN_KEY
+                        && c.safety === ChangeSafety.DESTRUCTIVE),
+                        "an atomic foreign-key rebuild must be DESTRUCTIVE");
+            }
             assert.ok(await present(new ObjectId(ObjectKind.FOREIGN_KEY,
                     "plans_owner_fk", "plans")));
         });
@@ -612,9 +629,7 @@ CREATE VIEW v_users AS SELECT id FROM users`).reconcile();
             const report = await reconcilerBuilder()
                     .scratchDataSource(scratch())
                     .desiredState(DesiredState.ofScript(
-                            "CREATE TABLE users (id bigint)"
-                            + (dialect().capabilities().sessionDefaultNamespace
-                                    ? "" : "\n-- ${namespace}\n")))
+                            "CREATE TABLE users (id bigint)"))
                     .build().reconcile();
             assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
             await noScratchLeft();
@@ -733,18 +748,32 @@ CREATE INDEX shared_idx ON a_tbl (id)`;
                     + " note text DEFAULT 'a', req text NOT NULL)").reconcile();
             await execute("INSERT INTO " + qualified("t")
                     + " VALUES (1, NULL, 'x'), (2, 'y', 'z')");
-            // both safe directions apply in place
-            const report = await reconciler("CREATE TABLE t (id bigint,"
-                    + " note text DEFAULT 'b', req text)").reconcile();
-            assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
-            for (const col of [column("t", "note"), column("t", "req")]) {
-                assert.ok(report.applied.some(c => c.target.equals(col)
-                        && c.action === ChangeAction.ALTER),
-                        "expected an applied ALTER for " + col + ": "
-                        + JSON.stringify(report.applied));
+            const destructiveDefault = hooks.columnDefaultRebuildDestructive?.() ?? false;
+            const widenedScript = "CREATE TABLE t (id bigint,"
+                    + " note text DEFAULT 'b', req text)";
+            const widenedPolicy = destructiveDefault
+                    ? ReconcilePolicy.defaults().withDestructive(Decision.APPLY)
+                    : ReconcilePolicy.defaults();
+            if (destructiveDefault) {
+                await assert.rejects(reconciler(widenedScript).reconcile(),
+                        PolicyViolationException);
             }
-            assert.equal((await reconciler("CREATE TABLE t (id bigint,"
-                    + " note text DEFAULT 'b', req text)").reconcile()).outcome,
+            const report = await reconciler(widenedScript, widenedPolicy).reconcile();
+            assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+            if (destructiveDefault) {
+                assert.ok(report.applied.some(c => c.safety === ChangeSafety.DESTRUCTIVE
+                        && c.action === ChangeAction.ALTER),
+                        "expected one DESTRUCTIVE table-rebuild ALTER: "
+                        + JSON.stringify(report.applied));
+            } else {
+                for (const col of [column("t", "note"), column("t", "req")]) {
+                    assert.ok(report.applied.some(c => c.target.equals(col)
+                            && c.action === ChangeAction.ALTER),
+                            "expected an applied ALTER for " + col + ": "
+                            + JSON.stringify(report.applied));
+                }
+            }
+            assert.equal((await reconciler(widenedScript, widenedPolicy).reconcile()).outcome,
                     ReconcileOutcome.UP_TO_DATE);
             // SET NOT NULL fails on the NULL row — DESTRUCTIVE stays manual
             // under the default policy

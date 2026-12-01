@@ -109,17 +109,27 @@ export class SqliteConnection implements SqlConnection {
     private async flushDetach(): Promise<void> {
         while (this.pendingDetach.length > 0 && this.database.isOpen) {
             const schema = this.pendingDetach.shift()!;
-            try {
-                this.database.exec("DETACH DATABASE \"" + schema.replaceAll("\"", "\"\"") + "\"");
-            } catch {
-                // A detached in-memory scratch database is destroyed when this
-                // dedicated connection closes; never make transaction end fail.
-            }
+            // Transaction end is the documented retry point for the deferred
+            // detach. Any failure here is unexpected: leaving the schema
+            // attached would leak scratch objects into a reused connection.
+            this.database.exec("DETACH DATABASE \"" + schema.replaceAll("\"", "\"\"") + "\"");
         }
     }
 
     async close(): Promise<void> {
-        if (this.database.isOpen) this.database.close();
+        if (!this.database.isOpen) return;
+        let error: unknown;
+        try {
+            await this.flushDetach();
+        } catch (e) {
+            error = e;
+        }
+        try {
+            this.database.close();
+        } catch (e) {
+            if (error === undefined) error = e;
+        }
+        if (error !== undefined) throw error;
     }
 }
 

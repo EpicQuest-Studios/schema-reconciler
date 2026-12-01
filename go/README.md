@@ -12,11 +12,13 @@ for what schema reconciliation is and how the engine works.
 | `…/go/core/model` | Object ids/kinds, definitions, differences, plans (spec §4) |
 | `…/go/core/spi` | Dialect SPI + the `database/sql` adapter (`spi.NewDB`) |
 | `…/go/postgresql` | PostgreSQL 14+ dialect |
+| `…/go/sqlite` | SQLite 3.37+ dialect and `database/sql` session adapters |
 | `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-67) |
 
-Zero runtime dependencies — the core and dialect build on `database/sql`
-alone. `github.com/jackc/pgx/v5` is a **test-only** dependency used by the
-live PostgreSQL suite.
+Zero runtime dependencies — the core and dialects build on `database/sql`
+alone. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are **test-only**
+dependencies used by the live PostgreSQL and SQLite suites; applications
+supply their own driver.
 
 ## Getting started
 
@@ -49,6 +51,8 @@ scripts/publish-pages.sh --pages <checkout-of-gh-pages> --version v0.11.0
 
 ## Usage
 
+### PostgreSQL
+
 ```go
 db, _ := sql.Open("pgx", "postgres://app:app@localhost/appdb")
 ds := spi.NewDB(db, postgresql.MetadataProbe)
@@ -65,6 +69,54 @@ report, _ := reconciler.Reconcile(context.Background())
 fmt.Printf("schema svc: %d applied, %d reported, %d unexpected\n",
 	len(report.Applied), len(report.Reported), len(report.Unexpected))
 ```
+
+### SQLite
+
+With a SQLite `database/sql` driver registered by the application (the
+repository's tests blank-import `modernc.org/sqlite`, whose driver name is
+`"sqlite"`):
+
+```go
+db, _ := sql.Open("sqlite", "file:app.db")
+ds := sqlite.NewDB(db)
+
+desired, _ := core.DesiredStateOfPath("db/schema.sql")
+sqliteReconciler, _ := core.NewBuilder().
+	DataSource(ds).
+	Namespace("main").
+	DesiredState(desired).
+	Dialect(sqlite.New()).
+	Build()
+
+report, _ := sqliteReconciler.Reconcile(context.Background())
+fmt.Printf("schema main: %d applied, %d reported, %d unexpected\n",
+	len(report.Applied), len(report.Reported), len(report.Unexpected))
+```
+
+SQLite's default target namespace is the `main` database schema; it is
+passed explicitly — the builder itself has no namespace default.
+`sqlite.New()` returns the stateless SQLite `Dialect` (equivalent to
+`sqlite.Dialect{}`).
+
+Use `sqlite.NewDB(db)` rather than the generic `spi.NewDB` adapter for
+SQLite. The generic adapter lazily opens a `database/sql` transaction on
+the first statement, and that transaction uses SQLite's deferred `BEGIN`;
+the dialect would then be unable to execute its required `BEGIN IMMEDIATE`
+lock acquisition. The SQLite adapter implements the JDBC-like transaction
+surface with explicit transaction statements and defers scratch-schema
+`DETACH` cleanup until commit or rollback.
+`sqlite.NewConn(conn)` adapts an already pinned `*sql.Conn`.
+
+`sqlite.MetadataProbe` queries `SELECT sqlite_version()` and fills the
+exact `spi.DatabaseMetadata.SQLiteVersion` required by dialect selection;
+the adapters call it from their `Metadata` method, so applications
+normally do not call it directly. SQLite 3.37.0 and later is supported.
+On SQLite 3.53.0 and later, supported `ALTER TABLE ... ALTER COLUMN ...
+SET/DROP NOT NULL` and named `CHECK` constraint additions/drops render
+in place; older supported engines use the generalized table rebuild of
+[SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile).
+
+### Common operations
 
 Dry run for review:
 
@@ -91,14 +143,14 @@ an empty plan. Objects the dialect cannot express as DDL become
 `-- folded:` / `-- unsupported:` comment lines rather than being
 silently dropped.
 
-The connecting role can be least-privilege:
+For PostgreSQL, the connecting role can be least-privilege:
 
 ```sql
 GRANT USAGE, CREATE ON SCHEMA svc TO app_reconciler;
 GRANT CREATE ON DATABASE appdb TO app_reconciler;  -- scratch replay only; see SPEC.md A.4
 ```
 
-Environments that cannot grant `CREATE ON DATABASE` point
+PostgreSQL environments that cannot grant `CREATE ON DATABASE` point
 `ScratchDataSource` at a separate scratch database instead.
 
 Objects managed by another tool can be left out of the reconcile entirely:
@@ -124,9 +176,16 @@ unexpected report, and plan staleness is scoped to what remains visible.
 
 The API is driver-agnostic: `spi.DB`/`spi.Conn` abstract `database/sql`,
 with the same session semantics JDBC exposes (`AutoCommit`/`SetAutoCommit`
-modeled as explicit `BEGIN`/`COMMIT`). `spi.NewDB(*sql.DB, probe)` adapts
-any `database/sql` driver that honours those semantics — the tests use
+modeled as explicit `BEGIN`/`COMMIT`). PostgreSQL uses the generic
+`spi.NewDB(db, postgresql.MetadataProbe)` adapter; its tests use
 `github.com/jackc/pgx/v5/stdlib`.
+
+SQLite uses the specialized `sqlite.NewDB(db)` and `sqlite.NewConn(conn)`
+adapters described above. The `go/sqlite` package's database access uses
+only the standard-library `database/sql` API, and the package never imports
+a SQLite driver. Its tests blank-import `modernc.org/sqlite`; applications
+may use another SQLite `database/sql` driver when it honours explicit
+transaction statements.
 
 ## Build and test
 
@@ -152,6 +211,11 @@ separately.) The fixtures in [`../java/fixtures/`](../java/fixtures/) —
 deployment and the obfuscated schema corpus — are shared with the Java
 and TypeScript implementations; corpus-01 needs `vector`/`pg_trgm` and
 skips otherwise.
+
+SQLite tests use embedded databases through `modernc.org/sqlite`, so no
+external service, container or `RECONCILER_TEST_URL` is required. They
+are included in `go test ./...`; run `go test ./sqlite` for just the
+SQLite package.
 
 ## License
 

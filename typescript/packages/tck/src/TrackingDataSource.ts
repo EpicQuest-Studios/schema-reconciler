@@ -77,6 +77,16 @@ class TrackingConnection implements SqlConnection {
         return this.target.rollback();
     }
 
+    /** Forwards optional connection-cleanup hooks used by embedded dialects. */
+    deferDetach(schema: string): void {
+        const detachable = this.target as SqlConnection
+                & { deferDetach?: (schema: string) => void };
+        if (detachable.deferDetach === undefined) {
+            throw new Error("the wrapped connection cannot defer detach cleanup");
+        }
+        detachable.deferDetach(schema);
+    }
+
     close(): Promise<void> {
         return this.target.close();
     }

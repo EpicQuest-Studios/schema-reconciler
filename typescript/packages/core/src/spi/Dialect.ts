@@ -110,6 +110,26 @@ export interface Dialect {
                       options?: RenderOptions): PlannedChange[];
 
     /**
+     * Objects whose desired definitions are recreated as an atomic side
+     * effect of a compound change (for example the dependent indexes,
+     * triggers, views, columns and constraints inside one SQLite table
+     * rebuild). The core suppresses their separate changes and verifies
+     * them through the compound change. The default is no side-effect
+     * coverage.
+     */
+    coveredByCompoundChange?(change: PlannedChange, desired: SchemaSnapshot,
+                             actual: SchemaSnapshot): Iterable<ObjectId>;
+
+    /**
+     * Validates one change after all its statements have executed and before
+     * the transaction commits. Dialects use this for result-producing
+     * validation statements (for example SQLite `PRAGMA foreign_key_check`);
+     * throwing fails the change and aborts the apply transaction.
+     */
+    validateChange?(connection: SqlConnection, change: PlannedChange,
+                    targetNamespace: string): Promise<void>;
+
+    /**
      * Renders an explicit rename (spec 5.5.1): {@code from} exists in
      * {@code actual}, {@code to} is its desired identity. The default
      * implementation throws {@link PlanningException} — dialects without a

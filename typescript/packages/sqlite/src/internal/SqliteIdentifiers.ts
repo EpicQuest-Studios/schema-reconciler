@@ -1,4 +1,3 @@
-import { IllegalArgumentError } from "@epicquest-studios/schema-reconciler-core";
 import { quoteIdentifier } from "./SqliteSql.ts";
 
 export function quote(identifier: string): string {
@@ -12,7 +11,7 @@ export function scratchName(targetNamespace: string, seed: bigint | number): str
     const suffix = "__rcl_" + seed.toString(16).padStart(12, "0");
     const prefix = targetNamespace.toLowerCase().replace(/[^a-z0-9_]/g, "_");
     if (prefix.length + suffix.length > 200) {
-        throw new IllegalArgumentError("SQLite scratch namespace would be too long");
+        return prefix.substring(0, 200 - suffix.length) + suffix;
     }
     return prefix + suffix;
 }

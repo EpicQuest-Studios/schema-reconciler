@@ -1,5 +1,7 @@
 package spi
 
+import "github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
+
 // RenderOptions carries the optional render-time flags passed to
 // Dialect.Render (spec 6.1). The zero value is the default — the analog of
 // RenderOptions.DEFAULT.
@@ -15,4 +17,7 @@ type RenderOptions struct {
 	// renamed parent (a COLUMN, TRIGGER and the like) must drop through the
 	// new parent name: the old one no longer exists once the rename ran.
 	RenamedParents map[string]string
+
+	// ApprovedDrops are unexpected objects approved for prune/retire drops.
+	ApprovedDrops []model.ObjectId
 }

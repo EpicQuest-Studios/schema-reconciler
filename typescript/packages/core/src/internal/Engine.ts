@@ -298,7 +298,7 @@ export class Engine {
                     ? meta.coveredByParent
                     : PlanBuilder.coverageOf(
                             session.dialect, this.namespace, plan.differences, desired,
-                            plan.changes);
+                            plan.changes, effectiveActual);
             const outcome = await this.applyAndVerify(session, plan, evaluation,
                     covered, clock, desired);
             await session.commit();
@@ -468,14 +468,15 @@ export class Engine {
                                 applied: PlannedChange[]): Promise<void> {
         await this.notifyApplying(change, applied);
         const t0 = performance.now();
-        for (const sql of change.statements) {
-            try {
+        try {
+            for (const sql of change.statements) {
                 await session.execute(sql);
-            } catch (e) {
-                throw new ApplyException("namespace '" + this.namespace
-                        + "': change " + change.order + " failed: " + messageOf(e),
-                        [...applied], change, e);
             }
+            await session.dialect.validateChange?.(session.conn, change, this.namespace);
+        } catch (e) {
+            throw new ApplyException("namespace '" + this.namespace
+                    + "': change " + change.order + " failed: " + messageOf(e),
+                    [...applied], change, e);
         }
         applied.push(change);
         await this.notifyApplied(change,
@@ -641,11 +642,14 @@ export class Engine {
                                 scratchNamespace, session.dialect);
                 this.scriptHints = processor.renameHints;
                 this.scriptRetireTargets = processor.retireTargets;
+                const capabilities = session.dialect.capabilities();
                 if (!processor.hasPlaceholder
-                        && !session.dialect.capabilities().sessionDefaultNamespace) {
+                        && !capabilities.sessionDefaultNamespace
+                        && !capabilities.lexicalNamespaceAnchoring) {
                     throw new DesiredStateException("namespace '" + this.namespace
                             + "': the script contains no ${namespace} placeholder and dialect '"
-                            + session.dialect.id() + "' has no session default namespace");
+                            + session.dialect.id() + "' has neither a session default namespace"
+                            + " nor lexical namespace anchoring");
                 }
                 if (session.dialect.capabilities().sessionDefaultNamespace) {
                     await session.dialect.bindSessionNamespace?.(scratch, scratchNamespace);

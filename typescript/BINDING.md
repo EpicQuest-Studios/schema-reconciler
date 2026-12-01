@@ -16,6 +16,7 @@ This document is the normative TypeScript binding of the language-neutral [schem
 |---|---|
 | `@epicquest-studios/schema-reconciler-core` | API, SPI, model and reconciliation engine |
 | `@epicquest-studios/schema-reconciler-postgresql` | PostgreSQL 14+ reference dialect |
+| `@epicquest-studios/schema-reconciler-sqlite` | SQLite 3.37+ dialect and `node:sqlite` data-source adapter |
 | `@epicquest-studios/schema-reconciler-tck` | Dialect conformance suite for `node:test` |
 
 The packages have zero runtime dependencies. Published packages ship compiled ESM (`dist/*.js`) plus declaration files, because Node does not type-strip `.ts` files inside `node_modules`. In this repository sources use erasable TypeScript syntax only (no `enum`, `namespace` or parameter properties), so tests can run directly under Node's native type stripping while `tsc --noEmit` performs typechecking.
@@ -24,7 +25,7 @@ The packages have zero runtime dependencies. Published packages ship compiled ES
 
 Every API or SPI operation that performs I/O returns a `Promise` and is awaited at the same point at which a synchronous implementation would block. This applies to `SqlConnection` operations, dialect catalog/script methods, `plan()`, `planTimed()`, `reconcile()`, `apply()`, `applyJson()` and `dump()`. Phase order, error types and listener callbacks are unchanged.
 
-`Dialect.supports`, `render`, `quoteIdentifier`, `capabilities`, `nameScopes`, `coveredChildren` and `dumpStatements` are synchronous, matching their non-I/O character. `ReconcileListener` callbacks may return `void` or `Promise<void>` and are always awaited before the run continues.
+`Dialect.supports`, `coreMajorVersion`, `capabilities`, `render`, `renderWithActual`, `coveredByCompoundChange`, `renderRename`, `dumpStatements`, `quoteIdentifier`, `coveredChildren` and `nameScopes` are synchronous, matching their non-I/O character. `ReconcileListener` callbacks may return `void` or `Promise<void>` and are always awaited before the run continues.
 
 ## Platform type mapping
 
@@ -73,6 +74,14 @@ Argument-contract violations use `IllegalArgumentError`; null/wrong-type boundar
 ## PostgreSQL driver integration
 
 The dialect is driver-agnostic and operates against `SqlDataSource`/`SqlConnection`. The application supplies the driver adapter. A complete `pg` adapter is documented in [packages/postgresql/README.md](packages/postgresql/README.md); its central requirements are dedicated sessions, correct transaction-state handling and faithful row/value decoding. `PostgreSqlDialect` is the reference dialect implementation.
+
+## SQLite driver integration
+
+`SqliteDialect` implements the SQLite profile of [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile). Applications do not need to write a driver adapter: `SqliteDataSource` and `SqliteConnection` adapt Node's built-in `DatabaseSync` from `node:sqlite` and add no third-party runtime dependency. `SqliteDataSource` is constructed with a database file path or a `() => DatabaseSync` factory; `SqliteDataSource.memory()` is the in-memory form, with each connection owning a distinct database. `SqliteConnection.memory()` and `SqliteConnection.file(path)` wrap individual sessions.
+
+The ordinary SQLite target namespace is `main` and is passed explicitly to the builder. An attached database's schema name may also be reconciled when the application attaches the same database under the same name on every connection. `SqliteDatabaseMetadata` extends `DatabaseMetadata` with the exact `sqliteVersion`; `SqliteDialect.supports` fails closed when that version is absent or below 3.37.0. The engine version also gates native SQLite 3.53.0 `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named `CHECK` constraint rendering; older supported engines use the generalized table rebuild.
+
+The package additionally exports `sqliteScriptCheck` and `anchorSqliteScript`, the frozen lexical guard and scratch anchoring described in Appendix D. As with PostgreSQL's script check, the guard is best-effort and is not a security sandbox.
 
 ## Conformance
 

@@ -2,6 +2,7 @@ package sl
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -10,157 +11,360 @@ import (
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/spi"
 )
 
-type columnMeta struct {
-	Name          string
-	Type          string
-	NotNull       bool
-	Default       string
-	PKOrdinal     int
-	InlineUnique  bool
-	InlineFKTable string
-	InlineFKCols  []string
-	Generated     int
-}
+const (
+	TableSQL      = "sqlite.tableSql"
+	CreateSQL     = "sqlite.createSql"
+	DropSQL       = "sqlite.dropSql"
+	ColumnSQL     = "sqlite.columnSql"
+	ConstraintSQL = "sqlite.constraintSql"
+	TableOptions  = "sqlite.tableOptions"
+	Generated     = "sqlite.generated"
+	Collation     = "sqlite.collation"
+	Autoincrement = "sqlite.autoincrement"
+)
 
-type relationMeta struct {
+type tableListRow struct {
+	Schema, Name, Type string
+	Ncol               int
+	WR, Strict         int
+}
+type schemaRow struct {
+	Type, Name, TblName string
+	Rootpage            int
+	SQL                 string
+	HasSQL              bool
+}
+type xinfoRow struct {
+	Cid, Hidden int
+	Name, Type  string
+	Notnull, PK int
+	Default     string
+	HasDefault  bool
+}
+type fkRow struct {
+	ID, Seq            int
+	Table, From, To    string
+	OnUpdate, OnDelete string
+	Match              string
+}
+type indexListRow struct {
+	Seq             int
+	Name            string
+	Unique, Partial int
+	Origin          string
+}
+type indexXInfoRow struct {
+	Seqno, Cid int
 	Name       string
-	Kind       string // table|view
-	SQL        string
-	Columns    []columnMeta
-	PrimaryKey []string
-	Uniques    []constraintMeta
-	FKs        []constraintMeta
-	Checks     []constraintMeta
-	Strict     bool
-	WithoutRow bool
+	HasName    bool
+	Desc, Key  int
+	Coll       string
 }
 
-type constraintMeta struct {
-	Name       string
-	Columns    []string
-	RefTable   string
-	RefColumns []string
-	OnUpdate   string
-	OnDelete   string
-	Expression string
+type constraintDef struct {
+	Kind     model.ObjectKind
+	Name     string
+	Clause   string
+	Columns  []string
+	RefTable string
+	HasRef   bool
 }
-
-type indexMeta struct {
-	Name    string
-	SQL     string
-	Unique  bool
-	Origin  string
-	Columns []string
-	Where   string
+type columnDef struct {
+	Name string
+	SQL  string
+}
+type parsedTable struct {
+	Columns     []columnDef
+	Constraints []constraintDef
 }
 
 func tableOID(name string) model.ObjectId { return model.ObjectId{Kind: model.KindTable, Name: name} }
 func viewOID(name string) model.ObjectId  { return model.ObjectId{Kind: model.KindView, Name: name} }
-
-type parentChilder struct{ parent string }
-
 func oid(kind model.ObjectKind, name, parent string) model.ObjectId {
 	return model.ObjectId{Kind: kind, Name: name, Parent: parent}
 }
+func key(name string) string { return upperASCII(name) }
 
-func keywordIndex(tokens []Token, words ...string) int {
-	want := map[string]bool{}
-	for _, w := range words {
-		want[w] = true
+func put(objects map[model.ObjectId]model.SchemaObject, object model.SchemaObject) {
+	if _, exists := objects[object.ID]; !exists {
+		objects[object.ID] = object
 	}
-	depth := 0
-	for i, t := range tokens {
-		switch t.Text {
-		case "(", "[", "{":
-			depth++
-		case ")", "]", "}":
-			depth--
-		}
-		if depth == 0 && want[t.Upper] {
-			return i
-		}
-	}
-	return -1
 }
 
-func constraintName(header []Token, fallback string) string {
-	if len(header) >= 2 && header[0].Upper == "CONSTRAINT" {
-		return UnquoteIdentifier(header[1].Text)
-	}
-	return fallback
+func object(id model.ObjectId, def string, deps []model.ObjectId, attrs map[string]string) model.SchemaObject {
+	return model.NewSchemaObject(id, model.Definition(def), deps, attrs)
 }
 
-func parseIdentList(text string) []string {
-	parts := SplitTopLevelCommas(text)
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		toks := Tokens(p)
-		if len(toks) > 0 {
-			out = append(out, UnquoteIdentifier(toks[0].Text))
+// ReadSnapshot reads and normalises every object in one SQLite schema, following SPEC D.4.
+func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.SchemaSnapshot, error) {
+	qn := QuoteIdentifier(namespace)
+	objects := map[model.ObjectId]model.SchemaObject{}
+	tableRowsRaw, err := queryRows(ctx, conn, "PRAGMA "+qn+".table_list")
+	if err != nil {
+		return model.SchemaSnapshot{}, err
+	}
+	listByName := map[string]tableListRow{}
+	for _, r := range tableRowsRaw {
+		if len(r) < 6 || strv(r[0]) != namespace {
+			continue
+		}
+		row := tableListRow{Schema: strv(r[0]), Name: strv(r[1]), Type: strv(r[2]),
+			Ncol: intv(r[3]), WR: intv(r[4]), Strict: intv(r[5])}
+		listByName[row.Name] = row
+	}
+	schemaRowsRaw, err := queryRows(ctx, conn,
+		"SELECT type, name, tbl_name, rootpage, sql FROM "+qn+".sqlite_schema ORDER BY rowid")
+	if err != nil {
+		return model.SchemaSnapshot{}, err
+	}
+	var schemaRows []schemaRow
+	relationNames := map[string]bool{}
+	for _, r := range schemaRowsRaw {
+		if len(r) < 5 {
+			continue
+		}
+		row := schemaRow{Type: strv(r[0]), Name: strv(r[1]), TblName: strv(r[2]),
+			Rootpage: intv(r[3]), SQL: strv(r[4]), HasSQL: r[4] != nil && strv(r[4]) != ""}
+		schemaRows = append(schemaRows, row)
+		if (row.Type == "table" || row.Type == "view") && !strings.HasPrefix(row.Name, "sqlite_") {
+			relationNames[key(row.Name)] = true
 		}
 	}
-	return out
-}
 
-func splitTypeConstraints(def string) (string, []Token) {
-	toks := Tokens(def)
-	depth := 0
-	cut := len(toks)
-	for i, t := range toks {
-		if t.Text == "(" {
-			depth++
-		} else if t.Text == ")" {
-			depth--
+	type tableObject struct {
+		row     schemaRow
+		list    tableListRow
+		hasList bool
+		parsed  parsedTable
+	}
+	var tableObjects []tableObject
+	for _, row := range schemaRows {
+		if row.Type != "table" || row.Name == "sqlite_sequence" || row.Name == "sqlite_schema" {
+			continue
 		}
-		if depth == 0 && i > 0 {
-			switch t.Upper {
-			case "CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "DEFAULT", "CHECK", "COLLATE", "REFERENCES", "GENERATED", "AS":
-				cut = i
+		list, hasList := listByName[row.Name]
+		if hasList && (list.Type == "virtual" || list.Type == "shadow") {
+			id := model.ObjectId{Kind: model.KindOther, Name: list.Type + ":" + row.Name}
+			normalized := NormalizePreserveCase(row.SQL, namespace)
+			put(objects, object(id, Normalize(row.SQL, namespace), nil, map[string]string{
+				CreateSQL:                    anchoredCreateSQL(normalized),
+				DropSQL:                      "DROP TABLE " + NamespaceToken + "." + QuoteIdentifier(row.Name),
+				spi.ContentComparedAttribute: "true",
+			}))
+			continue
+		}
+		if strings.HasPrefix(row.Name, "sqlite_") {
+			continue
+		}
+		parsed := parseCreateTable(NormalizePreserveCase(row.SQL, namespace), row.Name)
+		tableObjects = append(tableObjects, tableObject{row: row, list: list, hasList: hasList, parsed: parsed})
+	}
+
+	for _, t := range tableObjects {
+		wr, strict := 0, 0
+		if t.hasList {
+			wr, strict = t.list.WR, t.list.Strict
+		}
+		id := tableOID(t.row.Name)
+		normalized := NormalizePreserveCase(t.row.SQL, namespace)
+		put(objects, object(id, fmt.Sprintf("type=table;wr=%d;strict=%d", wr, strict), nil, map[string]string{
+			TableSQL:     normalized,
+			CreateSQL:    anchoredCreateSQL(normalized),
+			DropSQL:      "DROP TABLE " + NamespaceToken + "." + QuoteIdentifier(t.row.Name),
+			TableOptions: fmt.Sprintf("wr=%d;strict=%d", wr, strict),
+		}))
+	}
+
+	indexMetadata := map[string]string{}
+	for _, t := range tableObjects {
+		table := t.row.Name
+		xrowsRaw, err := queryRows(ctx, conn,
+			"PRAGMA "+qn+".table_xinfo("+StringLiteral(table)+")")
+		if err != nil {
+			return model.SchemaSnapshot{}, err
+		}
+		fragments := map[string]string{}
+		for _, col := range t.parsed.Columns {
+			fragments[key(col.Name)] = col.SQL
+		}
+		for _, r := range xrowsRaw {
+			if len(r) < 7 {
+				continue
 			}
+			col := xinfoRow{Cid: intv(r[0]), Name: strv(r[1]), Type: strv(r[2]), Notnull: intv(r[3]),
+				Default: strv(r[4]), HasDefault: r[4] != nil, PK: intv(r[5]), Hidden: intv(r[6])}
+			if col.Hidden == 1 {
+				continue
+			}
+			fragment := fragments[key(col.Name)]
+			if fragment == "" {
+				fragment = QuoteIdentifier(col.Name)
+			}
+			generated := generatedOf(fragment, col.Hidden)
+			collation := tokenAfter(fragment, "COLLATE")
+			autoincrement := containsWord(fragment, "AUTOINCREMENT")
+			defValue := ""
+			if col.HasDefault {
+				defValue = Normalize(col.Default, namespace)
+			}
+			canonical := strings.Join([]string{
+				"type=" + CanonicalizeWhitespace(col.Type),
+				"notnull=" + fmt.Sprint(col.Notnull != 0),
+				"default=" + defValue,
+				"collation=" + collation,
+				"generated=" + generated,
+				"autoincrement=" + fmt.Sprint(autoincrement),
+			}, ";")
+			put(objects, object(oid(model.KindColumn, col.Name, table), canonical, nil, map[string]string{
+				ColumnSQL: fragment, Generated: generated, Collation: collation,
+				Autoincrement: fmt.Sprint(autoincrement),
+			}))
 		}
-		if cut != len(toks) {
-			break
+
+		fkRowsRaw, err := queryRows(ctx, conn,
+			"PRAGMA "+qn+".foreign_key_list("+StringLiteral(table)+")")
+		if err != nil {
+			return model.SchemaSnapshot{}, err
+		}
+		var fkRows []fkRow
+		for _, r := range fkRowsRaw {
+			if len(r) < 8 {
+				continue
+			}
+			fkRows = append(fkRows, fkRow{ID: intv(r[0]), Seq: intv(r[1]), Table: strv(r[2]),
+				From: strv(r[3]), To: strv(r[4]), OnUpdate: strv(r[5]), OnDelete: strv(r[6]), Match: strv(r[7])})
+		}
+		fkCanonical := foreignKeyCanonical(fkRows)
+		idxMeta, err := readIndexMetadata(ctx, conn, qn, table)
+		if err != nil {
+			return model.SchemaSnapshot{}, err
+		}
+		for name, meta := range idxMeta {
+			indexMetadata[key(name)] = meta
+		}
+		fkOrdinal := 0
+		for _, c := range t.parsed.Constraints {
+			quotedCols := make([]string, len(c.Columns))
+			for i, col := range c.Columns {
+				quotedCols[i] = QuoteIdentifier(col)
+			}
+			canonical := "columns=" + strings.Join(quotedCols, ",") + ";sql=" + Normalize(c.Clause, namespace)
+			if c.Kind == model.KindForeignKey {
+				group := ""
+				if fkOrdinal < len(fkCanonical) {
+					group = fkCanonical[fkOrdinal]
+				}
+				fkOrdinal++
+				canonical = "pragma=" + group + ";" + canonical
+			}
+			var deps []model.ObjectId
+			if c.HasRef {
+				ref := tableOID(c.RefTable)
+				if _, exists := objects[ref]; exists {
+					deps = append(deps, ref)
+				}
+			}
+			put(objects, object(oid(c.Kind, c.Name, table), canonical, deps, map[string]string{
+				ConstraintSQL: c.Clause,
+			}))
 		}
 	}
-	if cut == len(toks) {
-		return CanonicalizeWhitespace(def), toks[1:]
+
+	for _, row := range schemaRows {
+		switch row.Type {
+		case "index":
+			if !row.HasSQL || strings.HasPrefix(row.Name, "sqlite_autoindex_") {
+				continue
+			}
+			id := oid(model.KindIndex, row.Name, row.TblName)
+			preserved := NormalizePreserveCase(row.SQL, namespace)
+			put(objects, object(id, Normalize(row.SQL, namespace)+";pragma="+indexMetadata[key(row.Name)], nil, map[string]string{
+				CreateSQL: anchoredCreateSQL(preserved),
+				DropSQL:   "DROP INDEX " + NamespaceToken + "." + QuoteIdentifier(row.Name),
+			}))
+		case "view":
+			id := viewOID(row.Name)
+			preserved := NormalizePreserveCase(row.SQL, namespace)
+			put(objects, object(id, Normalize(row.SQL, namespace), nil, map[string]string{
+				CreateSQL: anchoredCreateSQL(preserved),
+				DropSQL:   "DROP VIEW " + NamespaceToken + "." + QuoteIdentifier(row.Name),
+			}))
+		case "trigger":
+			id := oid(model.KindTrigger, row.Name, row.TblName)
+			preserved := NormalizePreserveCase(row.SQL, namespace)
+			put(objects, object(id, Normalize(row.SQL, namespace), nil, map[string]string{
+				CreateSQL: anchoredCreateSQL(preserved),
+				DropSQL:   "DROP TRIGGER " + NamespaceToken + "." + QuoteIdentifier(row.Name),
+			}))
+		}
 	}
-	end := toks[cut].Start
-	typ := CanonicalizeWhitespace(def[:end])
-	rest := toks[cut:]
-	return typ, rest
+	// Resolve lexical references only after every relation object exists; sqlite_schema
+	// rowid order is creation order and can place dependents before recreated parents.
+	for _, row := range schemaRows {
+		if row.Type != "view" && row.Type != "trigger" {
+			continue
+		}
+		var id model.ObjectId
+		self := row.TblName
+		if row.Type == "view" {
+			id = viewOID(row.Name)
+			self = row.Name
+		} else {
+			id = oid(model.KindTrigger, row.Name, row.TblName)
+		}
+		obj, exists := objects[id]
+		if !exists {
+			continue
+		}
+		deps := lexicalRelationDependencies(Normalize(row.SQL, namespace), relationNames, self, objects)
+		for dep := range deps {
+			obj.DependsOn.Add(dep)
+		}
+		objects[id] = obj
+	}
+	return model.NewSchemaSnapshot(objects), nil
 }
 
-func columnGenerated(def string) int {
-	up := strings.ToUpper(def)
-	if strings.Contains(up, "STORED") {
-		return 3
+func anchoredCreateSQL(normalizedCreate string) string {
+	ts := Tokens(normalizedCreate)
+	if len(ts) == 0 || ts[0].Upper != "CREATE" {
+		return normalizedCreate
 	}
-	if strings.Contains(up, "VIRTUAL") {
-		return 2
+	objectIndex := 1
+	if objectIndex < len(ts) && ts[objectIndex].Upper == "UNIQUE" {
+		objectIndex++
 	}
-	return 0
+	if objectIndex < len(ts) && ts[objectIndex].Upper == "VIRTUAL" {
+		objectIndex++
+	}
+	if objectIndex >= len(ts) || (ts[objectIndex].Upper != "TABLE" && ts[objectIndex].Upper != "INDEX" &&
+		ts[objectIndex].Upper != "VIEW" && ts[objectIndex].Upper != "TRIGGER") {
+		return normalizedCreate
+	}
+	name, ok := ObjectNameToken(ts, objectIndex)
+	if !ok {
+		return normalizedCreate
+	}
+	return ReplaceToken(normalizedCreate, name, NamespaceToken+"."+name.Text)
 }
 
-func parseTableSQL(name, sql string) *relationMeta {
-	rel := &relationMeta{Name: name, Kind: "table", SQL: sql}
-	toks := Tokens(sql)
+func parseCreateTable(sqlText, table string) parsedTable {
+	ts := Tokens(sqlText)
 	open := -1
-	for i, t := range toks {
+	for i, t := range ts {
 		if t.Text == "(" {
 			open = i
 			break
 		}
 	}
 	if open < 0 {
-		return rel
+		return parsedTable{}
 	}
-	depth := 0
-	closeTok := -1
-	for i := open; i < len(toks); i++ {
-		if toks[i].Text == "(" {
+	depth, closeTok := 0, -1
+	for i := open; i < len(ts); i++ {
+		if ts[i].Text == "(" {
 			depth++
-		} else if toks[i].Text == ")" {
+		} else if ts[i].Text == ")" {
 			depth--
 			if depth == 0 {
 				closeTok = i
@@ -169,357 +373,340 @@ func parseTableSQL(name, sql string) *relationMeta {
 		}
 	}
 	if closeTok < 0 {
-		return rel
+		return parsedTable{}
 	}
-	body := sql[toks[open].End:toks[closeTok].Start]
-	if closeTok+1 < len(toks) {
-		tail := strings.ToUpper(sql[toks[closeTok].End:])
-		rel.Strict = strings.Contains(tail, "STRICT")
-		rel.WithoutRow = strings.Contains(tail, "WITHOUT") && strings.Contains(tail, "ROWID")
-	}
-	entries := SplitTopLevelCommas(body)
-	tableCons := 0
-	for _, ent := range entries {
-		et := Tokens(ent)
-		if len(et) == 0 {
+	inner := sqlText[ts[open].End:ts[closeTok].Start]
+	items := SplitTopLevelCommas(inner)
+	var out parsedTable
+	ordinals := map[model.ObjectKind]int{}
+	for _, item := range items {
+		its := Tokens(item)
+		if len(its) == 0 {
 			continue
 		}
-		first := et[0].Upper
-		if first == "CONSTRAINT" || first == "PRIMARY" || first == "UNIQUE" || first == "FOREIGN" || first == "CHECK" {
-			tableCons++
-			headerEnd := 0
-			if first == "CONSTRAINT" {
-				headerEnd = 2
+		first := its[0].Upper
+		tableConstraint := first == "CONSTRAINT" || first == "PRIMARY" || first == "UNIQUE" || first == "CHECK" || first == "FOREIGN"
+		if tableConstraint {
+			if c, ok := constraintFromTokens(its, item, "", table, ordinals); ok {
+				out.Constraints = append(out.Constraints, c)
 			}
-			kindTok := -1
-			for i := headerEnd; i < len(et); i++ {
-				if et[i].Upper == "PRIMARY" || et[i].Upper == "UNIQUE" || et[i].Upper == "FOREIGN" || et[i].Upper == "CHECK" {
-					kindTok = i
-					break
-				}
-			}
-			if kindTok < 0 {
-				continue
-			}
-			kind := et[kindTok].Upper
-			fallback := fmt.Sprintf("%s_tck_%d", name, tableCons)
-			if kind == "PRIMARY" {
-				fallback = name + "_pk"
-			}
-			cname := constraintName(et[:kindTok], fallback)
-			if kind == "PRIMARY" || kind == "UNIQUE" {
-				lp := -1
-				for i := kindTok; i < len(et); i++ {
-					if et[i].Text == "(" {
-						lp = i
-						break
-					}
-				}
-				if lp >= 0 {
-					d, rp := 0, -1
-					for i := lp; i < len(et); i++ {
-						if et[i].Text == "(" {
-							d++
-						} else if et[i].Text == ")" {
-							d--
-							if d == 0 {
-								rp = i
-								break
-							}
-						}
-					}
-					if rp > lp {
-						cols := parseIdentList(ent[et[lp].End:et[rp].Start])
-						if kind == "PRIMARY" {
-							rel.PrimaryKey = cols
-						} else {
-							rel.Uniques = append(rel.Uniques, constraintMeta{Name: cname, Columns: cols})
-						}
-					}
-				}
-			} else if kind == "FOREIGN" {
-				lp, rp := -1, -1
-				for i := kindTok; i < len(et); i++ {
-					if et[i].Text == "(" && lp < 0 {
-						lp = i
-						d := 0
-						for j := i; j < len(et); j++ {
-							if et[j].Text == "(" {
-								d++
-							} else if et[j].Text == ")" {
-								d--
-								if d == 0 {
-									rp = j
-									break
-								}
-							}
-						}
-						break
-					}
-				}
-				cols := []string{}
-				if lp >= 0 && rp > lp {
-					cols = parseIdentList(ent[et[lp].End:et[rp].Start])
-				}
-				ri := keywordIndex(et[rp+1:], "REFERENCES")
-				cm := constraintMeta{Name: cname, Columns: cols}
-				if ri >= 0 {
-					ri += rp + 1
-					if ri+1 < len(et) {
-						cm.RefTable = UnquoteIdentifier(et[ri+1].Text)
-					}
-					if ri+2 < len(et) && et[ri+2].Text == "(" {
-						d, end := 0, -1
-						for j := ri + 2; j < len(et); j++ {
-							if et[j].Text == "(" {
-								d++
-							} else if et[j].Text == ")" {
-								d--
-								if d == 0 {
-									end = j
-									break
-								}
-							}
-						}
-						if end > 0 {
-							cm.RefColumns = parseIdentList(ent[et[ri+2].End:et[end].Start])
-						}
-					}
-					up := strings.ToUpper(ent)
-					for _, x := range []struct{ key, val string }{
-						{"ON UPDATE CASCADE", "CASCADE"}, {"ON UPDATE SET NULL", "SET NULL"}, {"ON UPDATE SET DEFAULT", "SET DEFAULT"}, {"ON UPDATE RESTRICT", "RESTRICT"}, {"ON UPDATE NO ACTION", "NO ACTION"},
-						{"ON DELETE CASCADE", "CASCADE"}, {"ON DELETE SET NULL", "SET NULL"}, {"ON DELETE SET DEFAULT", "SET DEFAULT"}, {"ON DELETE RESTRICT", "RESTRICT"}, {"ON DELETE NO ACTION", "NO ACTION"},
-					} {
-						if strings.Contains(up, x.key) {
-							if strings.HasPrefix(x.key, "ON UPDATE") {
-								cm.OnUpdate = x.val
-							} else {
-								cm.OnDelete = x.val
-							}
-						}
-					}
-				}
-				rel.FKs = append(rel.FKs, cm)
-			} else if kind == "CHECK" {
-				lp := -1
-				for i := kindTok; i < len(et); i++ {
-					if et[i].Text == "(" {
-						lp = i
-						break
-					}
-				}
-				if lp >= 0 {
-					d, rp := 0, -1
-					for i := lp; i < len(et); i++ {
-						if et[i].Text == "(" {
-							d++
-						} else if et[i].Text == ")" {
-							d--
-							if d == 0 {
-								rp = i
-								break
-							}
-						}
-					}
-					if rp > lp {
-						expr := strings.TrimSpace(ent[et[lp].Start:et[rp].End])
-						rel.Checks = append(rel.Checks, constraintMeta{Name: cname, Expression: expr})
-					}
-				}
-			}
-			continue
-		}
-		// column definition
-		cname := UnquoteIdentifier(et[0].Text)
-		typ, rest := splitTypeConstraints(ent[et[0].End:])
-		cm := columnMeta{Name: cname, Type: typ, Generated: columnGenerated(ent)}
-		restText := ent[et[0].End:]
-		if len(rest) > 0 {
-			restText = restText[rest[0].Start-et[0].End:]
-		}
-		up := strings.ToUpper(restText)
-		if strings.Contains(up, "NOT NULL") {
-			cm.NotNull = true
-		}
-		if strings.Contains(up, "PRIMARY KEY") {
-			rel.PrimaryKey = append(rel.PrimaryKey, cname)
-		}
-		if strings.Contains(up, "UNIQUE") {
-			cm.InlineUnique = true
-		}
-		if idx := strings.Index(up, "DEFAULT"); idx >= 0 {
-			toks2 := Tokens(restText[idx+len("DEFAULT"):])
-			if len(toks2) > 0 {
-				// take first token or balanced parenthesized expression
-				if toks2[0].Text == "(" {
-					d, end := 0, -1
-					for j, tk := range toks2 {
-						if tk.Text == "(" {
-							d++
-						} else if tk.Text == ")" {
-							d--
-							if d == 0 {
-								end = j
-								break
-							}
-						}
-					}
-					if end >= 0 {
-						frag := restText[idx+len("DEFAULT"):]
-						cm.Default = CanonicalizeWhitespace(frag[toks2[0].Start:toks2[end].End])
-					}
-				} else {
-					cm.Default = CanonicalizeWhitespace(toks2[0].Text)
-				}
-			}
-		}
-		if ri := strings.Index(up, "REFERENCES"); ri >= 0 {
-			rt := Tokens(restText[ri:])
-			if len(rt) > 1 {
-				cm.InlineFKTable = UnquoteIdentifier(rt[1].Text)
-				if len(rt) > 2 && rt[2].Text == "(" {
-					d, end := 0, -1
-					for j := 2; j < len(rt); j++ {
-						if rt[j].Text == "(" {
-							d++
-						} else if rt[j].Text == ")" {
-							d--
-							if d == 0 {
-								end = j
-								break
-							}
-						}
-					}
-					if end > 2 {
-						frag := restText[ri:]
-						cm.InlineFKCols = parseIdentList(frag[rt[2].Start:rt[end].End])
-					}
-				}
-			}
-		}
-		rel.Columns = append(rel.Columns, cm)
-	}
-	// merge inline foreign keys not visible in foreign_key_list parsing differences
-	for i, c := range rel.Columns {
-		if c.InlineFKTable != "" {
-			_ = i
-			rel.FKs = append(rel.FKs, constraintMeta{Name: name + "_" + c.Name + "_fk", Columns: []string{c.Name}, RefTable: c.InlineFKTable, RefColumns: c.InlineFKCols})
-		}
-		if c.InlineUnique {
-			rel.Uniques = append(rel.Uniques, constraintMeta{Name: name + "_" + c.Name + "_key", Columns: []string{c.Name}})
-		}
-	}
-	return rel
-}
-
-func indexColumns(sqlText string) []string {
-	toks := Tokens(sqlText)
-	oi := keywordIndex(toks, "ON")
-	if oi < 0 {
-		return nil
-	}
-	lp := -1
-	for i := oi; i < len(toks); i++ {
-		if toks[i].Text == "(" {
-			lp = i
-			break
-		}
-	}
-	if lp < 0 {
-		return nil
-	}
-	d, rp := 0, -1
-	for i := lp; i < len(toks); i++ {
-		if toks[i].Text == "(" {
-			d++
-		} else if toks[i].Text == ")" {
-			d--
-			if d == 0 {
-				rp = i
-				break
-			}
-		}
-	}
-	if rp <= lp {
-		return nil
-	}
-	var out []string
-	for _, part := range SplitTopLevelCommas(sqlText[toks[lp].End:toks[rp].Start]) {
-		pt := Tokens(part)
-		if len(pt) > 0 {
-			out = append(out, CanonicalizeWhitespace(part))
+		} else {
+			name := UnquoteIdentifier(its[0].Text)
+			out.Columns = append(out.Columns, columnDef{Name: name, SQL: item})
+			out.Constraints = append(out.Constraints, columnConstraints(its, item, name, table, ordinals)...)
 		}
 	}
 	return out
 }
 
-func indexWhere(sqlText string) string {
-	toks := Tokens(sqlText)
-	wi := keywordIndex(toks, "WHERE")
-	if wi < 0 {
+func constraintFromTokens(ts []Token, item, column, table string,
+	ordinals map[model.ObjectKind]int) (constraintDef, bool) {
+	i := 0
+	declared := ""
+	if i+1 < len(ts) && ts[i].Upper == "CONSTRAINT" {
+		declared = UnquoteIdentifier(ts[i+1].Text)
+		i += 2
+	}
+	var kind model.ObjectKind
+	if i < len(ts) {
+		switch ts[i].Upper {
+		case "PRIMARY":
+			kind = model.KindPrimaryKey
+		case "UNIQUE":
+			kind = model.KindUnique
+		case "CHECK":
+			kind = model.KindCheck
+		case "FOREIGN", "REFERENCES":
+			kind = model.KindForeignKey
+		default:
+			return constraintDef{}, false
+		}
+	} else {
+		return constraintDef{}, false
+	}
+	clause := strings.TrimSpace(item[ts[i].Start:])
+	cols := constraintColumns(ts, kind, column)
+	refTable, hasRef := referencedTable(ts)
+	ordinals[kind]++
+	n := ordinals[kind]
+	stem := "fk"
+	switch kind {
+	case model.KindPrimaryKey:
+		stem = "pk"
+	case model.KindUnique:
+		stem = "uk"
+	case model.KindCheck:
+		stem = "ck"
+	}
+	synthetic := table + "_" + stem
+	if n != 1 {
+		synthetic += "_" + fmt.Sprint(n)
+	}
+	if len(cols) > 0 {
+		synthetic += "_" + strings.Join(cols, "_")
+	}
+	name := declared
+	if name == "" {
+		name = synthetic
+	}
+	return constraintDef{Kind: kind, Name: name, Clause: clause, Columns: cols,
+		RefTable: refTable, HasRef: hasRef}, true
+}
+
+func columnConstraints(ts []Token, item, column, table string,
+	ordinals map[model.ObjectKind]int) []constraintDef {
+	var out []constraintDef
+	for i := 0; i < len(ts); i++ {
+		u := ts[i].Upper
+		start := u == "CONSTRAINT" || u == "PRIMARY" || u == "UNIQUE" || u == "CHECK" || u == "REFERENCES"
+		if !start {
+			continue
+		}
+		end := len(ts)
+		depth := 0
+		for j := i + 1; j < len(ts); j++ {
+			if ts[j].Text == "(" {
+				depth++
+			} else if ts[j].Text == ")" {
+				depth--
+			}
+			w := ts[j].Upper
+			if depth == 0 && (w == "CONSTRAINT" || w == "PRIMARY" || w == "UNIQUE" || w == "CHECK" ||
+				w == "REFERENCES" || w == "NOT" || w == "DEFAULT" || w == "COLLATE" || w == "GENERATED") {
+				end = j
+				break
+			}
+		}
+		sliceTs := append([]Token(nil), ts[i:end]...)
+		base := ts[i].Start
+		for k := range sliceTs {
+			sliceTs[k].Start -= base
+			sliceTs[k].End -= base
+		}
+		slice := strings.TrimSpace(item[ts[i].Start:ts[end-1].End])
+		if c, ok := constraintFromTokens(sliceTs, slice, column, table, ordinals); ok {
+			out = append(out, c)
+		}
+		i = end - 1
+	}
+	return out
+}
+
+func constraintColumns(ts []Token, kind model.ObjectKind, column string) []string {
+	if column != "" {
+		return []string{column}
+	}
+	open := -1
+	for i := 2; i < len(ts); i++ {
+		if ts[i].Text == "(" {
+			open = i
+			break
+		}
+	}
+	if open < 0 {
+		return nil
+	}
+	var cols []string
+	for i := open + 1; i < len(ts) && ts[i].Text != ")"; i++ {
+		if (ts[i].Kind == 'w' || ts[i].Kind == 'q') && ts[i].Text != "," {
+			cols = append(cols, UnquoteIdentifier(ts[i].Text))
+		}
+	}
+	return cols
+}
+
+func referencedTable(ts []Token) (string, bool) {
+	for i, t := range ts {
+		if t.Upper == "REFERENCES" && i+1 < len(ts) {
+			return UnquoteIdentifier(ts[i+1].Text), true
+		}
+	}
+	return "", false
+}
+
+func asciiUpper(value string) string { return upperASCII(value) }
+
+func tokenAfter(fragment, keyword string) string {
+	ts := Tokens(fragment)
+	for i, t := range ts {
+		if t.Upper == keyword && i+1 < len(ts) {
+			return asciiUpper(UnquoteIdentifier(ts[i+1].Text))
+		}
+	}
+	return ""
+}
+
+func containsWord(fragment, word string) bool {
+	for _, t := range Tokens(fragment) {
+		if t.Upper == word {
+			return true
+		}
+	}
+	return false
+}
+
+func generatedOf(fragment string, hidden int) string {
+	if hidden != 2 && hidden != 3 {
 		return ""
 	}
-	return CanonicalizeWhitespace(sqlText[toks[wi].End:])
-}
-
-func normalizeType(t string) string {
-	up := CanonicalizeWhitespace(t)
-	if up == "" {
-		return ""
+	ts := Tokens(fragment)
+	as := -1
+	for i, t := range ts {
+		if t.Upper == "AS" {
+			as = i
+			break
+		}
 	}
-	// SQLite affinity is deliberately not collapsed: canonical comparison keeps
-	// the declared type text, normalising only whitespace/case.
-	return up
-}
-
-func colDef(table string, c columnMeta) string {
-	return fmt.Sprintf("name=%s;type=%s;notnull=%v;default=%s;generated=%v",
-		c.Name, normalizeType(c.Type), c.NotNull, c.Default, c.Generated)
-}
-
-func colsCanonical(cols []string) string {
-	cp := append([]string(nil), cols...)
-	for i := range cp {
-		cp[i] = CanonicalizeWhitespace(cp[i])
+	open := -1
+	if as >= 0 {
+		for i := as + 1; i < len(ts); i++ {
+			if ts[i].Text == "(" {
+				open = i
+				break
+			}
+		}
 	}
-	return "[" + strings.Join(cp, ",") + "]"
-}
-
-func pkDef(table string, cols []string) string {
-	return "table=" + table + ";columns=" + colsCanonical(cols)
-}
-func uniqueDef(table string, c constraintMeta) string {
-	return "name=" + c.Name + ";table=" + table + ";columns=" + colsCanonical(c.Columns)
-}
-func fkDef(table string, c constraintMeta) string {
-	ou, od := c.OnUpdate, c.OnDelete
-	if ou == "" {
-		ou = "NO ACTION"
+	prefix := "virtual:"
+	if hidden == 3 {
+		prefix = "stored:"
 	}
-	if od == "" {
-		od = "NO ACTION"
+	if open < 0 {
+		return prefix
 	}
-	return fmt.Sprintf("name=%s;table=%s;columns=%s;referencedTable=%s;referencedColumns=%s;onUpdate=%s;onDelete=%s",
-		c.Name, table, colsCanonical(c.Columns), c.RefTable, colsCanonical(c.RefColumns), ou, od)
-}
-func checkDef(table string, c constraintMeta) string {
-	return "name=" + c.Name + ";table=" + table + ";expression=" + CanonicalizeWhitespace(c.Expression)
-}
-
-func attrs(kv ...string) map[string]string {
-	m := map[string]string{}
-	for i := 0; i+1 < len(kv); i += 2 {
-		m[kv[i]] = kv[i+1]
+	depth, closeTok := 0, -1
+	for i := open; i < len(ts); i++ {
+		if ts[i].Text == "(" {
+			depth++
+		} else if ts[i].Text == ")" {
+			depth--
+			if depth == 0 {
+				closeTok = i
+				break
+			}
+		}
 	}
-	return m
+	expr := ""
+	if closeTok > open {
+		expr = strings.TrimSpace(fragment[ts[open].End:ts[closeTok].Start])
+	}
+	return prefix + CanonicalizeWhitespace(expr)
 }
 
-func add(objects map[model.ObjectId]model.SchemaObject, id model.ObjectId, def string, deps []model.ObjectId, at map[string]string) {
-	objects[id] = model.NewSchemaObject(id, model.Definition(def), deps, at)
+func foreignKeyCanonical(rows []fkRow) []string {
+	groups := map[int][]fkRow{}
+	for _, row := range rows {
+		groups[row.ID] = append(groups[row.ID], row)
+	}
+	ids := make([]int, 0, len(groups))
+	for id := range groups {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		rs := groups[id]
+		sort.Slice(rs, func(i, j int) bool { return rs[i].Seq < rs[j].Seq })
+		parts := make([]string, len(rs))
+		for i, r := range rs {
+			parts[i] = strings.Join([]string{r.Table, r.From, r.To, r.OnUpdate, r.OnDelete, r.Match}, ":")
+		}
+		out = append(out, strings.Join(parts, ","))
+	}
+	return out
 }
 
-func queryRows(ctx context.Context, conn spi.Conn, sql string, args ...any) ([][]any, error) {
-	rows, err := conn.QueryContext(ctx, sql, args...)
+type indexKeyJSON struct {
+	Cid  int    `json:"cid"`
+	Name any    `json:"name"`
+	Desc bool   `json:"desc"`
+	Coll string `json:"coll"`
+}
+type indexMetadataJSON struct {
+	Origin  string         `json:"origin"`
+	Unique  bool           `json:"unique"`
+	Partial bool           `json:"partial"`
+	Keys    []indexKeyJSON `json:"keys"`
+}
+
+func readIndexMetadata(ctx context.Context, conn spi.Conn, qn, table string) (map[string]string, error) {
+	rowsRaw, err := queryRows(ctx, conn, "PRAGMA "+qn+".index_list("+StringLiteral(table)+")")
+	if err != nil {
+		return nil, err
+	}
+	var rows []indexListRow
+	for _, r := range rowsRaw {
+		if len(r) >= 5 {
+			rows = append(rows, indexListRow{Seq: intv(r[0]), Name: strv(r[1]), Unique: intv(r[2]),
+				Origin: strv(r[3]), Partial: intv(r[4])})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Seq < rows[j].Seq })
+	out := map[string]string{}
+	for _, row := range rows {
+		xraw, err := queryRows(ctx, conn, "PRAGMA "+qn+".index_xinfo("+StringLiteral(row.Name)+")")
+		if err != nil {
+			return nil, err
+		}
+		var xs []indexXInfoRow
+		for _, r := range xraw {
+			if len(r) >= 6 {
+				xs = append(xs, indexXInfoRow{Seqno: intv(r[0]), Cid: intv(r[1]), Name: strv(r[2]),
+					HasName: r[2] != nil, Desc: intv(r[3]), Coll: strv(r[4]), Key: intv(r[5])})
+			}
+		}
+		sort.Slice(xs, func(i, j int) bool { return xs[i].Seqno < xs[j].Seqno })
+		keys := []indexKeyJSON{}
+		for _, x := range xs {
+			if x.Key == 0 {
+				continue
+			}
+			var name any
+			if x.HasName {
+				name = x.Name
+			}
+			keys = append(keys, indexKeyJSON{Cid: x.Cid, Name: name, Desc: x.Desc != 0, Coll: x.Coll})
+		}
+		buf, err := json.Marshal(indexMetadataJSON{Origin: row.Origin, Unique: row.Unique != 0,
+			Partial: row.Partial != 0, Keys: keys})
+		if err != nil {
+			return nil, err
+		}
+		out[row.Name] = string(buf)
+	}
+	return out, nil
+}
+
+func lexicalRelationDependencies(sqlText string, relationNames map[string]bool,
+	self string, objects map[model.ObjectId]model.SchemaObject) model.ObjectSet {
+	deps := model.NewObjectSet()
+	for _, t := range Tokens(sqlText) {
+		if t.Kind != 'w' && t.Kind != 'q' {
+			continue
+		}
+		name := UnquoteIdentifier(t.Text)
+		if !relationNames[key(name)] || key(name) == key(self) {
+			continue
+		}
+		for id := range objects {
+			candidateName := id.Name
+			if id.Kind == model.KindOther {
+				if idx := strings.Index(candidateName, ":"); idx >= 0 {
+					candidateName = candidateName[idx+1:]
+				}
+			}
+			if (id.Kind == model.KindTable || id.Kind == model.KindView || id.Kind == model.KindOther) &&
+				key(candidateName) == key(name) {
+				deps.Add(id)
+			}
+		}
+	}
+	return deps
+}
+
+// --- small row-access helpers ---------------------------------------------
+
+func queryRows(ctx context.Context, conn spi.Conn, sqlText string, args ...any) ([][]any, error) {
+	rows, err := conn.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -571,262 +758,3 @@ func intv(v any) int {
 		return 0
 	}
 }
-func boolv(v any) bool { return intv(v) != 0 }
-
-type tableListRow struct {
-	Schema, Name, Type string
-	Ncol               int
-	WR, Strict         bool
-}
-
-// ReadSnapshot reads one attached SQLite schema.
-func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.SchemaSnapshot, error) {
-	objects := map[model.ObjectId]model.SchemaObject{}
-	qn := QuoteIdentifier(namespace)
-	rows, err := queryRows(ctx, conn, "PRAGMA "+qn+".table_list")
-	if err != nil {
-		return model.SchemaSnapshot{}, err
-	}
-	var tables []tableListRow
-	shadows := map[string]bool{}
-	for _, r := range rows {
-		if len(r) < 6 {
-			continue
-		}
-		tr := tableListRow{Name: strv(r[1]), Type: strv(r[2]), Ncol: intv(r[3]), WR: boolv(r[4]), Strict: boolv(r[5])}
-		if strings.HasPrefix(tr.Name, "sqlite_") {
-			continue
-		}
-		if tr.Type == "shadow" {
-			shadows[tr.Name] = true
-			continue
-		}
-		if tr.Type == "table" || tr.Type == "view" {
-			tables = append(tables, tr)
-		}
-	}
-	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
-	schemaRows, err := queryRows(ctx, conn, "SELECT type, name, tbl_name, sql FROM "+qn+".sqlite_schema")
-	if err != nil {
-		return model.SchemaSnapshot{}, err
-	}
-	type srow struct{ typ, name, tbl, sql string }
-	smap := map[string]srow{}
-	var sqlRows []srow
-	for _, r := range schemaRows {
-		if len(r) < 4 {
-			continue
-		}
-		sr := srow{strv(r[0]), strv(r[1]), strv(r[2]), strv(r[3])}
-		sqlRows = append(sqlRows, sr)
-		smap[sr.typ+"/"+sr.name] = sr
-	}
-	rels := map[string]*relationMeta{}
-	for _, t := range tables {
-		sqlText := ""
-		if sr, ok := smap[t.Type+"/"+t.Name]; ok {
-			sqlText = sr.sql
-		}
-		var rel *relationMeta
-		if t.Type == "table" {
-			rel = parseTableSQL(t.Name, sqlText)
-			rel.Strict = t.Strict
-			rel.WithoutRow = t.WR
-		} else {
-			rel = &relationMeta{Name: t.Name, Kind: "view", SQL: sqlText}
-		}
-		rels[t.Name] = rel
-		// xinfo supplies authoritative nullability/defaults, including ALTER additions.
-		xr, err := queryRows(ctx, conn, "PRAGMA "+qn+".table_xinfo("+StringLiteral(t.Name)+")")
-		if err == nil {
-			rel.Columns = rel.Columns[:0]
-			for _, x := range xr {
-				if len(x) < 5 {
-					continue
-				}
-				rel.Columns = append(rel.Columns, columnMeta{Name: strv(x[1]), Type: strv(x[2]), NotNull: boolv(x[3]), Default: CanonicalizeWhitespace(strv(x[4])), PKOrdinal: intv(x[5])})
-			}
-		}
-	}
-	// table objects, columns, and table constraints
-	for _, t := range tables {
-		rel := rels[t.Name]
-		if t.Type == "table" {
-			parts := []string{"type=table"}
-			if rel.Strict {
-				parts = append(parts, "strict=true")
-			}
-			if rel.WithoutRow {
-				parts = append(parts, "withoutRowid=true")
-			}
-			add(objects, tableOID(t.Name), strings.Join(parts, ";"), nil, attrs("sql", NormalizePreserveCase(rel.SQL, namespace), "table", t.Name))
-			pkcols := append([]string(nil), rel.PrimaryKey...)
-			if len(pkcols) == 0 {
-				type pkc struct {
-					name string
-					ord  int
-				}
-				var arr []pkc
-				for _, c := range rel.Columns {
-					if c.PKOrdinal > 0 {
-						arr = append(arr, pkc{c.Name, c.PKOrdinal})
-					}
-				}
-				sort.Slice(arr, func(i, j int) bool { return arr[i].ord < arr[j].ord })
-				for _, x := range arr {
-					pkcols = append(pkcols, x.name)
-				}
-			}
-			for _, c := range rel.Columns {
-				add(objects, oid(model.KindColumn, c.Name, t.Name), colDef(t.Name, c), []model.ObjectId{tableOID(t.Name)}, attrs("table", t.Name, "type", c.Type, "notnull", fmt.Sprint(c.NotNull), "default", c.Default))
-			}
-			if len(pkcols) > 0 {
-				add(objects, oid(model.KindPrimaryKey, t.Name+"_pk", t.Name), pkDef(t.Name, pkcols), []model.ObjectId{tableOID(t.Name)}, attrs("table", t.Name, "columns", strings.Join(pkcols, ",")))
-			}
-			for _, u := range rel.Uniques {
-				deps := []model.ObjectId{tableOID(t.Name)}
-				add(objects, oid(model.KindUnique, u.Name, t.Name), uniqueDef(t.Name, u), deps, attrs("table", t.Name, "columns", strings.Join(u.Columns, ",")))
-			}
-			// foreign keys from pragma are authoritative for inline unnamed actions
-			fkr, err := queryRows(ctx, conn, "PRAGMA "+qn+".foreign_key_list("+StringLiteral(t.Name)+")")
-			if err == nil && len(fkr) > 0 {
-				type ag struct {
-					cols, refs  []string
-					table, u, d string
-				}
-				groups := map[int]*ag{}
-				var ids []int
-				for _, r := range fkr {
-					if len(r) < 7 {
-						continue
-					}
-					id := intv(r[0])
-					g := groups[id]
-					if g == nil {
-						g = &ag{table: strv(r[2]), u: strv(r[5]), d: strv(r[6])}
-						groups[id] = g
-						ids = append(ids, id)
-					}
-					g.cols = append(g.cols, strv(r[3]))
-					g.refs = append(g.refs, strv(r[4]))
-				}
-				sort.Ints(ids)
-				for n, id := range ids {
-					g := groups[id]
-					name := t.Name + "_fk_" + fmt.Sprint(id)
-					// Prefer parser names when shape/order matches; table constraints commonly have deliberate names.
-					for _, parsed := range rel.FKs {
-						if strings.Join(parsed.Columns, ",") == strings.Join(g.cols, ",") && parsed.RefTable == g.table {
-							name = parsed.Name
-							if parsed.OnUpdate != "" {
-								g.u = parsed.OnUpdate
-							}
-							if parsed.OnDelete != "" {
-								g.d = parsed.OnDelete
-							}
-							break
-						}
-					}
-					_ = n
-					cm := constraintMeta{Name: name, Columns: g.cols, RefTable: g.table, RefColumns: g.refs, OnUpdate: g.u, OnDelete: g.d}
-					add(objects, oid(model.KindForeignKey, name, t.Name), fkDef(t.Name, cm), []model.ObjectId{tableOID(t.Name), tableOID(g.table)}, attrs("table", t.Name, "columns", strings.Join(g.cols, ","), "referencedTable", g.table, "referencedColumns", strings.Join(g.refs, ",")))
-				}
-			}
-			for _, ck := range rel.Checks {
-				add(objects, oid(model.KindCheck, ck.Name, t.Name), checkDef(t.Name, ck), []model.ObjectId{tableOID(t.Name)}, attrs("table", t.Name, "expression", ck.Expression))
-			}
-		} else if t.Type == "view" {
-			def := "sql=" + Normalize(rel.SQL, namespace)
-			add(objects, viewOID(t.Name), def, nil, attrs("sql", NormalizePreserveCase(rel.SQL, namespace), "view", t.Name))
-		}
-	}
-	// indexes
-	for _, sr := range sqlRows {
-		if sr.typ != "index" || sr.sql == "" {
-			continue
-		}
-		parent := sr.tbl
-		if _, ok := rels[parent]; !ok {
-			continue
-		}
-		cols := indexColumns(sr.sql)
-		where := indexWhere(sr.sql)
-		unique := strings.Contains(strings.ToUpper(sr.sql), "UNIQUE INDEX")
-		def := fmt.Sprintf("table=%s;columns=%s;unique=%v;where=%s", parent, colsCanonical(cols), unique, CanonicalizeWhitespace(where))
-		add(objects, oid(model.KindIndex, sr.name, parent), def, []model.ObjectId{tableOID(parent)}, attrs("sql", NormalizePreserveCase(sr.sql, namespace), "table", parent))
-	}
-	// triggers
-	for _, sr := range sqlRows {
-		if sr.typ != "trigger" || sr.sql == "" {
-			continue
-		}
-		parent := sr.tbl
-		base := tableOID(parent)
-		if _, ok := objects[base]; !ok {
-			base = viewOID(parent)
-		}
-		def := "sql=" + Normalize(sr.sql, namespace)
-		add(objects, oid(model.KindTrigger, sr.name, parent), def, []model.ObjectId{base}, attrs("sql", NormalizePreserveCase(sr.sql, namespace), "table", parent))
-	}
-	// unsupported virtual tables and shadows
-	for _, sr := range sqlRows {
-		if sr.typ == "table" && strings.Contains(strings.ToUpper(sr.sql), "VIRTUAL TABLE") {
-			id := model.ObjectId{Kind: model.KindOther, Name: "virtual:" + sr.name}
-			add(objects, id, "type=virtualTable;module=unknown;sql="+Normalize(sr.sql, namespace), nil, attrs("category", "virtualTable"))
-		}
-	}
-	for sh := range shadows {
-		id := model.ObjectId{Kind: model.KindOther, Name: "shadow:" + sh}
-		add(objects, id, "type=shadowTable", nil, attrs("category", "virtualTable"))
-	}
-	// dependency extraction for views/triggers/indexes after all relations exist.
-	for id, obj := range objects {
-		if id.Kind != model.KindView && id.Kind != model.KindTrigger && id.Kind != model.KindIndex {
-			continue
-		}
-		sqlText := obj.Attributes["sql"]
-		if sqlText == "" {
-			continue
-		}
-		deps := []model.ObjectId{}
-		if obj.DependsOn != nil {
-			deps = obj.DependsOn.Sorted()
-		}
-		seen := model.NewObjectSet(deps...)
-		for rid := range objects {
-			if rid == id || (rid.Kind != model.KindTable && rid.Kind != model.KindView && rid.Kind != model.KindOther) {
-				continue
-			}
-			name := rid.Name
-			if rid.Kind == model.KindOther {
-				if strings.HasPrefix(name, "virtual:") || strings.HasPrefix(name, "shadow:") {
-					name = strings.SplitN(name, ":", 2)[1]
-				}
-			}
-			if referencesIdentifier(sqlText, name) {
-				if !seen.Has(rid) {
-					deps = append(deps, rid)
-					seen.Add(rid)
-				}
-			}
-		}
-		obj.DependsOn = model.NewObjectSet(deps...)
-		objects[id] = obj
-	}
-	return model.NewSchemaSnapshot(objects), nil
-}
-
-func referencesIdentifier(sqlText, name string) bool {
-	for _, t := range Tokens(sqlText) {
-		if t.Kind == 'w' || t.Kind == 'q' {
-			if strings.EqualFold(UnquoteIdentifier(t.Text), name) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// RenderCreateSQL renders a desired object's stored fragment. It is used by
-// the render file and tests.
-func RenderCreateSQL(id model.ObjectKind) {}

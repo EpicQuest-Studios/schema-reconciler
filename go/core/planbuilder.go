@@ -56,6 +56,7 @@ type planBuilder struct {
 	pruneFilter     ObjectFilter
 	options         spi.RenderOptions
 	renamedParents  map[string]string
+	approvedDrops   model.ObjectSet
 }
 
 func newPlanBuilder(d spi.Dialect, targetNamespace string,
@@ -109,6 +110,10 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 		retireSet.Add(id)
 	}
 	pruneApproved := pb.pruneApproved(differences, retireSet)
+	for _, hint := range renamed {
+		delete(pruneApproved, hint.From)
+	}
+	pb.approvedDrops = pruneApproved
 	pruned := pb.suppressedUnexpected(differences, pruneApproved)
 
 	// a parent rename carries its same-named children along: their
@@ -185,6 +190,9 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 		// exists after the rename ran
 		renameChanges = append(renameChanges, early...)
 		changes = append(changes, late...)
+	}
+	if err := pb.applyCompoundCoverage(&changes, coveredByParent); err != nil {
+		return nil, err
 	}
 	if err := pb.addDependentRebuilds(&changes, coveredByParent, pruned); err != nil {
 		return nil, err
@@ -476,7 +484,6 @@ func (pb *planBuilder) renderRetired(difference model.Difference) ([]model.Plann
 	return rendered, nil
 }
 
-
 func containedInUnexpectedParent(id model.ObjectId, prereqs model.ObjectSet,
 	unexpected model.ObjectSet) bool {
 	if _, containedKind := pruneContained[id.Kind]; !containedKind || id.Parent == "" {
@@ -516,8 +523,79 @@ func mirroredOnUnexpected(id model.ObjectId, prereqs model.ObjectSet,
 	return false
 }
 
+func (pb *planBuilder) applyCompoundCoverage(changes *[]model.PlannedChange,
+	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition) error {
+	if _, ok := pb.dialect.(spi.CompoundCoverer); !ok {
+		return nil
+	}
+	coveredTargets := model.NewObjectSet()
+	representatives := map[int]bool{}
+	firstByCoverage := map[string]int{}
+	coverage := map[int][]model.ObjectId{}
+	for i, change := range *changes {
+		children := spi.CoveredByCompoundChange(pb.dialect, change, pb.desired, pb.actual)
+		if len(children) == 0 {
+			continue
+		}
+		coverage[i] = children
+		keys := make([]string, len(children))
+		for j, id := range children {
+			keys[j] = id.String()
+		}
+		slices.Sort(keys)
+		coverageKey := strings.Join(keys, "\x00")
+		if _, exists := firstByCoverage[coverageKey]; !exists {
+			firstByCoverage[coverageKey] = i
+			representatives[i] = true
+		}
+		for _, child := range children {
+			coveredTargets.Add(child)
+		}
+	}
+	if len(coveredTargets) == 0 {
+		return nil
+	}
+	kept := (*changes)[:0]
+	indexMap := map[int]int{}
+	for i, change := range *changes {
+		if coveredTargets.Has(change.Target) && !representatives[i] {
+			continue
+		}
+		indexMap[i] = len(kept)
+		kept = append(kept, change)
+	}
+	*changes = kept
+	for original, children := range coverage {
+		if !representatives[original] {
+			continue
+		}
+		newIndex, exists := indexMap[original]
+		if !exists {
+			continue
+		}
+		parent := (*changes)[newIndex].Target
+		for _, child := range children {
+			object, ok := pb.desired.Objects[child]
+			if !ok {
+				return NewPlanningErrorf("namespace '%s': dialect claims compound change %s covers %s, which is not in the desired snapshot",
+					pb.targetNamespace, parent, child)
+			}
+			m := coveredByParent[parent]
+			if m == nil {
+				m = map[model.ObjectId]model.Definition{}
+				coveredByParent[parent] = m
+			}
+			m[child] = object.Definition
+		}
+	}
+	return nil
+}
+
 func (pb *planBuilder) render(difference model.Difference) ([]model.PlannedChange, error) {
 	options := pb.options
+	if len(pb.approvedDrops) > 0 {
+		options.ApprovedDrops = pb.approvedDrops.Sorted()
+	}
 	if difference.Type == model.DifferenceUnexpected && len(pb.renamedParents) > 0 {
 		options.RenamedParents = pb.renamedParents
 	}
@@ -873,8 +951,12 @@ func coverRecreatedChildren(d spi.Dialect, dropped model.ObjectId,
 // was issued by another engine instance. A recreated object's CREATE half
 // covers the same children a MISSING create does.
 func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Difference,
-	desired model.SchemaSnapshot, changes []model.PlannedChange,
+	desired model.SchemaSnapshot, changes []model.PlannedChange, actuals ...model.SchemaSnapshot,
 ) (map[model.ObjectId]map[model.ObjectId]model.Definition, error) {
+	actual := desired
+	if len(actuals) > 0 {
+		actual = actuals[0]
+	}
 	covered := map[model.ObjectId]map[model.ObjectId]model.Definition{}
 	for _, diff := range differences {
 		if diff.Type != model.DifferenceMissing {
@@ -902,6 +984,18 @@ func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Diffe
 			if _, ok := desired.Objects[c.Target]; ok {
 				coverRecreatedChildren(d, c.Target, desired, covered)
 			}
+		}
+		for _, child := range spi.CoveredByCompoundChange(d, c, desired, actual) {
+			object, ok := desired.Objects[child]
+			if !ok {
+				continue
+			}
+			m := covered[c.Target]
+			if m == nil {
+				m = map[model.ObjectId]model.Definition{}
+				covered[c.Target] = m
+			}
+			m[child] = object.Definition
 		}
 	}
 	return covered, nil

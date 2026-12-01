@@ -47,7 +47,7 @@ class Pool implements SqlDataSource {
     async connect(): Promise<SqlConnection> {
         const real = new SqliteConnection(attachAll(new DatabaseSync(":memory:")));
         this.issued.push(real);
-        return {
+        const pooled: SqlConnection & { deferDetach(schema: string): void } = {
             metadata: () => real.metadata(),
             execute: sql => real.execute(sql),
             query: (sql, params) => real.query(sql, params),
@@ -55,8 +55,10 @@ class Pool implements SqlDataSource {
             setAutoCommit: on => real.setAutoCommit(on),
             commit: () => real.commit(),
             rollback: () => real.rollback(),
+            deferDetach: (schema: string) => real.deferDetach(schema),
             close: () => Promise.resolve(),
         };
+        return pooled;
     }
 
     realConnections(): readonly SqliteConnection[] {
@@ -104,6 +106,9 @@ async function executeDdl(sql: string, c: SqlConnection): Promise<void> {
         const name = m[6]!, clause = m[7] ?? "";
         if (op === "DROP") {
             await rebuildTableConstraint(c, ns, table, name, undefined);
+        } else if (/^\s*CHECK\b/i.test(clause)) {
+            await c.execute("ALTER TABLE " + q(ns) + "." + q(table)
+                    + " ADD CONSTRAINT " + q(name) + " " + clause);
         } else {
             await rebuildTableConstraint(c, ns, table, undefined, { name, clause });
         }
@@ -173,7 +178,8 @@ dialectConformanceSuite({
     serialColumnDdl: () => "INTEGER PRIMARY KEY AUTOINCREMENT",
     triggerScript: () => `CREATE TABLE users (id bigint, name text);
 CREATE TRIGGER users_bump AFTER INSERT ON users BEGIN SELECT 1; END`,
-    // SQLite 3.53+ renders DROP NOT NULL in place and default-only drift as a
-    // semantically safe rebuild; SET NOT NULL remains destructive.
+    // SQLite 3.53+ renders DROP NOT NULL in place; default drift uses the
+    // generalized table rebuild, which is destructive, and SET NOT NULL validates.
     columnAlterSupported: () => true,
+    columnDefaultRebuildDestructive: () => true,
 });

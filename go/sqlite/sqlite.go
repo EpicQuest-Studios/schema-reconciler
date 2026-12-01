@@ -26,6 +26,9 @@ var (
 	_ spi.ChildrenCoverer = Dialect{}
 	_ spi.StatementDumper = Dialect{}
 	_ spi.NameScoper      = Dialect{}
+	_ spi.CompoundCoverer = Dialect{}
+	_ spi.ChangeValidator = Dialect{}
+	_ spi.RenameRenderer  = Dialect{}
 )
 
 func init() { core.RegisterDialect(Dialect{}) }
@@ -36,13 +39,24 @@ func New() Dialect { return Dialect{} }
 func (Dialect) ID() string { return "sqlite" }
 
 func (Dialect) Supports(meta spi.DatabaseMetadata) bool {
-	return strings.EqualFold(meta.DatabaseProductName, "sqlite") && meta.DatabaseMajorVersion >= 3
+	if !strings.EqualFold(meta.DatabaseProductName, "sqlite") || meta.SQLiteVersion == "" {
+		return false
+	}
+	parts := strings.Split(meta.SQLiteVersion, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	return err1 == nil && err2 == nil && (major > 3 || (major == 3 && minor >= 37))
 }
 
 func (Dialect) Capabilities() spi.DialectCapabilities {
-	return spi.NewDialectCapabilities(true, false,
+	caps := spi.NewDialectCapabilities(true, false,
 		model.KindTable, model.KindColumn, model.KindPrimaryKey, model.KindUnique,
 		model.KindForeignKey, model.KindCheck, model.KindIndex, model.KindView, model.KindTrigger)
+	caps.LexicalNamespaceAnchoring = true
+	return caps
 }
 
 // MetadataProbe queries SELECT sqlite_version().
@@ -51,12 +65,20 @@ func MetadataProbe(ctx context.Context, conn spi.Executor) (spi.DatabaseMetadata
 	if err := conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version); err != nil {
 		return spi.DatabaseMetadata{}, err
 	}
-	major := 0
+	major, minor, patch := 0, 0, 0
 	parts := strings.Split(version, ".")
 	if len(parts) > 0 {
 		major, _ = strconv.Atoi(parts[0])
 	}
-	return spi.DatabaseMetadata{DatabaseProductName: "SQLite", DatabaseMajorVersion: major}, nil
+	if len(parts) > 1 {
+		minor, _ = strconv.Atoi(parts[1])
+	}
+	if len(parts) > 2 {
+		patch, _ = strconv.Atoi(parts[2])
+	}
+	sl.SetSQLiteRuntimeVersion(major, minor)
+	return spi.DatabaseMetadata{DatabaseProductName: "SQLite", DatabaseMajorVersion: major,
+		DatabaseMinorVersion: minor, DatabasePatchVersion: patch, SQLiteVersion: version}, nil
 }
 
 func sqliteBusy(err error) bool {
@@ -72,27 +94,24 @@ func (Dialect) AcquireLock(ctx context.Context, conn spi.Conn, namespace string,
 	if timeout < 0 {
 		timeout = 0
 	}
+	row := conn.QueryRowContext(ctx, "PRAGMA busy_timeout")
+	previous := 0
+	_ = row.Scan(&previous)
+	restore := func() {
+		_, _ = conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.Itoa(previous))
+	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(timeout.Milliseconds(), 10)); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(timeout + 250*time.Millisecond)
-	for {
-		_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-		if err == nil {
-			return nil
-		}
-		if !sqliteBusy(err) || time.Now().After(deadline) {
-			if sqliteBusy(err) {
-				return core.NewLockTimeoutErrorf("timeout acquiring SQLite write lock on namespace %s", namespace).WithCause(err)
-			}
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
+	_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	restore()
+	if err == nil {
+		return nil
 	}
+	if sqliteBusy(err) {
+		return core.NewLockTimeoutErrorf("timeout acquiring SQLite write lock on namespace %s", namespace).WithCause(err)
+	}
+	return err
 }
 
 func (Dialect) ReleaseLock(ctx context.Context, conn spi.Conn, namespace string) error { return nil }
@@ -120,9 +139,13 @@ func (Dialect) DropScratchNamespace(ctx context.Context, conn spi.Conn, scratchN
 	_, _ = conn.ExecContext(ctx, "ROLLBACK TO SAVEPOINT rcl_scratch")
 	_, _ = conn.ExecContext(ctx, "RELEASE SAVEPOINT rcl_scratch")
 	if _, err := conn.ExecContext(ctx, "DETACH DATABASE "+q); err != nil {
-		if d, ok := conn.(deferredDetacher); ok {
-			d.DeferDetach(scratchNamespace)
+		if sqliteBusy(err) {
+			if d, ok := conn.(deferredDetacher); ok {
+				d.DeferDetach(scratchNamespace)
+				return nil
+			}
 		}
+		return err
 	}
 	return nil
 }
@@ -172,6 +195,51 @@ func (Dialect) CoveredChildren(created model.Difference, desired model.SchemaSna
 }
 func (Dialect) DumpStatements(object model.SchemaObject) []string { return sl.DumpStatements(object) }
 func (Dialect) NameScopes(id model.ObjectId) []string             { return sl.NameScopes(id) }
+
+func (Dialect) CoveredByCompoundChange(change model.PlannedChange, desired, actual model.SchemaSnapshot) []model.ObjectId {
+	return sl.CoveredByCompoundChange(change, desired)
+}
+
+var fkCheckRE = regexp.MustCompile(`(?i)foreign_key_check\s*\(\s*["']?([^")']+)`)
+
+func (Dialect) ValidateChange(ctx context.Context, conn spi.Conn, change model.PlannedChange, targetNamespace string) error {
+	for _, stmt := range change.Statements {
+		m := fkCheckRE.FindStringSubmatch(stmt)
+		if m == nil {
+			continue
+		}
+		rows, err := conn.QueryContext(ctx, stmt)
+		if err != nil {
+			return err
+		}
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if count > 0 {
+			return &sqliteValidationError{table: m[1], violations: count}
+		}
+	}
+	return nil
+}
+
+type sqliteValidationError struct {
+	table      string
+	violations int
+}
+
+func (e *sqliteValidationError) Error() string {
+	return "foreign_key_check(" + e.table + ") returned " + strconv.Itoa(e.violations) + " violation row(s)"
+}
+
+func (Dialect) RenderRename(from, to model.ObjectId, actual, desired model.SchemaSnapshot,
+	targetNamespace string) ([]model.PlannedChange, error) {
+	return sl.RenderRename(from, to, actual, targetNamespace)
+}
 
 // --- database/sql session adapter -----------------------------------------
 // database/sql transactions always use SQLite's deferred BEGIN, which prevents
@@ -252,40 +320,52 @@ func (c *Conn) SetAutoCommit(ctx context.Context, on bool) error {
 }
 func (c *Conn) Commit(ctx context.Context) error {
 	if !c.inTx {
-		c.flushDetach(ctx)
+		if err := c.flushDetach(ctx); err != nil {
+			return err
+		}
 		return nil
 	}
 	_, err := c.conn.ExecContext(ctx, "COMMIT")
 	if err == nil || strings.Contains(strings.ToLower(err.Error()), "no transaction is active") {
 		c.inTx = false
-		c.flushDetach(ctx)
+		if err := c.flushDetach(ctx); err != nil {
+			return err
+		}
 		return nil
 	}
 	return err
 }
 func (c *Conn) Rollback(ctx context.Context) error {
 	if !c.inTx {
-		c.flushDetach(ctx)
+		if err := c.flushDetach(ctx); err != nil {
+			return err
+		}
 		return nil
 	}
 	_, err := c.conn.ExecContext(ctx, "ROLLBACK")
 	if err == nil || strings.Contains(strings.ToLower(err.Error()), "no transaction is active") {
 		c.inTx = false
-		c.flushDetach(ctx)
+		if err := c.flushDetach(ctx); err != nil {
+			return err
+		}
 		return nil
 	}
 	return err
 }
 func (c *Conn) DeferDetach(namespace string) { c.detach = append(c.detach, namespace) }
-func (c *Conn) flushDetach(ctx context.Context) {
+func (c *Conn) flushDetach(ctx context.Context) error {
 	if len(c.detach) == 0 {
-		return
+		return nil
 	}
 	pending := c.detach
 	c.detach = nil
+	var first error
 	for _, ns := range pending {
-		_, _ = c.conn.ExecContext(ctx, "DETACH DATABASE "+sl.QuoteIdentifier(ns))
+		if _, err := c.conn.ExecContext(ctx, "DETACH DATABASE "+sl.QuoteIdentifier(ns)); err != nil && first == nil {
+			first = err
+		}
 	}
+	return first
 }
 func (c *Conn) Close() error {
 	if c.closed {
@@ -296,6 +376,10 @@ func (c *Conn) Close() error {
 		_, _ = c.conn.ExecContext(context.Background(), "ROLLBACK")
 		c.inTx = false
 	}
-	c.flushDetach(context.Background())
-	return c.conn.Close()
+	flushErr := c.flushDetach(context.Background())
+	closeErr := c.conn.Close()
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }

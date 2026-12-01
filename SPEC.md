@@ -20,7 +20,7 @@ The specification defines semantics, not a programming-language syntax. The norm
 
 ## Document conventions
 
-- Sections 1–11 and Appendix A define required behaviour. The preface, examples and rationale embedded in them, and Appendices B and C are background and establish no requirements.
+- Sections 1–11 define required behaviour. Appendix A defines required behaviour for PostgreSQL dialects and Appendix D for SQLite dialects. The preface, examples and rationale embedded in them, and Appendices B and C are background and establish no requirements.
 - Requirements are stated in plain words: **must** is binding, **should** is a recommendation an implementation may deviate from for good reason, **may** marks a permitted option.
 - Text in `monospace` is program text, SQL, a stable identifier or a conceptual type or operation name. Capitalization in this document is canonical for the specification, not a prescription for capitalization in any programming language.
 - Structural definitions use language-neutral types: `string`, `boolean`, `integer`, `duration`, `list of T`, `set of T`, `ordered map of K to V`, and `T or absent`. They are semantic types, not references to a particular standard library.
@@ -105,6 +105,7 @@ The specification defines semantics, not a programming-language syntax. The norm
 |---|---|
 | SQL:2023 (ISO/IEC 9075) | Namespace, schema-object and dependency terminology |
 | PostgreSQL 14–19 documentation, SQL command reference | Versioned command coverage in Appendix C and the PostgreSQL profile in Appendix A |
+| SQLite SQL and `PRAGMA` documentation, including `ALTER TABLE` | Versioned feature gates, catalog inspection and safe table-rebuild ordering in Appendix D |
 | UTF-8 (RFC 3629) | Required encoding of scripts, SQL output and canonical text |
 | SHA-256 (FIPS 180-4 / RFC 6234) | Snapshot fingerprints (5.7) |
 | Semantic Versioning 2.0.0 | Version compatibility (10.1) |
@@ -119,7 +120,7 @@ This specification defines a library that brings a relational database schema to
 - a **Service Provider Interface (SPI)** implemented once per database product (a *dialect*),
 - the **reconciliation algorithm** shared by all dialects,
 - a **conformance suite** (TCK) that every dialect must pass,
-- the **PostgreSQL profile**, which is the reference implementation (Appendix A).
+- the **PostgreSQL profile**, which is the reference implementation (Appendix A), and the **SQLite profile** (Appendix D).
 
 ### 1.2 Motivation
 
@@ -285,7 +286,7 @@ structure DesiredState {
 
 Every binding must provide construction from an in-memory string and from a UTF-8 file or path. It may additionally provide resource- or stream-based construction idiomatic to the platform. Construction reads the complete script once; read failures surface as `DesiredStateError`.
 
-Namespace references inside the script must be written as the placeholder `${namespace}`, for example `CREATE TABLE ${namespace}.plans (...)`. The core replaces every occurrence with the scratch namespace identifier, quoted by the dialect, before executing the script. The replacement is already quoted, so the script must not quote the placeholder itself: `"${namespace}"` would be quoted twice. The core must reject a placeholder directly enclosed in the dialect's identifier quotes with `DesiredStateError`. To write the literal text `${namespace}`, for example inside a routine body that builds SQL, the script writes `$${namespace}`, which the core emits as `${namespace}` without substitution. Only the exact token `${namespace}` is recognised; any other `${...}` text is left unchanged. A script may instead leave every object name unqualified; the core then binds the scratch connection's session namespace before executing it (`bindSessionNamespace`, 6.1), which requires `DialectCapabilities.sessionDefaultNamespace`. If the script contains no `${namespace}` placeholder and the dialect does not support a session default namespace, `plan` must fail with `DesiredStateError`.
+Namespace references inside the script must be written as the placeholder `${namespace}`, for example `CREATE TABLE ${namespace}.plans (...)`. The core replaces every occurrence with the scratch namespace identifier, quoted by the dialect, before executing the script. The replacement is already quoted, so the script must not quote the placeholder itself: `"${namespace}"` would be quoted twice. The core must reject a placeholder directly enclosed in the dialect's identifier quotes with `DesiredStateError`. To write the literal text `${namespace}`, for example inside a routine body that builds SQL, the script writes `$${namespace}`, which the core emits as `${namespace}` without substitution. Only the exact token `${namespace}` is recognised; any other `${...}` text is left unchanged. A script may instead leave every object name unqualified; the core then binds the scratch connection's session namespace before executing it (`bindSessionNamespace`, 6.1), which requires `DialectCapabilities.sessionDefaultNamespace`. Independently, a dialect may declare `DialectCapabilities.lexicalNamespaceAnchoring`, meaning that it rewrites unqualified object-creating DDL to the scratch namespace itself before execution. If the script contains no `${namespace}` placeholder and the dialect supports neither mechanism, `plan` must fail with `DesiredStateError`.
 
 The desired script is a trusted build artefact. It is executed with the privileges of the configured data source. Its content is constrained:
 
@@ -690,6 +691,9 @@ A dialect is the database-product-specific provider implementation. Operations t
 | `executeScript` | session, `script`, `scratchNamespace` | completion or failure | Executes a complete script in the scratch namespace; the dialect decides whether to batch or split it. `scratchNamespace` is the name `createScratchNamespace` returned — qualified object references in the script must resolve to it (3.2). Required. |
 | `readSnapshot` | session, `namespace` | `SchemaSnapshot` | Reads every object in the namespace, normalised per 5.3. Required. |
 | `render` | `difference`, `snapshot`, `targetNamespace`, `options: RenderOptions` | `list of PlannedChange` | Renders the statements and safety class for one difference, bound to the target namespace. For `UNEXPECTED` differences (prune), the snapshot argument is the actual snapshot. Required; options may be ignored only when the dialect declares no behaviour controlled by them. |
+| `renderWithActual` | `difference`, `desired`, `actual`, `targetNamespace`, `options: RenderOptions` | `list of PlannedChange` | Richer optional form of `render` for dialects whose DDL needs both snapshots (for example a table rebuild copying columns common to actual and desired). The core prefers it when present. |
+| `coveredByCompoundChange` | `change`, `desired`, `actual` | `set of ObjectId` | Objects whose desired definitions are recreated as an atomic side effect of a compound change, such as dependents inside one table rebuild. Optional; default empty. The core suppresses their separate changes and verifies them through the compound change. |
+| `validateChange` | session, `change`, `targetNamespace` | completion or failure | Validates one change after its statements and before commit. Optional; used for result-producing validation such as SQLite `foreign_key_check`. Throwing fails the change as `ApplyError`. |
 | `renderRename` | `from`, `to`, `actual`, `desired`, `targetNamespace` | `list of PlannedChange` | Renders an explicit rename as a `REBUILD` `ALTER` change. Optional; the fallback fails with `PlanningError` stating that the dialect does not support rename hints. |
 | `dumpStatements` | `object: SchemaObject` | `list of string` | Create-fragment statements for one snapshot object, written with the `${namespace}` token (3.2) so the emitted script is namespace-neutral — the building block of `dump` (3.1). An object that cannot be represented as a create fragment returns an empty list; the core emits it as a comment line instead of dropping it silently (P4). Optional; default empty. |
 | `quoteIdentifier` | `identifier: string` | quoted `string` | Quotes an identifier for safe inclusion in SQL. Fails as an invalid argument if the identifier is not legal in the engine (for example empty, longer than the engine's limit, or containing characters the engine cannot represent); the core relies on this to validate the configured namespace (8.3). Required. |
@@ -703,15 +707,17 @@ structure DialectCapabilities {
     transactionalDdl: boolean
     sessionDefaultNamespace: boolean
     supportedKinds: set of ObjectKind
+    lexicalNamespaceAnchoring: boolean                  // default false
 }
 
 structure RenderOptions {
     concurrentIndexes: boolean                         // default false
     renamedParents: ordered map of string to string    // default empty; old parent name to new, set on UNEXPECTED renders only
+    approvedDrops: set of ObjectId                     // default empty; unexpected objects approved for prune/retire drops
 }
 ```
 
-`RenderOptions.renamedParents` rewrites parent names under an active rename hint. A pruned child of a renamed parent (a `COLUMN`, `TRIGGER` and the like) must drop through the new parent name: the old one no longer exists once the rename ran.
+`RenderOptions.renamedParents` rewrites parent names under an active rename hint. A pruned child of a renamed parent (a `COLUMN`, `TRIGGER` and the like) must drop through the new parent name: the old one no longer exists once the rename ran. `RenderOptions.approvedDrops` lets a compound render distinguish those intentional drops from unexpected dependents that must block planning under 5.8.3.
 
 The core owns diffing, dependency expansion, ordering, policy, verification and transaction control. A dialect owns only vendor-specific SQL. `render` returns changes with `order` set to zero or otherwise unassigned; the core assigns the final order. If `capabilities.sessionDefaultNamespace` is false, rendered statements must qualify every reference so they execute correctly without `bindSessionNamespace`.
 
@@ -768,7 +774,7 @@ Every message raised during a run must name the target namespace and, where appl
 2. The library must not build SQL from data supplied at run time other than the configured namespace and the trusted desired script.
 3. The configured namespace must be validated as a legal identifier for the dialect before use: the core passes it to `Dialect.quoteIdentifier` and reports an invalid-argument failure from it as `ConfigurationError`. Because a dialect is selected on first use (3.4), this validation happens then, before any SQL is sent.
 4. Documentation should recommend running reconciliation with a role limited to the target namespace. The run verifies that role's privileges before locking (`Dialect.checkAccess`), so a misconfigured role fails fast rather than mid-apply. When no `scratchDataSource` is configured, that role additionally needs namespace-creation privilege on the target database (for example `CREATE ON DATABASE` in PostgreSQL); `scratchDataSource` exists for environments that cannot grant it.
-5. **Frozen best-effort lexical guard.** The script checks of 3.2 and A.4 (the PostgreSQL lexical script check) are **frozen as a best-effort lexical guard**, not a security sandbox or full SQL parser. They scan top-level statements (and `DO` bodies for common leaks) to catch accidental mistakes; function/procedure bodies and dynamic SQL (`EXECUTE`, `format()`) are opaque and run with the connection's privileges. For untrusted or complex scripts, treat desired scripts as trusted build artifacts and pair `scratchDataSource` with a least-privilege role (rule 4) rather than relying on lexical checks.
+5. **Frozen best-effort lexical guard.** The script checks of 3.2, A.4 (the PostgreSQL lexical script check) and D.5 (the SQLite lexical script check) are **frozen as a best-effort lexical guard**, not a security sandbox or full SQL parser. They scan top-level statements (plus PostgreSQL `DO` bodies for common leaks) to catch accidental mistakes; function/procedure bodies and dynamic SQL (`EXECUTE`, `format()`) are opaque and run with the connection's privileges. For untrusted or complex scripts, treat desired scripts as trusted build artifacts and pair `scratchDataSource` with a least-privilege role (rule 4) rather than relying on lexical checks.
 
 ## 9. Conformance
 
@@ -785,9 +791,9 @@ Every language binding of this project must provide a conformance suite executab
 | C-03 | Index dropped | `MISSING` index, `ADDITIVE`, restored |
 | C-04 | Index with same name, different definition | `DRIFTED`, `REBUILD`, recreated to canonical form |
 | C-05 | Partial or expression index drifted (where supported) | as C-04 |
-| C-06 | Unique constraint dropped | `ADDITIVE`, restored |
+| C-06 | Unique constraint dropped | restored — `ADDITIVE` where in-place constraint DDL exists, otherwise a `DESTRUCTIVE` atomic table rebuild under `destructive=APPLY` |
 | C-07 | Constraint with same name, different columns | `REBUILD`, recreated |
-| C-08 | Foreign key dropped | `ADDITIVE`, restored |
+| C-08 | Foreign key dropped | restored — `ADDITIVE` where in-place constraint DDL exists, otherwise a `DESTRUCTIVE` atomic table rebuild under `destructive=APPLY` |
 | C-09 | View recreated with fewer columns | `REBUILD`; dependent views also recreated |
 | C-10 | Routine body changed | `REBUILD`; dependent triggers and indexes handled per 5.8 |
 | C-11 | Trigger dropped | `ADDITIVE`, restored |
@@ -812,7 +818,7 @@ Every language binding of this project must provide a conformance suite executab
 | C-30 | Drifted view `v` with dependent view `w` | plan order is `DROP w`, `DROP v`, `CREATE v`, `CREATE w`; both verified |
 | C-31 | Missing index `i` on table `a`, while the target holds an unexpected index `i` on table `b` (where the dialect declares relation-scoped names) | `PlanningError` naming both; nothing executed |
 | C-32 | Missing table with a serial-style or identity column | `RECONCILED`; no dependency cycle; the second run is `UP_TO_DATE` |
-| C-33 | Drifted column on a table holding a `NULL` row: default change and `DROP NOT NULL`, then `SET NOT NULL` | default and `DROP NOT NULL` apply in place as `REBUILD` `ALTER COLUMN` changes; `SET NOT NULL` renders `DESTRUCTIVE` and fails with `PolicyViolationError` under the default policy |
+| C-33 | Drifted column on a table holding a `NULL` row: default change and `DROP NOT NULL`, then `SET NOT NULL` | where in-place DDL exists, default and `DROP NOT NULL` apply as `REBUILD` `ALTER COLUMN` changes; where the default change requires a generalized table rebuild it is `DESTRUCTIVE` and requires `destructive=APPLY`; `SET NOT NULL` renders `DESTRUCTIVE` and fails with `PolicyViolationError` under the default policy |
 | C-34 | Drifted column: unsafe type change | manual `DESTRUCTIVE` change; default policy fails with `PolicyViolationError`; data untouched |
 | C-35 | `unsupportedCategories` reports one category while `unsupported` stays `FAIL` | the tolerated `UNSUPPORTED` difference lands in `report.unsupported`; a `FAIL`-category one still fails the plan |
 | C-36 | `ReconcileReport.timings` | every `RunTimings` phase is non-negative; `elapsed` covers their sum |
@@ -1162,6 +1168,7 @@ Partitioned parent indexes (`pg_class.relkind = 'I'`) are managed `INDEX` object
 | `supports` | the database product metadata product name equals `SQLite` and the engine version is 3.37.0 or later; version-dependent rendering is runtime-gated as described below |
 | `transactionalDdl` | `true` |
 | `sessionDefaultNamespace` | `false` |
+| `lexicalNamespaceAnchoring` | `true` |
 | `supportedKinds` | `TABLE`, `COLUMN`, `PRIMARY_KEY`, `UNIQUE`, `FOREIGN_KEY`, `CHECK`, `INDEX`, `VIEW`, `TRIGGER` |
 
 Virtual tables and their shadow tables are detected as `OTHER` objects named `virtual:<name>` and `shadow:<name>` respectively. SQLite's internal `sqlite_schema`/`sqlite_temp_schema` tables and `sqlite_sequence` are engine bookkeeping and are not snapshot objects; constraint-backing `sqlite_autoindex_*` indexes fold into their constraint and are not `INDEX` objects.
@@ -1170,11 +1177,11 @@ Virtual tables and their shadow tables are detected as `OTHER` objects named `vi
 
 The ordinary target namespace is `main`. An attached database's schema name may also be a target namespace; the application is responsible for attaching the same database under the same name on every connection its data source issues. SQLite has no session default schema: object-creating DDL in a desired script therefore must use `${namespace}` or be lexically anchored by the dialect as documented in D.5. Rendered statements always qualify the object being created, altered or dropped with the target schema where SQLite grammar permits it.
 
-`createScratchNamespace` generates `<target>__rcl_<12 hex chars>`, attaches an empty in-memory database with `ATTACH DATABASE ':memory:' AS "<scratch>"`, and then establishes `SAVEPOINT rcl_scratch`. When a separate `scratchDataSource` is configured the same sequence runs on that connection. `dropScratchNamespace` runs `ROLLBACK TO SAVEPOINT rcl_scratch` and `RELEASE SAVEPOINT rcl_scratch`, then detaches the scratch schema. Because SQLite refuses `DETACH` while the surrounding transaction holds a lock on that schema, when auto-commit is disabled the detach is deferred until the transaction ends; the dialect must perform it before the connection is reused. A script that leaves the transaction or savepoint is a `DesiredStateError`.
+`createScratchNamespace` generates `<target>__rcl_<12 hex chars>`, attaches an empty in-memory database with `ATTACH DATABASE ':memory:' AS "<scratch>"`, and then establishes `SAVEPOINT rcl_scratch`. When a separate `scratchDataSource` is configured the same sequence runs on that connection. `dropScratchNamespace` runs `ROLLBACK TO SAVEPOINT rcl_scratch` and `RELEASE SAVEPOINT rcl_scratch`, then detaches the scratch schema. Because SQLite refuses `DETACH` while the surrounding transaction holds a lock on that schema, when auto-commit is disabled the detach is deferred until the transaction ends; the dialect must perform it before the connection is reused. The only retryable detach failure is SQLite's locked/inside-transaction result; every other detach or deferred-cleanup failure must be surfaced rather than swallowed. A script that leaves the transaction or savepoint is a `DesiredStateError`.
 
 ### D.3 Locking
 
-The namespace lock is SQLite's database write transaction. `acquireLock` first sets `PRAGMA busy_timeout = <lock timeout milliseconds>` and then executes `BEGIN IMMEDIATE`. `SQLITE_BUSY` and `SQLITE_LOCKED` failures are translated to `LockTimeoutError`; after acquisition the previous busy timeout is restored. `releaseLock` is a no-op because SQLite write locks are transaction-scoped and are released by the engine's commit or rollback. This mechanism serialises reconcilers for one SQLite database file, including reconcilers in other processes; it cannot distinguish two attached databases that share one file-independent in-memory connection.
+The namespace lock is SQLite's database write transaction. Conceptually `acquireLock` sets `PRAGMA busy_timeout = <lock timeout milliseconds>`, executes `BEGIN IMMEDIATE`, translates `SQLITE_BUSY` and `SQLITE_LOCKED` failures to `LockTimeoutError`, and restores the previous busy timeout after acquisition. The TypeScript `node:sqlite` binding uses a documented asynchronous variant: because SQLite's busy handler would block the event loop that may have to commit the competing in-process transaction, it temporarily sets `busy_timeout = 0`, polls `BEGIN IMMEDIATE` with asynchronous sleeps until the same lock-timeout deadline, translates expiry to `LockTimeoutError`, and restores the previous busy timeout in a `finally` path. Go and other synchronous bindings use the direct busy-handler form. `releaseLock` is a no-op because SQLite write locks are transaction-scoped and are released by the engine's commit or rollback. This mechanism serialises reconcilers for one SQLite database file, including reconcilers in other processes; it cannot distinguish two attached databases that share one file-independent in-memory connection.
 
 `statementTimeout` has no SQLite equivalent and is a no-op.
 
@@ -1207,7 +1214,7 @@ Table and column constraints are part of `CREATE TABLE`; a missing table's creat
 
 ### D.5 Script execution
 
-`node:sqlite` executes the complete script as one multi-statement string, so SQLite itself performs statement parsing. Before execution `SqliteScriptCheck`, a frozen best-effort lexical guard rather than a security sandbox, rejects:
+In the TypeScript binding, `node:sqlite` can execute a complete script as one multi-statement string; the dialect uses that form whenever no scratch constraint rewrite is required, so SQLite itself performs ordinary statement parsing. Before execution `SqliteScriptCheck`, a frozen best-effort lexical guard rather than a security sandbox, rejects:
 
 - `ATTACH` and `DETACH`;
 - `VACUUM` and `REINDEX` (connection/database-wide maintenance or non-representable placement state);
@@ -1216,7 +1223,7 @@ Table and column constraints are part of `CREATE TABLE`; a missing table's creat
 - `CREATE`, `ALTER` or `DROP` object DDL whose object name is qualified by a schema other than the scratch namespace;
 - writable-schema editing and every other construct the snapshot cannot represent.
 
-Unqualified `CREATE TABLE`/`CREATE INDEX`/`CREATE VIEW`/`CREATE TRIGGER` object names and unqualified `ALTER TABLE` targets are lexically anchored to the scratch schema for execution. This emulation is confined to scratch loading; it does not make `sessionDefaultNamespace` true, and rendered target DDL is always explicitly qualified. Trusted scripts that need exact control should write `${namespace}` explicitly. Untrusted scripts must use a least-privilege connection and a separate scratch data source; the lexical guard is not a security boundary.
+Unqualified `CREATE TABLE`/`CREATE INDEX`/`CREATE VIEW`/`CREATE TRIGGER` object names and unqualified `ALTER TABLE` targets are lexically anchored to the scratch schema for execution. As a compatibility aid for the language-neutral TCK, non-native `ALTER TABLE ... ADD/DROP CONSTRAINT` forms for constraint kinds SQLite cannot edit in place may be emulated in scratch by a table rewrite; that rewrite must preserve and recreate dependent indexes and triggers. Native SQLite 3.53+ `CHECK` constraint DDL is preferred wherever applicable. This emulation is confined to scratch loading; it does not make `sessionDefaultNamespace` true, and rendered target DDL is always explicitly qualified. Trusted scripts that need exact control should write `${namespace}` explicitly. Untrusted scripts must use a least-privilege connection and a separate scratch data source; the lexical guard is not a security boundary.
 
 ### D.6 Rendering and table rebuilds
 
@@ -1231,8 +1238,8 @@ The table rebuild follows SQLite's documented safe ordering, never the incorrect
 3. copy the intersection of actual and desired columns by name from `<table>` into `__rcl_new_<table>`;
 4. drop the old `<table>`;
 5. rename `__rcl_new_<table>` to `<table>`;
-6. recreate dependent indexes and triggers, and recreate affected dependent views in dependency order;
-7. run `PRAGMA "<ns>".foreign_key_check("<table>")` as a diagnostic catalog check before the transaction commits.
+6. recreate dependent indexes and triggers, and recreate affected dependent views in dependency order — before rendering, enumerate actual constraints, indexes, triggers and lexically dependent views; any such dependent absent from desired and not approved for prune/retire is an `unexpected-dependent` `PlanningError`, never a silent drop;
+7. query `PRAGMA "<ns>".foreign_key_check("<table>")` before the transaction commits and fail the change with `ApplyError` when it returns any row. Executing the pragma without inspecting its rows is non-conforming.
 
 `PRAGMA defer_foreign_keys` automatically resets at commit or rollback. The rebuild is one `DESTRUCTIVE` `ALTER` change because the data-copying steps are atomic as a unit; it is not split into a bare object `DROP`/`CREATE` pair. It never uses `CASCADE`, never edits `sqlite_schema` with `writable_schema`, and never renames the old table before creating the replacement.
 

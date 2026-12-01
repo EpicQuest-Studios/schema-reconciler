@@ -171,6 +171,20 @@ type NameScoper interface {
 	NameScopes(id model.ObjectId) []string
 }
 
+// CompoundCoverer reports objects recreated as an atomic side effect of one
+// compound change, such as dependents inside a SQLite table rebuild. The core
+// suppresses their separate changes and verifies them through the compound
+// change. Default: empty.
+type CompoundCoverer interface {
+	CoveredByCompoundChange(change model.PlannedChange, desired, actual model.SchemaSnapshot) []model.ObjectId
+}
+
+// ChangeValidator validates one change after its statements and before
+// commit. Returning an error fails the change as ApplyError. Default: no-op.
+type ChangeValidator interface {
+	ValidateChange(ctx context.Context, conn Conn, change model.PlannedChange, targetNamespace string) error
+}
+
 // --- Optional-capability helpers (the spec's default methods) --------------
 
 // CoreMajorVersion returns the dialect's declared core major version, or 1.
@@ -231,6 +245,24 @@ func CoveredChildren(d Dialect, created model.Difference, desired model.SchemaSn
 func NameScopes(d Dialect, id model.ObjectId) []string {
 	if n, ok := d.(NameScoper); ok {
 		return n.NameScopes(id)
+	}
+	return nil
+}
+
+// CoveredByCompoundChange returns compound-change side-effect coverage, or nil.
+func CoveredByCompoundChange(d Dialect, change model.PlannedChange,
+	desired, actual model.SchemaSnapshot) []model.ObjectId {
+	if c, ok := d.(CompoundCoverer); ok {
+		return c.CoveredByCompoundChange(change, desired, actual)
+	}
+	return nil
+}
+
+// ValidateChange invokes the optional post-statement change validator.
+func ValidateChange(ctx context.Context, d Dialect, conn Conn,
+	change model.PlannedChange, targetNamespace string) error {
+	if v, ok := d.(ChangeValidator); ok {
+		return v.ValidateChange(ctx, conn, change, targetNamespace)
 	}
 	return nil
 }

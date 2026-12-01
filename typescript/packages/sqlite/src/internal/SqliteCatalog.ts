@@ -35,6 +35,12 @@ interface FkRow {
     id: number; seq: number; table: string; from: string | null; to: string | null;
     on_update: string; on_delete: string; match: string;
 }
+interface IndexListRow {
+    seq: number; name: string; unique: number; origin: string; partial: number;
+}
+interface IndexXInfoRow {
+    seqno: number; cid: number; name: string | null; desc: number; coll: string; key: number;
+}
 
 interface ConstraintDef {
     kind: ObjectKind;
@@ -66,6 +72,7 @@ export async function read(connection: SqlConnection, namespace: string): Promis
         if (row.schema === namespace) listByName.set(row.name, row);
     }
     const objects = new ObjectMap<SchemaObject>();
+    const indexMetadata = new Map<string, string>();
     const relationNames = new Set<string>();
     for (const row of schemaRows) {
         if ((row.type === "table" || row.type === "view") && !row.name.startsWith("sqlite_")) {
@@ -122,7 +129,7 @@ export async function read(connection: SqlConnection, namespace: string): Promis
             const fragment = fragments.get(key(col.name)) ?? Sql.quoteIdentifier(col.name);
             const generated = generatedOf(fragment, col.hidden);
             const collation = tokenAfter(fragment, "COLLATE");
-            const autoincrement = /\bAUTOINCREMENT\b/.test(fragment);
+            const autoincrement = /\bAUTOINCREMENT\b/i.test(fragment);
             const fields: string[] = [
                     "type=" + Sql.canonicalizeWhitespace(col.type),
                     "notnull=" + (col.notnull !== 0),
@@ -141,6 +148,9 @@ export async function read(connection: SqlConnection, namespace: string): Promis
         const fkRows = await connection.query<FkRow>(
                 "PRAGMA " + qn + ".foreign_key_list(" + Sql.stringLiteral(table) + ")");
         const fkCanonical = foreignKeyCanonical(fkRows);
+        for (const [name, metadata] of await readIndexMetadata(connection, qn, table)) {
+            indexMetadata.set(key(name), metadata);
+        }
         let fkOrdinal = 0;
         for (const c of t.parsed.constraints) {
             let kindCanonical = "columns=" + c.columns.map(Sql.quoteIdentifier).join(",")
@@ -166,7 +176,8 @@ export async function read(connection: SqlConnection, namespace: string): Promis
         if (row.type === "index") {
             if (row.sql == null || row.name.startsWith("sqlite_autoindex_")) continue;
             const id = new ObjectId(ObjectKind.INDEX, row.name, row.tbl_name);
-            const normalized = Sql.normalize(row.sql, namespace);
+            const normalized = Sql.normalize(row.sql, namespace)
+                    + ";pragma=" + (indexMetadata.get(key(row.name)) ?? "");
             const preserved = Sql.normalizePreserveCase(row.sql, namespace);
             put(objects, new SchemaObject(id, new Definition(normalized), [],
                     attrs(new Map([
@@ -229,7 +240,8 @@ export function anchoredCreateSql(normalizedCreate: string): string {
     const ts = Sql.tokens(normalizedCreate);
     if (ts[0]?.upper !== "CREATE") return normalizedCreate;
     let objectIndex = 1;
-    if (ts[1]?.upper === "UNIQUE") objectIndex = 2;
+    if (ts[objectIndex]?.upper === "UNIQUE") objectIndex++;
+    if (ts[objectIndex]?.upper === "VIRTUAL") objectIndex++;
     if (!["TABLE", "INDEX", "VIEW", "TRIGGER"].includes(ts[objectIndex]?.upper ?? "")) {
         return normalizedCreate;
     }
@@ -358,10 +370,15 @@ function referencedTable(ts: readonly Sql.SqlToken[]): string | undefined {
     return t === undefined ? undefined : Sql.unquoteIdentifier(t.text);
 }
 
+function asciiUpper(value: string): string {
+    return value.replace(/[a-z]/g, c => c.toUpperCase());
+}
+
 function tokenAfter(fragment: string, keyword: string): string {
     const ts = Sql.tokens(fragment);
     const i = ts.findIndex(t => t.upper === keyword);
-    return i >= 0 && ts[i + 1] !== undefined ? Sql.unquoteIdentifier(ts[i + 1]!.text) : "";
+    return i >= 0 && ts[i + 1] !== undefined
+            ? asciiUpper(Sql.unquoteIdentifier(ts[i + 1]!.text)) : "";
 }
 
 function generatedOf(fragment: string, hidden: number): string {
@@ -381,7 +398,7 @@ function generatedOf(fragment: string, hidden: number): string {
     }
     const expr = close > open
             ? fragment.substring(ts[open]!.end, ts[close]!.start).trim() : "";
-    return (hidden === 2 ? "virtual:" : "stored:") + expr;
+    return (hidden === 2 ? "virtual:" : "stored:") + Sql.canonicalizeWhitespace(expr);
 }
 
 function foreignKeyCanonical(rows: readonly FkRow[]): string[] {
@@ -396,6 +413,28 @@ function foreignKeyCanonical(rows: readonly FkRow[]): string[] {
         return rs.map(r => [r.table, r.from ?? "", r.to ?? "", r.on_update, r.on_delete, r.match]
                 .join(":")).join(",");
     });
+}
+
+async function readIndexMetadata(connection: SqlConnection, qn: string,
+        table: string): Promise<Map<string, string>> {
+    const rows = await connection.query<IndexListRow>(
+            "PRAGMA " + qn + ".index_list(" + Sql.stringLiteral(table) + ")");
+    const out = new Map<string, string>();
+    for (const row of [...rows].sort((a, b) => a.seq - b.seq)) {
+        const xinfo = await connection.query<IndexXInfoRow>(
+                "PRAGMA " + qn + ".index_xinfo(" + Sql.stringLiteral(row.name) + ")");
+        const keys = xinfo.filter(x => x.key !== 0)
+                .sort((a, b) => a.seqno - b.seqno)
+                .map(x => ({ cid: x.cid, name: x.name,
+                    desc: x.desc !== 0, coll: x.coll }));
+        out.set(row.name, JSON.stringify({
+            origin: row.origin,
+            unique: row.unique !== 0,
+            partial: row.partial !== 0,
+            keys,
+        }));
+    }
+    return out;
 }
 
 function lexicalRelationDependencies(sql: string, relationNames: ReadonlySet<string>,

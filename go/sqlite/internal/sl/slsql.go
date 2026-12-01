@@ -131,17 +131,15 @@ func ReplaceNamespaceRefs(text, namespace string) string {
 	cursor := 0
 	for i := 0; i+1 < len(tokens); i++ {
 		t := tokens[i]
-		if tokens[i+1].Text != "." {
+		if tokens[i+1].Text != "." || t.Kind == 's' {
 			continue
 		}
-		if UnquoteIdentifier(t.Text) != namespace {
-			// SQLite identifiers compare case-insensitively in ASCII.
-			if !strings.EqualFold(UnquoteIdentifier(t.Text), namespace) {
-				continue
-			}
+		if !strings.EqualFold(UnquoteIdentifier(t.Text), namespace) {
+			continue
 		}
 		out.WriteString(text[cursor:t.Start])
 		out.WriteString(NamespaceToken)
+		out.WriteByte('.')
 		cursor = tokens[i+1].End
 		i++
 	}

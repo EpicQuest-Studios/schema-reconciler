@@ -25,13 +25,15 @@ export class SqliteDialect implements Dialect {
     supports(metadata: DatabaseMetadata): boolean {
         if (metadata.databaseProductName !== "SQLite") return false;
         const exact = (metadata as { sqliteVersion?: unknown }).sqliteVersion;
-        if (typeof exact === "string") {
-            const [major = 0, minor = 0] = exact.split(".").map(Number);
-            return major > 3 || (major === 3 && minor >= 37);
+        if (typeof exact !== "string") {
+            // SQLite's semantic feature version is in the minor component; a
+            // product major version alone cannot prove table_list support.
+            return false;
         }
-        // SQLite's semantic feature version is in its minor component; without
-        // exact metadata accept only the conservative product-major signal.
-        return metadata.databaseMajorVersion >= 3;
+        const parts = exact.split(".").map(Number);
+        const [major, minor] = parts;
+        if (!Number.isInteger(major) || !Number.isInteger(minor)) return false;
+        return major! > 3 || (major === 3 && minor! >= 37);
     }
 
     coreMajorVersion(): number {
@@ -42,7 +44,7 @@ export class SqliteDialect implements Dialect {
         return new DialectCapabilities(true, false, new Set([
                 ObjectKind.TABLE, ObjectKind.COLUMN, ObjectKind.PRIMARY_KEY,
                 ObjectKind.UNIQUE, ObjectKind.FOREIGN_KEY, ObjectKind.CHECK,
-                ObjectKind.INDEX, ObjectKind.VIEW, ObjectKind.TRIGGER]));
+                ObjectKind.INDEX, ObjectKind.VIEW, ObjectKind.TRIGGER]), true);
     }
 
     async acquireLock(connection: SqlConnection, _namespace: string,
@@ -115,7 +117,12 @@ export class SqliteDialect implements Dialect {
             if (connection.getAutoCommit() || !isDetachLocked(e)) {
                 if (error === undefined) error = e;
             } else {
-                (connection as SqlConnection & Partial<Detachable>).deferDetach?.(scratchNamespace);
+                const detachable = connection as SqlConnection & Partial<Detachable>;
+                if (detachable.deferDetach === undefined) {
+                    if (error === undefined) error = e;
+                } else {
+                    detachable.deferDetach(scratchNamespace);
+                }
             }
         }
         if (error !== undefined) {
@@ -180,6 +187,27 @@ export class SqliteDialect implements Dialect {
         return Catalog.read(connection, namespace);
     }
 
+    coveredByCompoundChange(change: PlannedChange, desired: SchemaSnapshot,
+            _actual: SchemaSnapshot): Iterable<ObjectId> {
+        return Render.coveredByRebuild(change, desired);
+    }
+
+    async validateChange(connection: SqlConnection, change: PlannedChange,
+            targetNamespace: string): Promise<void> {
+        for (const sql of change.statements) {
+            if (!isForeignKeyCheck(sql)) continue;
+            const rows = await connection.query<Record<string, unknown>>(sql);
+            if (rows.length > 0) {
+                const first = rows[0]!;
+                const detail = Object.entries(first)
+                        .map(([k, v]) => k + "=" + String(v)).join(", ");
+                throw new Error("PRAGMA foreign_key_check in namespace '"
+                        + targetNamespace + "' returned " + rows.length
+                        + " violation row(s); first row: " + detail);
+            }
+        }
+    }
+
     render(difference: Difference, snapshot: SchemaSnapshot, targetNamespace: string,
             options?: RenderOptions): PlannedChange[] {
         // Preferring renderWithActual is optional; this fallback keeps the SPI total.
@@ -227,4 +255,8 @@ function isBusy(e: unknown): boolean {
 
 function isDetachLocked(e: unknown): boolean {
     return /locked|in transaction/i.test((e as Error).message ?? String(e));
+}
+
+function isForeignKeyCheck(sql: string): boolean {
+    return /^\s*PRAGMA\s+"(?:[^"]|"")+"\.foreign_key_check\s*\(/i.test(sql);
 }
