@@ -39,6 +39,58 @@ func bindObj(obj model.SchemaObject, key, namespace string) string {
 	return bindSQL(obj.Attributes[key], namespace)
 }
 
+func rowidAlias(name string) bool {
+	if !Alter354Runtime() {
+		return false
+	}
+	switch strings.ToUpper(name) {
+	case "ROWID", "_ROWID_", "OID":
+		return true
+	}
+	return false
+}
+
+func namedConstraint(obj model.SchemaObject) bool { return obj.Attributes[ConstraintNamed] == "true" }
+
+func topLevelWords(fragment string, wanted ...string) int {
+	set := map[string]bool{}
+	for _, w := range wanted {
+		set[w] = true
+	}
+	depth, count := 0, 0
+	for _, tok := range Tokens(fragment) {
+		switch tok.Text {
+		case "(":
+			depth++
+		case ")":
+			depth--
+		default:
+			if depth == 0 && set[tok.Upper] {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func topLevelNotNullConstraints(fragment string) int {
+	toks := Tokens(fragment)
+	depth, count := 0, 0
+	for i, tok := range toks {
+		switch tok.Text {
+		case "(":
+			depth++
+		case ")":
+			depth--
+		default:
+			if depth == 0 && tok.Upper == "NOT" && i+1 < len(toks) && toks[i+1].Upper == "NULL" {
+				count++
+			}
+		}
+	}
+	return count
+}
+
 func manual(id model.ObjectId, reason string) ([]model.PlannedChange, error) {
 	return mkchange(id, model.ChangeAlter, model.SafetyDestructive, nil, nil, reason, model.HazardNone)
 }
@@ -85,9 +137,9 @@ func renderMissing(id model.ObjectId, want model.SchemaObject, desired, actual m
 		return mkchange(id, model.ChangeCreate, model.SafetyAdditive,
 			[]string{bindObj(want, CreateSQL, ns)}, &expected, "missing "+id.String(), model.HazardNone)
 	case model.KindColumn:
-		return missingColumn(id, want, ns)
+		return missingColumn(id, want, desired, actual, ns, options)
 	case model.KindCheck:
-		if Alter353Runtime() {
+		if Alter353Runtime() && namedConstraint(want) {
 			return mkchange(id, model.ChangeCreate, model.SafetyAdditive,
 				[]string{bindSQL(addConstraint(id, want), ns)}, &expected, "missing "+id.String(), validatesLock)
 		}
@@ -107,7 +159,20 @@ func renderMissing(id model.ObjectId, want model.SchemaObject, desired, actual m
 	}
 }
 
-func missingColumn(id model.ObjectId, want model.SchemaObject, ns string) ([]model.PlannedChange, error) {
+func canAddColumnDirectly(id model.ObjectId, want model.SchemaObject, fields map[string]string) bool {
+	if rowidAlias(id.Name) || strings.HasPrefix(want.Attributes[Generated], "stored:") {
+		return false
+	}
+	fragment := want.Attributes[ColumnSQL]
+	if topLevelWords(fragment, "PRIMARY", "UNIQUE") > 0 {
+		return false
+	}
+	dflt := fields["default"]
+	return dflt == "" || IsConstantDefault(dflt)
+}
+
+func missingColumn(id model.ObjectId, want model.SchemaObject, desired, actual model.SchemaSnapshot,
+	ns string, options spi.RenderOptions) ([]model.PlannedChange, error) {
 	fields := fieldsOf(want.Definition.Canonical())
 	fragment := want.Attributes[ColumnSQL]
 	alter := "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(id.Parent) +
@@ -115,6 +180,16 @@ func missingColumn(id model.ObjectId, want model.SchemaObject, ns string) ([]mod
 	expected := want.Definition
 	notnull := fields["notnull"] == "true"
 	dflt := fields["default"]
+	if !canAddColumnDirectly(id, want, fields) {
+		if notnull && dflt == "" {
+			return manual(id, "missing NOT NULL column "+id.Name+" requires a manual change")
+		}
+		c, err := rebuild(id, want, desired, actual, ns, "missing "+id.String(), options)
+		if err != nil {
+			return nil, err
+		}
+		return []model.PlannedChange{c}, nil
+	}
 	if !notnull {
 		return mkchange(id, model.ChangeCreate, model.SafetyAdditive, []string{bindSQL(alter, ns)}, &expected,
 			"missing nullable column "+id.Name, rebuildLock)
@@ -147,7 +222,7 @@ func renderDrifted(id model.ObjectId, want model.SchemaObject, d model.Differenc
 	case model.KindColumn:
 		return driftedColumn(id, want, d, desired, actual, ns, options)
 	case model.KindCheck:
-		if Alter353Runtime() {
+		if Alter353Runtime() && namedConstraint(want) && namedConstraint(actual.Objects[id]) {
 			drop := onechange(id, model.ChangeDrop, model.SafetyRebuild,
 				[]string{bindSQL(dropConstraint(id), ns)}, nil, "drifted "+id.String(), rebuildLock)
 			create := onechange(id, model.ChangeCreate, model.SafetyRebuild,
@@ -197,7 +272,8 @@ func driftedColumn(id model.ObjectId, want model.SchemaObject, d model.Differenc
 		}
 	}
 	expected := want.Definition
-	if Alter353Runtime() && onlyNotnull {
+	redundantNotNull := topLevelNotNullConstraints(actual.Objects[id].Attributes[ColumnSQL]) > 1
+	if Alter353Runtime() && !redundantNotNull && onlyNotnull {
 		set := wf["notnull"] == "true"
 		op := "DROP"
 		safety := model.SafetyRebuild
@@ -232,11 +308,21 @@ func renderUnexpected(id model.ObjectId, have model.SchemaObject, desired, actua
 	}
 	reason := "unexpected " + id.String()
 	if id.Kind == model.KindColumn {
-		stmt := "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(parent) +
-			" DROP COLUMN " + QuoteIdentifier(id.Name)
-		return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(stmt, ns)}, nil, reason, rebuildLock)
+		if !rowidAlias(id.Name) {
+			stmt := "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(parent) +
+				" DROP COLUMN " + QuoteIdentifier(id.Name)
+			return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(stmt, ns)}, nil, reason, rebuildLock)
+		}
+		if _, ok := desired.Objects[tableOID(parent)]; ok {
+			stmts, err := TableRebuildStatements(parent, desired, actual, ns, options)
+			if err != nil {
+				return nil, err
+			}
+			return mkchange(id, model.ChangeDrop, safety, stmts, nil,
+				reason+" (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", rebuildLock)
+		}
 	}
-	if id.Kind == model.KindCheck && Alter353Runtime() {
+	if id.Kind == model.KindCheck && Alter353Runtime() && namedConstraint(have) {
 		dropID := model.ObjectId{Kind: id.Kind, Name: id.Name, Parent: parent}
 		return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(dropConstraint(dropID), ns)}, nil, reason, rebuildLock)
 	}
@@ -338,7 +424,7 @@ func TableRebuildStatements(table string, desired, actual model.SchemaSnapshot,
 		}
 		stmts = append(stmts, create)
 	}
-	stmts = append(stmts, "PRAGMA "+NamespaceToken+".foreign_key_check("+QuoteIdentifier(table)+")")
+	stmts = append(stmts, "PRAGMA "+NamespaceToken+".foreign_key_check")
 	for i := range stmts {
 		stmts[i] = bindSQL(stmts[i], namespace)
 	}
@@ -560,6 +646,16 @@ func RenderRename(from, to model.ObjectId, actual model.SchemaSnapshot, targetNa
 		sqlText = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(from.Name) +
 			" RENAME TO " + QuoteIdentifier(to.Name)
 	} else if from.Kind == model.KindColumn {
+		if rowidAlias(from.Name) || rowidAlias(to.Name) {
+			have, ok := actual.Objects[from]
+			if !ok {
+				return nil, core.NewPlanningErrorf("rename source %s is not in the actual snapshot", from)
+			}
+			expected := have.Definition
+			return mkchange(to, model.ChangeAlter, model.SafetyDestructive, nil, &expected,
+				"renamed "+from.String()+" to "+to.String()+" requires a manual table rebuild: SQLite 3.54 prohibits RENAME COLUMN for rowid aliases",
+				model.HazardNone)
+		}
 		sqlText = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(from.Parent) +
 			" RENAME COLUMN " + QuoteIdentifier(from.Name) + " TO " + QuoteIdentifier(to.Name)
 	} else {

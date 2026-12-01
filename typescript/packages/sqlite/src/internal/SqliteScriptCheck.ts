@@ -14,6 +14,10 @@ export function check(script: string, scratchNamespace: string): void {
             throw new DesiredStateException("the desired script contains forbidden SQLite statement "
                     + first + " at offset " + statement.offset);
         }
+        if (first === "CREATE" && (ts[1]?.upper === "TEMP" || ts[1]?.upper === "TEMPORARY")) {
+            throw new DesiredStateException("the desired script creates a temporary SQLite object"
+                    + " at offset " + statement.offset);
+        }
         if (first === "CREATE" || first === "ALTER" || first === "DROP") {
             checkQualification(statement.text, ts, scratchNamespace, statement.offset);
         }

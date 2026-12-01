@@ -12,15 +12,16 @@ import (
 )
 
 const (
-	TableSQL      = "sqlite.tableSql"
-	CreateSQL     = "sqlite.createSql"
-	DropSQL       = "sqlite.dropSql"
-	ColumnSQL     = "sqlite.columnSql"
-	ConstraintSQL = "sqlite.constraintSql"
-	TableOptions  = "sqlite.tableOptions"
-	Generated     = "sqlite.generated"
-	Collation     = "sqlite.collation"
-	Autoincrement = "sqlite.autoincrement"
+	TableSQL        = "sqlite.tableSql"
+	CreateSQL       = "sqlite.createSql"
+	DropSQL         = "sqlite.dropSql"
+	ColumnSQL       = "sqlite.columnSql"
+	ConstraintSQL   = "sqlite.constraintSql"
+	ConstraintNamed = "sqlite.constraintNamed"
+	TableOptions    = "sqlite.tableOptions"
+	Generated       = "sqlite.generated"
+	Collation       = "sqlite.collation"
+	Autoincrement   = "sqlite.autoincrement"
 )
 
 type tableListRow struct {
@@ -64,6 +65,7 @@ type indexXInfoRow struct {
 type constraintDef struct {
 	Kind     model.ObjectKind
 	Name     string
+	Named    bool
 	Clause   string
 	Columns  []string
 	RefTable string
@@ -105,7 +107,7 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 	}
 	listByName := map[string]tableListRow{}
 	for _, r := range tableRowsRaw {
-		if len(r) < 6 || strv(r[0]) != namespace {
+		if len(r) < 6 || !strings.EqualFold(strv(r[0]), namespace) {
 			continue
 		}
 		row := tableListRow{Schema: strv(r[0]), Name: strv(r[1]), Type: strv(r[2]),
@@ -265,7 +267,7 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 				}
 			}
 			put(objects, object(oid(c.Kind, c.Name, table), canonical, deps, map[string]string{
-				ConstraintSQL: c.Clause,
+				ConstraintSQL: c.Clause, ConstraintNamed: fmt.Sprint(c.Named),
 			}))
 		}
 	}
@@ -446,10 +448,12 @@ func constraintFromTokens(ts []Token, item, column, table string,
 		synthetic += "_" + strings.Join(cols, "_")
 	}
 	name := declared
+	named := true
 	if name == "" {
 		name = synthetic
+		named = false
 	}
-	return constraintDef{Kind: kind, Name: name, Clause: clause, Columns: cols,
+	return constraintDef{Kind: kind, Name: name, Named: named, Clause: clause, Columns: cols,
 		RefTable: refTable, HasRef: hasRef}, true
 }
 
@@ -464,7 +468,11 @@ func columnConstraints(ts []Token, item, column, table string,
 		}
 		end := len(ts)
 		depth := 0
-		for j := i + 1; j < len(ts); j++ {
+		startJ := i + 1
+		if u == "CONSTRAINT" {
+			startJ = i + 3
+		}
+		for j := startJ; j < len(ts); j++ {
 			if ts[j].Text == "(" {
 				depth++
 			} else if ts[j].Text == ")" {

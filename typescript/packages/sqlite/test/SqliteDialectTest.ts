@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -310,4 +311,111 @@ test("long scratch names truncate cleanly at 200 characters", () => {
     const name = scratchName("x".repeat(300), 0x1234);
     assert.equal(name.length, 200);
     assert.match(name, /__rcl_000000001234$/);
+});
+
+
+test("SQLite 3.54 rowid-alias column add and drop use a table rebuild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const file = join(dir, "test.db");
+    const seed = new DatabaseSync(file);
+    seed.exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(7)");
+    seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ds = new SqliteDataSource(file);
+    const policy = ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY);
+    const add = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE t(x INTEGER, rowid TEXT)"))
+            .policy(policy).build().reconcile();
+    assert.equal(add.outcome, "RECONCILED");
+    assert.ok(add.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t"))),
+            "ADD COLUMN rowid must not render on SQLite 3.54+");
+    const drop = await SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript("CREATE TABLE t(x INTEGER)"))
+            .policy(policy).build().reconcile();
+    assert.equal(drop.outcome, "RECONCILED");
+    assert.ok(drop.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t"))),
+            "DROP COLUMN rowid must not render on SQLite 3.54+");
+    const check = new DatabaseSync(file);
+    assert.deepEqual(check.prepare("SELECT x FROM t").all().map(r => (r as {x:number}).x), [7]);
+    check.close();
+});
+
+test("unnamed CHECK constraints use rebuilds; only declared names use native DROP CONSTRAINT", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const file = join(dir, "test.db");
+    const seed = new DatabaseSync(file);
+    seed.exec("CREATE TABLE t(x INTEGER CHECK(x > 0)); CREATE TABLE u(x INTEGER CONSTRAINT u_ck CHECK(x > 0))");
+    seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const policy = ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY);
+    const report = await SchemaReconciler.builder().dataSource(new SqliteDataSource(file))
+            .namespace("main").dialect(dialect)
+            .desiredState(DesiredState.ofScript(
+                    "CREATE TABLE t(x INTEGER); CREATE TABLE u(x INTEGER)"))
+            .policy(policy).build().reconcile();
+    assert.equal(report.outcome, "RECONCILED");
+    const unnamed = report.applied.find(c => c.target.parent === "t");
+    const named = report.applied.find(c => c.target.parent === "u");
+    assert.ok(unnamed?.statements.some(sql => sql.includes("__rcl_new_t")),
+            "an unnamed CHECK has no catalog name SQLite can drop natively");
+    assert.ok(named?.statements.some(sql => sql.includes("DROP CONSTRAINT")),
+            "a declared CHECK name uses SQLite 3.53+ native DDL");
+});
+
+test("schema-wide foreign_key_check catches incoming-reference mismatch after rebuild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const file = join(dir, "test.db");
+    const seed = new DatabaseSync(file);
+    seed.exec("PRAGMA foreign_keys=OFF;"
+            + "CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+            + "CREATE TABLE child(pid INTEGER REFERENCES parent(id));"
+            + "INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1)");
+    seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ds = new SqliteDataSource(() => {
+        const db = new DatabaseSync(file);
+        db.exec("PRAGMA foreign_keys=OFF");
+        return db;
+    });
+    const e = await thrown(SchemaReconciler.builder().dataSource(ds).namespace("main")
+            .dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE parent(id INTEGER);"
+                    + "CREATE TABLE child(pid INTEGER REFERENCES parent(id))"))
+            .policy(ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY))
+            .build().reconcile());
+    assert.ok(e instanceof ApplyException, String(e));
+    assert.match(e.message, /foreign key mismatch|foreign_key_check/i);
+});
+
+test("uppercase schema spelling still reads table_list classification case-insensitively", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const rec = SchemaReconciler.builder().dataSource(new SqliteDataSource(join(dir, "test.db")))
+            .namespace("MAIN").dialect(dialect)
+            .desiredState(DesiredState.ofScript("CREATE TABLE t(x INTEGER) STRICT")).build();
+    assert.equal((await rec.reconcile()).outcome, "RECONCILED");
+    assert.equal((await rec.reconcile()).outcome, "UP_TO_DATE");
+});
+
+test("SQLite ADD COLUMN restrictions fall back to a rebuild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const file = join(dir, "test.db");
+    const seed = new DatabaseSync(file);
+    seed.exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(7)");
+    seed.close();
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const report = await SchemaReconciler.builder().dataSource(new SqliteDataSource(file))
+            .namespace("main").dialect(dialect).desiredState(DesiredState.ofScript(
+                    "CREATE TABLE t(x INTEGER, y TEXT DEFAULT (hex(randomblob(4)))\n"
+                    + ", z INTEGER GENERATED ALWAYS AS (x + 1) STORED)"))
+            .policy(ReconcilePolicy.defaults().withDestructive(Decision.APPLY)).build().reconcile();
+    assert.equal(report.outcome, "RECONCILED");
+    assert.ok(report.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t")
+            && !sql.includes(" ADD COLUMN "))));
+});
+
+test("temporary objects are rejected by the SQLite script check", () => {
+    assert.throws(() => sqliteScriptCheck("CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END", "s"),
+            DesiredStateException);
 });

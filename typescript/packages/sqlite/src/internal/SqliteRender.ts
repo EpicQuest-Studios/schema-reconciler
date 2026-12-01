@@ -24,6 +24,16 @@ function sqliteVersion(): number[] {
 }
 const VERSION = sqliteVersion();
 const ALTER_353 = VERSION[0]! > 3 || (VERSION[0] === 3 && VERSION[1]! >= 53);
+const ALTER_354 = VERSION[0]! > 3 || (VERSION[0] === 3 && VERSION[1]! >= 54);
+const ROWID_ALIASES = new Set(["ROWID", "_ROWID_", "OID"]);
+
+function rowidAlias(name: string): boolean {
+    return ALTER_354 && ROWID_ALIASES.has(name.replace(/[a-z]/g, c => c.toUpperCase()));
+}
+
+function namedConstraint(object: SchemaObject | undefined): boolean {
+    return object?.attributes.get(Catalog.CONSTRAINT_NAMED) === "true";
+}
 
 export function render(difference: Difference, desired: SchemaSnapshot,
         actual: SchemaSnapshot, targetNamespace: string,
@@ -51,7 +61,7 @@ function missing(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
                     [bindObj(want, Catalog.CREATE_SQL, ns)], want.definition,
                     "missing " + id)];
         case ObjectKind.COLUMN:
-            return missingColumn(id, want, ns);
+            return missingColumn(id, want, desired, actual, ns, options);
         case ObjectKind.INDEX:
         case ObjectKind.VIEW:
         case ObjectKind.TRIGGER:
@@ -59,7 +69,7 @@ function missing(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
                     [bindObj(want, Catalog.CREATE_SQL, ns)], want.definition,
                     "missing " + id)];
         case ObjectKind.CHECK:
-            if (ALTER_353) {
+            if (ALTER_353 && namedConstraint(want)) {
                 return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
                         [bind(addConstraint(id, want), ns)], want.definition,
                         "missing " + id, false, VALIDATES)];
@@ -74,13 +84,60 @@ function missing(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
     }
 }
 
-function missingColumn(id: ObjectId, want: SchemaObject, ns: string): PlannedChange[] {
+function topLevelWords(fragment: string, wanted: ReadonlySet<string>): number {
+    let depth = 0;
+    let count = 0;
+    for (const token of Sql.tokens(fragment)) {
+        if (token.text === "(") depth++;
+        else if (token.text === ")") depth--;
+        else if (depth === 0 && wanted.has(token.upper)) count++;
+    }
+    return count;
+}
+
+function topLevelNotNullConstraints(fragment: string): number {
+    let depth = 0;
+    let count = 0;
+    const ts = Sql.tokens(fragment);
+    for (let i = 0; i < ts.length; i++) {
+        const token = ts[i]!;
+        if (token.text === "(") depth++;
+        else if (token.text === ")") depth--;
+        else if (depth === 0 && token.upper === "NOT" && ts[i + 1]?.upper === "NULL") count++;
+    }
+    return count;
+}
+
+/**
+ * SQLite's ADD COLUMN restrictions (including the 3.54 rowid-alias rule).
+ * Anything outside the directly supported shape uses the generalized rebuild.
+ */
+function canAddColumnDirectly(id: ObjectId, want: SchemaObject,
+        fields: ReadonlyMap<string, string>): boolean {
+    if (rowidAlias(id.name)) return false;
+    if ((want.attributes.get(Catalog.GENERATED) ?? "").startsWith("stored:")) return false;
+    const fragment = want.attributes.get(Catalog.COLUMN_SQL) ?? "";
+    if (topLevelWords(fragment, new Set(["PRIMARY", "UNIQUE"])) > 0) return false;
+    const dflt = fields.get("default") ?? "";
+    return dflt === "" || Sql.isConstantDefault(dflt);
+}
+
+function missingColumn(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, ns: string, options?: RenderOptions): PlannedChange[] {
     const fields = fieldsOf(want.definition.canonical);
     const fragment = want.attributes.get(Catalog.COLUMN_SQL)!;
     const alter = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(id.parent!)
             + " ADD COLUMN " + fragment;
     const notnull = fields.get("notnull") === "true";
     const dflt = fields.get("default") ?? "";
+    const direct = canAddColumnDirectly(id, want, fields);
+    if (!direct) {
+        if (notnull && dflt === "") {
+            return [manual(id, "missing NOT NULL column " + id.name
+                    + " requires a manual change")];
+        }
+        return [rebuild(id, want, desired, actual, ns, "missing " + id, options)];
+    }
     if (!notnull) {
         return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
                 [bind(alter, ns)], want.definition,
@@ -109,7 +166,7 @@ function drifted(id: ObjectId, want: SchemaObject, difference: Difference,
         case ObjectKind.COLUMN:
             return driftedColumn(id, want, difference, desired, actual, ns, options);
         case ObjectKind.CHECK:
-            if (ALTER_353) {
+            if (ALTER_353 && namedConstraint(want) && namedConstraint(actual.objects.get(id))) {
                 return [
                     new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.REBUILD,
                             [bind(dropConstraint(id), ns)], undefined,
@@ -135,7 +192,9 @@ function driftedColumn(id: ObjectId, want: SchemaObject, difference: Difference,
     const af = fieldsOf(difference.actual?.canonical ?? "");
     const keys = new Set([...wf.keys(), ...af.keys()]);
     const changed = [...keys].filter(k => wf.get(k) !== af.get(k));
-    if (ALTER_353 && changed.length > 0 && changed.every(k => k === "notnull")) {
+    const actualFragment = actual.objects.get(id)?.attributes.get(Catalog.COLUMN_SQL) ?? "";
+    const redundantNotNull = topLevelNotNullConstraints(actualFragment) > 1;
+    if (ALTER_353 && !redundantNotNull && changed.length > 0 && changed.every(k => k === "notnull")) {
         const table = TOKEN + "." + Sql.quoteIdentifier(id.parent!);
         const col = Sql.quoteIdentifier(id.name);
         const set = wf.get("notnull") === "true";
@@ -157,12 +216,20 @@ function unexpected(id: ObjectId, have: SchemaObject, desired: SchemaSnapshot,
             ? ChangeSafety.DESTRUCTIVE : ChangeSafety.REBUILD;
     const reason = "unexpected " + id;
     if (id.kind === ObjectKind.COLUMN) {
-        return [new PlannedChange(0, id, ChangeAction.DROP, safety,
-                [bind("ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(parent!)
-                        + " DROP COLUMN " + Sql.quoteIdentifier(id.name), ns)],
-                undefined, reason, false, LOCK)];
+        if (!rowidAlias(id.name)) {
+            return [new PlannedChange(0, id, ChangeAction.DROP, safety,
+                    [bind("ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(parent!)
+                            + " DROP COLUMN " + Sql.quoteIdentifier(id.name), ns)],
+                    undefined, reason, false, LOCK)];
+        }
+        const tableId = new ObjectId(ObjectKind.TABLE, parent!);
+        if (desired.objects.has(tableId)) {
+            return [new PlannedChange(0, id, ChangeAction.DROP, safety,
+                    rebuildStatements(parent!, desired, actual, ns, options), undefined,
+                    reason + " (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", false, LOCK)];
+        }
     }
-    if (id.kind === ObjectKind.CHECK && ALTER_353) {
+    if (id.kind === ObjectKind.CHECK && ALTER_353 && namedConstraint(have)) {
         return [new PlannedChange(0, id, ChangeAction.DROP, safety,
                 [bind(dropConstraint(new ObjectId(id.kind, id.name, parent)), ns)],
                 undefined, reason, false, LOCK)];
@@ -259,7 +326,7 @@ function rebuildStatements(table: string, desired: SchemaSnapshot,
         }
         statements.push(create);
     }
-    statements.push("PRAGMA " + TOKEN + ".foreign_key_check(" + q(table) + ")");
+    statements.push("PRAGMA " + TOKEN + ".foreign_key_check");
     return statements.map(s => bind(s, ns));
 }
 
@@ -494,6 +561,13 @@ export function renderRename(from: ObjectId, to: ObjectId,
         sql = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(from.name)
                 + " RENAME TO " + Sql.quoteIdentifier(to.name);
     } else if (from.kind === ObjectKind.COLUMN) {
+        if (rowidAlias(from.name) || rowidAlias(to.name)) {
+            const have = actual.objects.get(from)!;
+            return [new PlannedChange(0, to, ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE,
+                    [], have.definition,
+                    "renamed " + from + " to " + to + " requires a manual table rebuild:"
+                    + " SQLite 3.54 prohibits RENAME COLUMN for rowid aliases")];
+        }
         sql = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(from.parent!)
                 + " RENAME COLUMN " + Sql.quoteIdentifier(from.name)
                 + " TO " + Sql.quoteIdentifier(to.name);

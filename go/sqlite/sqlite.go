@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -100,7 +101,11 @@ func (Dialect) AcquireLock(ctx context.Context, conn spi.Conn, namespace string,
 	restore := func() {
 		_, _ = conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.Itoa(previous))
 	}
-	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(timeout.Milliseconds(), 10)); err != nil {
+	millis := timeout.Milliseconds()
+	if millis > 2147483647 {
+		millis = 2147483647
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(millis, 10)); err != nil {
 		return err
 	}
 	_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
@@ -171,7 +176,11 @@ func (Dialect) ExecuteScript(ctx context.Context, conn spi.Conn, script, scratch
 
 func isNonCheckConstraint(sqlText string) bool {
 	m, ok := sl.ParseConstraintMutation(sqlText)
-	return ok && (!m.Add || !strings.Contains(strings.ToUpper(m.Definition), "CHECK"))
+	if !ok || !m.Add {
+		return ok
+	}
+	t := sl.Tokens(m.Definition)
+	return len(t) == 0 || t[0].Upper != "CHECK"
 }
 
 func (Dialect) ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.SchemaSnapshot, error) {
@@ -200,17 +209,16 @@ func (Dialect) CoveredByCompoundChange(change model.PlannedChange, desired, actu
 	return sl.CoveredByCompoundChange(change, desired)
 }
 
-var fkCheckRE = regexp.MustCompile(`(?i)foreign_key_check\s*\(\s*["']?([^")']+)`)
+var fkCheckRE = regexp.MustCompile(`(?i)foreign_key_check`)
 
 func (Dialect) ValidateChange(ctx context.Context, conn spi.Conn, change model.PlannedChange, targetNamespace string) error {
 	for _, stmt := range change.Statements {
-		m := fkCheckRE.FindStringSubmatch(stmt)
-		if m == nil {
+		if !fkCheckRE.MatchString(stmt) {
 			continue
 		}
 		rows, err := conn.QueryContext(ctx, stmt)
 		if err != nil {
-			return err
+			return fmt.Errorf("PRAGMA foreign_key_check in namespace %s failed: %w", targetNamespace, err)
 		}
 		count := 0
 		for rows.Next() {
@@ -221,7 +229,7 @@ func (Dialect) ValidateChange(ctx context.Context, conn spi.Conn, change model.P
 			return err
 		}
 		if count > 0 {
-			return &sqliteValidationError{table: m[1], violations: count}
+			return &sqliteValidationError{table: targetNamespace, violations: count}
 		}
 	}
 	return nil

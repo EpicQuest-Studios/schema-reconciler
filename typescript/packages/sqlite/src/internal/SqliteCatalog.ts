@@ -14,6 +14,7 @@ export const CREATE_SQL = "sqlite.createSql";
 export const DROP_SQL = "sqlite.dropSql";
 export const COLUMN_SQL = "sqlite.columnSql";
 export const CONSTRAINT_SQL = "sqlite.constraintSql";
+export const CONSTRAINT_NAMED = "sqlite.constraintNamed";
 export const TABLE_OPTIONS = "sqlite.tableOptions";
 export const GENERATED = "sqlite.generated";
 export const COLLATION = "sqlite.collation";
@@ -45,6 +46,7 @@ interface IndexXInfoRow {
 interface ConstraintDef {
     kind: ObjectKind;
     name: string;
+    named: boolean;
     clause: string;
     columns: string[];
     refTable?: string;
@@ -69,7 +71,7 @@ export async function read(connection: SqlConnection, namespace: string): Promis
             "SELECT type, name, tbl_name, rootpage, sql FROM " + qn + ".sqlite_schema ORDER BY rowid");
     const listByName = new Map<string, TableListRow>();
     for (const row of tableRows) {
-        if (row.schema === namespace) listByName.set(row.name, row);
+        if (key(row.schema) === key(namespace)) listByName.set(row.name, row);
     }
     const objects = new ObjectMap<SchemaObject>();
     const indexMetadata = new Map<string, string>();
@@ -168,7 +170,8 @@ export async function read(connection: SqlConnection, namespace: string): Promis
                 if (objects.has(ref)) deps.add(ref);
             }
             put(objects, new SchemaObject(id, new Definition(kindCanonical), deps,
-                    attrs(new Map([[CONSTRAINT_SQL, c.clause]]))));
+                    attrs(new Map([[CONSTRAINT_SQL, c.clause],
+                            [CONSTRAINT_NAMED, String(c.named)]]))));
         }
     }
 
@@ -312,8 +315,8 @@ function constraintFromTokens(ts: readonly Sql.SqlToken[], item: string,
             : kind === ObjectKind.CHECK ? "ck" : "fk";
     const synthetic = table + "_" + stem + (n === 1 ? "" : "_" + n)
             + (cols.length > 0 ? "_" + cols.join("_") : "");
-    return { kind, name: declared ?? synthetic, clause, columns: cols,
-        ...(refTable !== undefined ? { refTable } : {}) };
+    return { kind, name: declared ?? synthetic, named: declared !== undefined,
+        clause, columns: cols, ...(refTable !== undefined ? { refTable } : {}) };
 }
 
 function columnConstraints(ts: readonly Sql.SqlToken[], item: string, column: string,
@@ -326,7 +329,7 @@ function columnConstraints(ts: readonly Sql.SqlToken[], item: string, column: st
         if (!start) continue;
         let end = ts.length;
         let depth = 0;
-        for (let j = i + 1; j < ts.length; j++) {
+        for (let j = u === "CONSTRAINT" ? i + 3 : i + 1; j < ts.length; j++) {
             if (ts[j]!.text === "(") depth++;
             else if (ts[j]!.text === ")") depth--;
             const w = ts[j]!.upper;

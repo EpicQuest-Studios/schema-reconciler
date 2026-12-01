@@ -205,3 +205,109 @@ func TestRenameHintPrunesOldTableAndRebuildsNewConstraints(t *testing.T) {
 		t.Fatalf("rename result old=%d new=%d", oldCount, newCount)
 	}
 }
+
+func TestSQLite354RowidAliasColumnAddAndDropUseRebuild(t *testing.T) {
+	db := openFileDB(t)
+	if _, err := db.Exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(7)"); err != nil {
+		t.Fatal(err)
+	}
+	policy := core.DefaultPolicy().WithPrune(true).WithDestructive(core.DecisionApply)
+	if err := reconcileScript(t, db, "CREATE TABLE t(x INTEGER, rowid TEXT)", policy); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileScript(t, db, "CREATE TABLE t(x INTEGER)", policy); err != nil {
+		t.Fatal(err)
+	}
+	var x int
+	if err := db.QueryRow("SELECT x FROM t").Scan(&x); err != nil {
+		t.Fatal(err)
+	}
+	if x != 7 {
+		t.Fatalf("rebuild lost row: x=%d", x)
+	}
+}
+
+func TestCheckConstraintNativeDDLRequiresDeclaredName(t *testing.T) {
+	db := openFileDB(t)
+	if _, err := db.Exec("CREATE TABLE t(x INTEGER CHECK(x > 0)); CREATE TABLE u(x INTEGER CONSTRAINT u_ck CHECK(x > 0))"); err != nil {
+		t.Fatal(err)
+	}
+	policy := core.DefaultPolicy().WithPrune(true).WithDestructive(core.DecisionApply)
+	if err := reconcileScript(t, db, "CREATE TABLE t(x INTEGER); CREATE TABLE u(x INTEGER)", policy); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%CHECK%' AND name IN ('t','u')").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("CHECK constraints were not removed")
+	}
+}
+
+func TestForeignKeyCheckCatchesIncomingReferenceMismatch(t *testing.T) {
+	db := openFileDB(t)
+	if _, err := db.Exec("CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(pid INTEGER REFERENCES parent(id)); INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1)"); err != nil {
+		t.Fatal(err)
+	}
+	policy := core.DefaultPolicy().WithPrune(true).WithDestructive(core.DecisionApply)
+	err := reconcileScript(t, db, "CREATE TABLE parent(id INTEGER); CREATE TABLE child(pid INTEGER REFERENCES parent(id))", policy)
+	if !errors.Is(err, core.ErrApply) {
+		t.Fatalf("expected apply failure, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "foreign key mismatch") && !strings.Contains(err.Error(), "foreign_key_check") {
+		t.Fatalf("failure does not identify the foreign-key check: %v", err)
+	}
+}
+
+func TestUppercaseSchemaReadsTableListCaseInsensitively(t *testing.T) {
+	db := openFileDB(t)
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("MAIN").Dialect(sqlite.New()).
+		DesiredState(core.DesiredStateOfScript("CREATE TABLE t(x INTEGER) STRICT")).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != core.OutcomeUpToDate {
+		t.Fatalf("second outcome %v", report.Outcome)
+	}
+}
+
+func TestAddColumnRestrictionsUseRebuild(t *testing.T) {
+	db := openFileDB(t)
+	if _, err := db.Exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(7)"); err != nil {
+		t.Fatal(err)
+	}
+	policy := core.DefaultPolicy().WithDestructive(core.DecisionApply)
+	err := reconcileScript(t, db, "CREATE TABLE t(x INTEGER, y TEXT DEFAULT (hex(randomblob(4))), z INTEGER GENERATED ALWAYS AS (x + 1) STORED)", policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t WHERE length(y) = 8 AND z = 8").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("rebuilt row has wrong generated/default values: %d", n)
+	}
+}
+
+func TestUniqueConstraintNameContainingCheckUsesScratchRebuild(t *testing.T) {
+	db := openFileDB(t)
+	if err := reconcileScript(t, db, "CREATE TABLE t(checkcol INTEGER); ALTER TABLE t ADD CONSTRAINT t_u UNIQUE(checkcol)", core.DefaultPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='t' AND sql LIKE '%CONSTRAINT%UNIQUE%'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("unique constraint was not created; count=%d", count)
+	}
+}

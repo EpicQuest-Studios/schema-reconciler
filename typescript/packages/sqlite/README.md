@@ -69,7 +69,7 @@ natively as `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL`, and
 named `CHECK` constraints can be added or dropped with native constraint
 DDL. On older supported engines — and for type, collation, default,
 primary-key, unique, foreign-key and table-option changes — the dialect
-uses the generalized data-copying table rebuild defined by Appendix D.
+uses the generalized data-copying table rebuild defined by Appendix D. On SQLite 3.54.0 and later, direct column add/drop/rename involving `ROWID`, `_ROWID_` or `OID` is never rendered.
 That rebuild is `DESTRUCTIVE` and remains policy-gated even though it is
 atomic within the run's transaction.
 

@@ -114,7 +114,9 @@ normally do not call it directly. SQLite 3.37.0 and later is supported.
 On SQLite 3.53.0 and later, supported `ALTER TABLE ... ALTER COLUMN ...
 SET/DROP NOT NULL` and named `CHECK` constraint additions/drops render
 in place; older supported engines use the generalized table rebuild of
-[SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile).
+[SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile). On SQLite 3.54.0+,
+direct column add/drop/rename involving `ROWID`, `_ROWID_` or `OID` is avoided
+as required by SQLite.
 
 ### Common operations
 

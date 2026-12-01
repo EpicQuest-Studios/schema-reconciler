@@ -196,7 +196,13 @@ export class SqliteDialect implements Dialect {
             targetNamespace: string): Promise<void> {
         for (const sql of change.statements) {
             if (!isForeignKeyCheck(sql)) continue;
-            const rows = await connection.query<Record<string, unknown>>(sql);
+            let rows: Record<string, unknown>[];
+            try {
+                rows = await connection.query<Record<string, unknown>>(sql);
+            } catch (e) {
+                throw new Error("PRAGMA foreign_key_check in namespace '"
+                        + targetNamespace + "' failed", { cause: e });
+            }
             if (rows.length > 0) {
                 const first = rows[0]!;
                 const detail = Object.entries(first)
@@ -258,5 +264,5 @@ function isDetachLocked(e: unknown): boolean {
 }
 
 function isForeignKeyCheck(sql: string): boolean {
-    return /^\s*PRAGMA\s+"(?:[^"]|"")+"\.foreign_key_check\s*\(/i.test(sql);
+    return /^\s*PRAGMA\s+"(?:[^"]|"")+"\.foreign_key_check\b/i.test(sql);
 }
