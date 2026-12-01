@@ -85,6 +85,13 @@ The specification defines semantics, not a programming-language syntax. The norm
   - [A.5 Catalog sources](#a5-catalog-sources)
   - [A.6 Rendering](#a6-rendering)
   - [A.7 Migration path for an existing deployment script](#a7-migration-path-for-an-existing-deployment-script)
+- [Appendix D. SQLite profile](#appendix-d-sqlite-profile)
+  - [D.1 Capabilities](#d1-capabilities)
+  - [D.2 Namespaces and scratch namespaces](#d2-namespaces-and-scratch-namespaces)
+  - [D.3 Locking](#d3-locking)
+  - [D.4 Catalog inspection and canonicalisation](#d4-catalog-inspection-and-canonicalisation)
+  - [D.5 Script execution](#d5-script-execution)
+  - [D.6 Rendering and table rebuilds](#d6-rendering-and-table-rebuilds)
 - [Appendix B. Example](#appendix-b-example)
 - [Appendix C. PostgreSQL 14–19 feature coverage and test corpus](#appendix-c-postgresql-1419-feature-coverage-and-test-corpus)
   - [Reconciled constructs (managed kinds)](#reconciled-constructs-managed-kinds)
@@ -1143,6 +1150,91 @@ Partitioned parent indexes (`pg_class.relkind = 'I'`) are managed `INDEX` object
 3. Replace the hand-written reconcile routine with a `SchemaReconciler` configured for the target namespace, and delete the duplicated expected-state maps (of tables, constraints, indexes and views).
 4. Keep the application's existing reconcile tests as a regression suite until the TCK covers the same scenarios.
 
+
+
+## Appendix D. SQLite profile
+
+### D.1 Capabilities
+
+| Capability | Value |
+|---|---|
+| `id` | `sqlite` |
+| `supports` | the database product metadata product name equals `SQLite` and the engine version is 3.37.0 or later; version-dependent rendering is runtime-gated as described below |
+| `transactionalDdl` | `true` |
+| `sessionDefaultNamespace` | `false` |
+| `supportedKinds` | `TABLE`, `COLUMN`, `PRIMARY_KEY`, `UNIQUE`, `FOREIGN_KEY`, `CHECK`, `INDEX`, `VIEW`, `TRIGGER` |
+
+Virtual tables and their shadow tables are detected as `OTHER` objects named `virtual:<name>` and `shadow:<name>` respectively. SQLite's internal `sqlite_schema`/`sqlite_temp_schema` tables and `sqlite_sequence` are engine bookkeeping and are not snapshot objects; constraint-backing `sqlite_autoindex_*` indexes fold into their constraint and are not `INDEX` objects.
+
+### D.2 Namespaces and scratch namespaces
+
+The ordinary target namespace is `main`. An attached database's schema name may also be a target namespace; the application is responsible for attaching the same database under the same name on every connection its data source issues. SQLite has no session default schema: object-creating DDL in a desired script therefore must use `${namespace}` or be lexically anchored by the dialect as documented in D.5. Rendered statements always qualify the object being created, altered or dropped with the target schema where SQLite grammar permits it.
+
+`createScratchNamespace` generates `<target>__rcl_<12 hex chars>`, attaches an empty in-memory database with `ATTACH DATABASE ':memory:' AS "<scratch>"`, and then establishes `SAVEPOINT rcl_scratch`. When a separate `scratchDataSource` is configured the same sequence runs on that connection. `dropScratchNamespace` runs `ROLLBACK TO SAVEPOINT rcl_scratch` and `RELEASE SAVEPOINT rcl_scratch`, then detaches the scratch schema. Because SQLite refuses `DETACH` while the surrounding transaction holds a lock on that schema, when auto-commit is disabled the detach is deferred until the transaction ends; the dialect must perform it before the connection is reused. A script that leaves the transaction or savepoint is a `DesiredStateError`.
+
+### D.3 Locking
+
+The namespace lock is SQLite's database write transaction. `acquireLock` first sets `PRAGMA busy_timeout = <lock timeout milliseconds>` and then executes `BEGIN IMMEDIATE`. `SQLITE_BUSY` and `SQLITE_LOCKED` failures are translated to `LockTimeoutError`; after acquisition the previous busy timeout is restored. `releaseLock` is a no-op because SQLite write locks are transaction-scoped and are released by the engine's commit or rollback. This mechanism serialises reconcilers for one SQLite database file, including reconcilers in other processes; it cannot distinguish two attached databases that share one file-independent in-memory connection.
+
+`statementTimeout` has no SQLite equivalent and is a no-op.
+
+### D.4 Catalog inspection and canonicalisation
+
+Catalog reads use, in the schema being read:
+
+- `"<ns>".sqlite_schema` for table, index, view and trigger rows;
+- `PRAGMA "<ns>".table_list` for ordinary, virtual, shadow, `WITHOUT ROWID` and `STRICT` classification;
+- `PRAGMA "<ns>".table_xinfo` for columns, defaults, primary-key membership and generated/hidden-column classification;
+- `PRAGMA "<ns>".index_list` and `PRAGMA "<ns>".index_xinfo` for index origin, uniqueness, partiality, key columns, collations and ordering;
+- `PRAGMA "<ns>".foreign_key_list` for foreign-key column edges and referential actions.
+
+SQLite stores the originating `CREATE` text in `sqlite_schema.sql` after the normalisation documented by SQLite: the initial `CREATE`, `TABLE`, `VIEW`, `TRIGGER` and `INDEX` keywords are upper-cased, `TEMP`/`TEMPORARY` is removed, the database qualifier of the created object is removed, leading spaces are removed, spaces after the first two keywords are collapsed, and subsequent `ALTER TABLE` statements edit the stored text. Constraint-backing automatic indexes have `sql NULL`. The SQLite profile treats this stored text as catalog data, never as proof by itself: it additionally applies section 5.3 and these documented normalisations — comments outside literals are removed, whitespace outside literals is collapsed, ASCII letters outside string literals are upper-cased because SQLite keywords and identifiers use ASCII case-insensitive comparison, and references to the snapshot schema become `${namespace}.`. String literals are never case-folded.
+
+Canonical forms are:
+
+| Kind | Canonical definition |
+|---|---|
+| `TABLE` | `wr`, `strict` and ordinary/virtual/shadow classification; columns and constraints are separate objects |
+| `COLUMN` | declared type, nullability, default expression, collation, generated-column kind and expression, and `AUTOINCREMENT` |
+| `PRIMARY_KEY`, `UNIQUE`, `CHECK` | the normalised constraint clause extracted from the table definition |
+| `FOREIGN_KEY` | the grouped `foreign_key_list` edge (referenced table, ordered column pairs, `ON UPDATE`, `ON DELETE`, `MATCH`) plus deferrability text extracted from the table definition |
+| `INDEX`, `VIEW`, `TRIGGER` | the normalised `sqlite_schema.sql` text |
+| `OTHER` | the normalised `sqlite_schema.sql` text for virtual and shadow tables |
+
+Table and column constraints are part of `CREATE TABLE`; a missing table's create therefore covers its columns and constraint objects under 5.8.4. Explicit indexes, triggers and views are separate objects. Constraint names declared in the script are object names. Unnamed constraints receive deterministic synthesised names derived from kind, table, ordinal and column list; those names are an implementation detail of the snapshot and never rely on `sqlite_autoindex_*` numbering.
+
+`dependsOn` records the implicit parent edge plus catalog-visible references: indexes, triggers and constraints to their table; foreign keys to the referenced table when it is in the same snapshot; triggers and views to tables or views they reference when the reference can be determined lexically. SQLite does not expose a dependency catalog, so the lexical references are best-effort; failure to prove a dependency must never be treated as permission to use `CASCADE` (none is ever rendered).
+
+### D.5 Script execution
+
+`node:sqlite` executes the complete script as one multi-statement string, so SQLite itself performs statement parsing. Before execution `SqliteScriptCheck`, a frozen best-effort lexical guard rather than a security sandbox, rejects:
+
+- `ATTACH` and `DETACH`;
+- `VACUUM` and `REINDEX` (connection/database-wide maintenance or non-representable placement state);
+- transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`;
+- connection- or database-wide `PRAGMA` statements (schema-local introspection pragmas are unnecessary in desired scripts);
+- `CREATE`, `ALTER` or `DROP` object DDL whose object name is qualified by a schema other than the scratch namespace;
+- writable-schema editing and every other construct the snapshot cannot represent.
+
+Unqualified `CREATE TABLE`/`CREATE INDEX`/`CREATE VIEW`/`CREATE TRIGGER` object names and unqualified `ALTER TABLE` targets are lexically anchored to the scratch schema for execution. This emulation is confined to scratch loading; it does not make `sessionDefaultNamespace` true, and rendered target DDL is always explicitly qualified. Trusted scripts that need exact control should write `${namespace}` explicitly. Untrusted scripts must use a least-privilege connection and a separate scratch data source; the lexical guard is not a security boundary.
+
+### D.6 Rendering and table rebuilds
+
+Missing tables render their complete catalog `CREATE TABLE` (columns and table constraints included) as `ADDITIVE`. Missing nullable columns, and missing `NOT NULL` columns with a constant non-NULL default, render `ALTER TABLE ... ADD COLUMN` as `ADDITIVE`; a `NOT NULL` column without such a default is manual `DESTRUCTIVE`. Missing indexes, views and triggers render their catalog create fragments as `ADDITIVE`; drifted ones render a `DROP`+`CREATE` pair as `REBUILD`.
+
+On SQLite 3.53.0 and later, `ALTER TABLE ... ALTER COLUMN ... DROP NOT NULL` renders in place as `REBUILD`; `SET NOT NULL` validates existing rows and is `DESTRUCTIVE`. On the same versions, named `CHECK` constraints can be added or dropped with `ALTER TABLE ... ADD CONSTRAINT ... CHECK` / `DROP CONSTRAINT`; their recreate is `REBUILD`. On older engines, and for every primary-key, unique, foreign-key, generated-column, type, collation, default, `STRICT` or `WITHOUT ROWID` change, the change requires the generalized table rebuild and is `DESTRUCTIVE` (a manual change when data copying cannot be described safely).
+
+The table rebuild follows SQLite's documented safe ordering, never the incorrect rename-first ordering:
+
+1. `PRAGMA defer_foreign_keys = ON` inside the transaction;
+2. create `__rcl_new_<table>` in the target schema with the desired definition;
+3. copy the intersection of actual and desired columns by name from `<table>` into `__rcl_new_<table>`;
+4. drop the old `<table>`;
+5. rename `__rcl_new_<table>` to `<table>`;
+6. recreate dependent indexes and triggers, and recreate affected dependent views in dependency order;
+7. run `PRAGMA "<ns>".foreign_key_check("<table>")` as a diagnostic catalog check before the transaction commits.
+
+`PRAGMA defer_foreign_keys` automatically resets at commit or rollback. The rebuild is one `DESTRUCTIVE` `ALTER` change because the data-copying steps are atomic as a unit; it is not split into a bare object `DROP`/`CREATE` pair. It never uses `CASCADE`, never edits `sqlite_schema` with `writable_schema`, and never renames the old table before creating the replacement.
 
 ## Appendix B. Example
 

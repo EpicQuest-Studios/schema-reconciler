@@ -22,7 +22,7 @@ func c34(s *suite) {
 		return err
 	})
 	obj := s.snapshot().Objects[columnID("t", "payload")]
-	if !strings.Contains(obj.Definition.Canonical(), "type=text") {
+	if !strings.Contains(strings.ToLower(obj.Definition.Canonical()), "type=text") {
 		t.Error("the column type must be unchanged after the rejected plan")
 	}
 }
@@ -42,10 +42,17 @@ func c35(s *suite) {
 		return
 	}
 	script := unsupported.Script + "; CREATE TABLE independent_t (id bigint)"
-	policy, err := core.DefaultPolicy().WithUnsupportedCategory(category,
-		core.DecisionReport)
-	if err != nil {
-		t.Fatal(err)
+	var err error
+	categories := []string{category}
+	if s.h.UnsupportedCategories != nil {
+		categories = s.h.UnsupportedCategories()
+	}
+	policy := core.DefaultPolicy()
+	for _, cat := range categories {
+		policy, err = policy.WithUnsupportedCategory(cat, core.DecisionReport)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	report := s.reconcilePolicy(script, policy)
 	found := false

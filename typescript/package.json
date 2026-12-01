@@ -10,7 +10,7 @@
         "node": ">=22.18"
     },
     "scripts": {
-        "build": "npm run build -w @epicquest-studios/schema-reconciler-core && npm run build -w @epicquest-studios/schema-reconciler-tck && npm run build -w @epicquest-studios/schema-reconciler-postgresql",
+        "build": "npm run build -w @epicquest-studios/schema-reconciler-core && npm run build -w @epicquest-studios/schema-reconciler-tck && npm run build -w @epicquest-studios/schema-reconciler-postgresql && npm run build -w @epicquest-studios/schema-reconciler-sqlite",
         "test": "npm run build && npm test --workspaces --if-present",
         "typecheck": "npm run build && npm run typecheck --workspaces --if-present"
     },

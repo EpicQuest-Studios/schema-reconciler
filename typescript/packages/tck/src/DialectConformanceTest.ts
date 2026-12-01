@@ -54,6 +54,10 @@ export interface ConformanceHooks {
     unsupportedScript?(): UnsupportedScript | undefined;
     /** The policy category of the object {@link unsupportedScript} creates. */
     unsupportedCategory?(): string | undefined;
+    /** Every policy category created by {@link unsupportedScript}, when it creates implementation-detail objects too. */
+    unsupportedCategories?(): readonly string[] | undefined;
+    /** Whether constraint replacement is one atomic table rebuild rather than a DROP action. */
+    atomicConstraintRebuild?(): boolean;
     /** Whether the dialect renders safe in-place column alterations (C-33). */
     columnAlterSupported?(): boolean;
     /** DDL for an identity-style column (C-32). */
@@ -70,6 +74,10 @@ export interface ConformanceHooks {
     publicationDdl?(): MaybePromise<string | undefined>;
     /** Cleanup for {@link publicationDdl}. */
     publicationTeardownDdl?(): MaybePromise<string | undefined>;
+    /** Dialect-specific execution hook for direct setup DDL. */
+    executeDdl?(sql: string, connection: import("@epicquest-studios/schema-reconciler-core").SqlConnection): MaybePromise<void>;
+    /** A dialect-native standalone trigger script for C-11. */
+    triggerScript?(): string | undefined;
     /** DDL creating roles `tck_owner`/`tck_owner2` (C-57, C-58, C-63, C-64). */
     ownershipRoleDdl?(): MaybePromise<string | undefined>;
     /** Cleanup for {@link ownershipRoleDdl}. */
@@ -88,6 +96,9 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
     const cleanSession = () => hooks.assertCleanSession?.();
     const scratchBoundary = (s: string) => hooks.isScratchBoundary?.(s) ?? false;
     const scratchEnd = (s: string) => hooks.isScratchEnd?.(s) ?? false;
+    const unsupportedCategories = () => hooks.unsupportedCategories?.()
+            ?? (hooks.unsupportedCategory?.() !== undefined
+                    ? [hooks.unsupportedCategory()!] : undefined);
 
     const q = (id: string) => dialect().quoteIdentifier(id);
     const qualified = (name: string) => q(namespace) + "." + q(name);
@@ -97,10 +108,18 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
         reconcilerOn(dataSource(), script, policy);
 
     const reconcilerOn = (ds: SqlDataSource, script: string,
-            policy: ReconcilePolicy) =>
-        SchemaReconciler.builder().dataSource(ds).namespace(namespace)
+            policy: ReconcilePolicy) => {
+        // A dialect without a session default namespace may nevertheless
+        // anchor scratch DDL lexically. The namespace-neutral marker is a
+        // comment, so this does not alter the scenario's SQL semantics.
+        if (!dialect().capabilities().sessionDefaultNamespace
+                && !script.includes("${namespace}")) {
+            script += "\n-- ${namespace}\n";
+        }
+        return SchemaReconciler.builder().dataSource(ds).namespace(namespace)
                 .desiredState(DesiredState.ofScript(script))
                 .dialect(dialect()).policy(policy).build();
+    };
 
     const reconcilerBuilder = () =>
         SchemaReconciler.builder().dataSource(dataSource())
@@ -109,7 +128,11 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
     const execute = async (sql: string) => {
         const c = await dataSource().connect();
         try {
-            await c.execute(sql);
+            if (hooks.executeDdl !== undefined) {
+                await hooks.executeDdl(sql, c);
+            } else {
+                await c.execute(sql);
+            }
         } finally {
             await c.close();
         }
@@ -326,8 +349,14 @@ CREATE INDEX users_expr_idx ON users ((lower(name)))`;
                     + " ADD CONSTRAINT users_uk UNIQUE (id)");
             const report = await reconciler(script).reconcile();
             assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
-            assert.ok(report.plan.changes.some(c => c.action === ChangeAction.DROP
-                    && c.target.kind === ObjectKind.UNIQUE));
+            if (hooks.atomicConstraintRebuild?.() ?? false) {
+                assert.ok(report.plan.changes.some(c => c.action === ChangeAction.ALTER
+                        && c.target.kind === ObjectKind.UNIQUE),
+                        "expected an atomic ALTER rebuild for the unique constraint");
+            } else {
+                assert.ok(report.plan.changes.some(c => c.action === ChangeAction.DROP
+                        && c.target.kind === ObjectKind.UNIQUE));
+            }
         });
 
         it("C-08 dropped foreign key is restored", async (t) => {
@@ -383,7 +412,7 @@ CREATE TRIGGER users_bump BEFORE INSERT ON users
 
         it("C-11 dropped trigger is restored", async (t) => {
             if (!assumeKind(t, ObjectKind.TRIGGER)) { return; }
-            const script = `CREATE TABLE users (id bigint, name text);
+            const script = hooks.triggerScript?.() ?? `CREATE TABLE users (id bigint, name text);
 CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql
     AS $$ BEGIN RETURN NEW; END $$;
 CREATE TRIGGER users_bump BEFORE INSERT ON users
@@ -408,7 +437,7 @@ CREATE TRIGGER users_bump BEFORE INSERT ON users
             const c = await dataSource().connect();
             try {
                 const rows = await c.query<{ count: string | number }>(
-                        "SELECT count(*) FROM " + qualified("users"));
+                        "SELECT count(*) AS count FROM " + qualified("users"));
                 assert.equal(Number(rows[0]!.count), 1,
                         "the row must be untouched");
             } finally {
@@ -429,7 +458,7 @@ CREATE TRIGGER users_bump BEFORE INSERT ON users
             const c = await dataSource().connect();
             try {
                 const rows = await c.query<{ count: string | number }>(
-                        "SELECT count(*) FROM " + qualified("stray"));
+                        "SELECT count(*) AS count FROM " + qualified("stray"));
                 assert.equal(Number(rows[0]!.count), 1);
             } finally {
                 await c.close();
@@ -583,7 +612,9 @@ CREATE VIEW v_users AS SELECT id FROM users`).reconcile();
             const report = await reconcilerBuilder()
                     .scratchDataSource(scratch())
                     .desiredState(DesiredState.ofScript(
-                            "CREATE TABLE users (id bigint)"))
+                            "CREATE TABLE users (id bigint)"
+                            + (dialect().capabilities().sessionDefaultNamespace
+                                    ? "" : "\n-- ${namespace}\n")))
                     .build().reconcile();
             assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
             await noScratchLeft();
@@ -729,7 +760,7 @@ CREATE INDEX shared_idx ON a_tbl (id)`;
             await assert.rejects(reconciler("CREATE TABLE t (id bigint,"
                     + " payload boolean)").reconcile(), PolicyViolationException);
             assert.ok((await snapshot()).objects.get(column("t", "payload"))!
-                    .definition.canonical.includes("type=text"),
+                    .definition.canonical.toLowerCase().includes("type=text"),
                     "the column type must be unchanged after the rejected plan");
         });
 
@@ -743,9 +774,11 @@ CREATE INDEX shared_idx ON a_tbl (id)`;
             }
             const script = unsupported.script
                     + "; CREATE TABLE independent_t (id bigint)";
-            const report = await reconciler(script, ReconcilePolicy.defaults()
-                    .withUnsupportedCategory(category, Decision.REPORT))
-                    .reconcile();
+            let tolerant = ReconcilePolicy.defaults();
+            for (const cat of unsupportedCategories() ?? [category]) {
+                tolerant = tolerant.withUnsupportedCategory(cat, Decision.REPORT);
+            }
+            const report = await reconciler(script, tolerant).reconcile();
             assert.ok(report.unsupported.some(
                     d => d.type === DifferenceType.UNSUPPORTED));
             assert.ok(await present(table("independent_t")),

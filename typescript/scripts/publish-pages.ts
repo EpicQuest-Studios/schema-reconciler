@@ -21,10 +21,11 @@
  *
  * Usage:
  *
- *   node scripts/publish-pages.ts --pages <checkout-of-gh-pages>
+ *   node scripts/publish-pages.ts --pages <checkout-of-gh-pages> [--override]
  *
  * Re-running with an existing packument merges the new version into the
- * versions map, so previously published versions stay installable.
+ * versions map, so previously published versions stay installable. Pass
+ * --override (or --force) to replace an already-published version in place.
  * Afterwards: commit + push the gh-pages branch.
  */
 
@@ -47,10 +48,13 @@ function arg(flag: string): string | undefined {
 }
 
 const pagesDir = arg("--pages");
+const override = process.argv.includes("--override")
+        || process.argv.includes("--force");
 if (pagesDir === undefined) {
     console.error("usage: node scripts/publish-pages.ts"
             + " --pages <checkout-of-gh-pages>"
-            + " [--registry <public-registry-base-url>]");
+            + " [--registry <public-registry-base-url>]"
+            + " [--override]");
     process.exit(2);
 }
 if (!existsSync(pagesDir)) {
@@ -133,9 +137,9 @@ function publishPackage(packageDir: string): string {
             : { name, "dist-tags": {}, versions: {}, time: {} };
 
     packument.versions ??= {};
-    if (packument.versions[version] !== undefined) {
+    if (!override && packument.versions[version] !== undefined) {
         throw new Error(`${name}@${version} is already published —`
-                + " bump the version first");
+                + " bump the version first (or pass --override)");
     }
     packument.versions[version] = manifest;
 
@@ -165,7 +169,7 @@ if (!existsSync(join(pagesDir, ".nojekyll"))) {
     console.log("created .nojekyll (serve files raw, no Jekyll pass)");
 }
 
-for (const dir of ["core", "postgresql", "tck"]) {
+for (const dir of ["core", "postgresql", "sqlite", "tck"]) {
     console.log(publishPackage(join(root, "packages", dir)));
 }
 console.log("\nDone. Now commit and push the gh-pages branch, and point"

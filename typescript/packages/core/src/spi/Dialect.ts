@@ -99,6 +99,17 @@ export interface Dialect {
            options?: RenderOptions): PlannedChange[];
 
     /**
+     * Optional richer form of {@link render} for dialects whose DDL needs
+     * both snapshots (for example a table rebuild that copies the columns
+     * common to actual and desired). The core prefers it when present;
+     * the snapshot argument of {@link render} remains authoritative for
+     * dialects that do not implement it.
+     */
+    renderWithActual?(difference: Difference, desired: SchemaSnapshot,
+                      actual: SchemaSnapshot, targetNamespace: string,
+                      options?: RenderOptions): PlannedChange[];
+
+    /**
      * Renders an explicit rename (spec 5.5.1): {@code from} exists in
      * {@code actual}, {@code to} is its desired identity. The default
      * implementation throws {@link PlanningException} — dialects without a

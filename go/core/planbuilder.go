@@ -525,7 +525,7 @@ func (pb *planBuilder) render(difference model.Difference) ([]model.PlannedChang
 	if difference.Type == model.DifferenceUnexpected {
 		snapshot = pb.actual
 	}
-	return renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, options)
+	return renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, pb.desired, pb.actual, options)
 }
 
 // tableShapeConflicts is spec 5.5: an unexpected COLUMN on an expected
@@ -912,8 +912,14 @@ func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Diffe
 // it is prefixed, ErrInvalidArgument passes through, and anything else is
 // wrapped as a render failure.
 func renderWith(d spi.Dialect, targetNamespace string, difference model.Difference,
-	snapshot model.SchemaSnapshot, options spi.RenderOptions) ([]model.PlannedChange, error) {
-	rendered, err := d.Render(difference, snapshot, targetNamespace, options)
+	snapshot, desired, actual model.SchemaSnapshot, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	var rendered []model.PlannedChange
+	var err error
+	if richer, ok := d.(spi.ActualRenderer); ok {
+		rendered, err = richer.RenderWithActual(difference, desired, actual, targetNamespace, options)
+	} else {
+		rendered, err = d.Render(difference, snapshot, targetNamespace, options)
+	}
 	if err != nil {
 		var planning *PlanningError
 		if errors.As(err, &planning) {

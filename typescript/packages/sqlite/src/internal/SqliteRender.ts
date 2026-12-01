@@ -1,0 +1,417 @@
+import { DatabaseSync } from "node:sqlite";
+import { ChangeAction, ChangeHazard, ChangeSafety, Definition, LockLevel,
+        ObjectId, ObjectIds, ObjectKind, PlannedChange, PlanningException }
+        from "@epicquest-studios/schema-reconciler-core";
+import type { Difference, RenderOptions, SchemaObject, SchemaSnapshot }
+        from "@epicquest-studios/schema-reconciler-core";
+import * as Catalog from "./SqliteCatalog.ts";
+import * as Sql from "./SqliteSql.ts";
+
+const TOKEN = "${namespace}";
+const LOCK = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
+const VALIDATES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true);
+const DESTRUCTIVE_PRUNE = new Set<ObjectKind>([ObjectKind.TABLE, ObjectKind.COLUMN]);
+
+function sqliteVersion(): number[] {
+    const db = new DatabaseSync(":memory:");
+    try {
+        const row = db.prepare("SELECT sqlite_version() AS v").get() as { v: string };
+        return row.v.split(".").map(Number);
+    } finally {
+        db.close();
+    }
+}
+const VERSION = sqliteVersion();
+const ALTER_353 = VERSION[0]! > 3 || (VERSION[0] === 3 && VERSION[1]! >= 53);
+
+export function render(difference: Difference, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, targetNamespace: string,
+        _options?: RenderOptions): PlannedChange[] {
+    const id = difference.id;
+    const object = (difference.type === "UNEXPECTED" ? actual : desired).objects.get(id);
+    if (object === undefined) {
+        throw new PlanningException("difference " + id + " is not renderable");
+    }
+    switch (difference.type) {
+        case "MISSING": return missing(id, object, desired, actual, targetNamespace);
+        case "DRIFTED": return drifted(id, object, difference, desired, actual, targetNamespace);
+        case "UNEXPECTED": return unexpected(id, object, desired, actual, targetNamespace);
+        default:
+            throw new PlanningException("difference " + id + " of type "
+                    + difference.type + " is not renderable");
+    }
+}
+
+function missing(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, ns: string): PlannedChange[] {
+    switch (id.kind) {
+        case ObjectKind.TABLE:
+            return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
+                    [bindObj(want, Catalog.CREATE_SQL, ns)], want.definition,
+                    "missing " + id)];
+        case ObjectKind.COLUMN:
+            return missingColumn(id, want, ns);
+        case ObjectKind.INDEX:
+        case ObjectKind.VIEW:
+        case ObjectKind.TRIGGER:
+            return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
+                    [bindObj(want, Catalog.CREATE_SQL, ns)], want.definition,
+                    "missing " + id)];
+        case ObjectKind.CHECK:
+            if (ALTER_353) {
+                return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
+                        [bind(addConstraint(id, want), ns)], want.definition,
+                        "missing " + id, false, VALIDATES)];
+            }
+            return [rebuild(id, want, desired, actual, ns, "missing " + id,
+                    ChangeSafety.ADDITIVE)];
+        case ObjectKind.PRIMARY_KEY:
+        case ObjectKind.UNIQUE:
+        case ObjectKind.FOREIGN_KEY:
+            return [rebuild(id, want, desired, actual, ns, "missing " + id,
+                    ChangeSafety.ADDITIVE)];
+        default:
+            return [manual(id, "missing " + id + " requires a manual change")];
+    }
+}
+
+function missingColumn(id: ObjectId, want: SchemaObject, ns: string): PlannedChange[] {
+    const fields = fieldsOf(want.definition.canonical);
+    const fragment = want.attributes.get(Catalog.COLUMN_SQL)!;
+    const alter = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(id.parent!)
+            + " ADD COLUMN " + fragment;
+    const notnull = fields.get("notnull") === "true";
+    const dflt = fields.get("default") ?? "";
+    if (!notnull) {
+        return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
+                [bind(alter, ns)], want.definition,
+                "missing nullable column " + id.name, false, LOCK)];
+    }
+    if (dflt !== "" && Sql.isConstantDefault(dflt) && !/^NULL$/i.test(dflt)) {
+        return [change(id, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
+                [bind(alter, ns)], want.definition,
+                "missing NOT NULL column " + id.name + " with a constant default",
+                false, VALIDATES)];
+    }
+    return [manual(id, "missing NOT NULL column " + id.name
+            + " requires a manual change")];
+}
+
+function drifted(id: ObjectId, want: SchemaObject, difference: Difference,
+        desired: SchemaSnapshot, actual: SchemaSnapshot, ns: string): PlannedChange[] {
+    switch (id.kind) {
+        case ObjectKind.INDEX:
+        case ObjectKind.VIEW:
+        case ObjectKind.TRIGGER:
+            return recreate(id, want, ns, "drifted " + id);
+        case ObjectKind.TABLE:
+            return [rebuild(id, want, desired, actual, ns, "drifted " + id)];
+        case ObjectKind.COLUMN:
+            return driftedColumn(id, want, difference, desired, actual, ns);
+        case ObjectKind.CHECK:
+            if (ALTER_353) {
+                return [
+                    new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.REBUILD,
+                            [bind(dropConstraint(id), ns)], undefined,
+                            "drifted " + id, false, LOCK),
+                    new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.REBUILD,
+                            [bind(addConstraint(id, want), ns)], want.definition,
+                            "drifted " + id, false, VALIDATES)];
+            }
+            return [rebuild(id, want, desired, actual, ns, "drifted " + id)];
+        case ObjectKind.PRIMARY_KEY:
+        case ObjectKind.UNIQUE:
+        case ObjectKind.FOREIGN_KEY:
+            return [rebuild(id, want, desired, actual, ns, "drifted " + id,
+                    ChangeSafety.REBUILD)];
+        default:
+            return [manual(id, "drifted " + id + " requires a manual change")];
+    }
+}
+
+function driftedColumn(id: ObjectId, want: SchemaObject, difference: Difference,
+        desired: SchemaSnapshot, actual: SchemaSnapshot, ns: string): PlannedChange[] {
+    const wf = fieldsOf(want.definition.canonical);
+    const af = fieldsOf(difference.actual?.canonical ?? "");
+    const keys = new Set([...wf.keys(), ...af.keys()]);
+    const changed = [...keys].filter(k => wf.get(k) !== af.get(k));
+    if (ALTER_353 && changed.length > 0 && changed.every(k => k === "notnull")) {
+        const table = TOKEN + "." + Sql.quoteIdentifier(id.parent!);
+        const col = Sql.quoteIdentifier(id.name);
+        const set = wf.get("notnull") === "true";
+        return [change(id, ChangeAction.ALTER,
+                set ? ChangeSafety.DESTRUCTIVE : ChangeSafety.REBUILD,
+                [bind("ALTER TABLE " + table + " ALTER COLUMN " + col
+                        + (set ? " SET" : " DROP") + " NOT NULL", ns)],
+                want.definition,
+                "drifted " + id + (set ? " (SET NOT NULL validates existing rows)" : ""),
+                false, set ? VALIDATES : LOCK)];
+    }
+    const semanticSafe = changed.every(k => k === "default"
+            || (k === "notnull" && wf.get(k) === "false"));
+    return [rebuild(id, want, desired, actual, ns, "drifted " + id,
+            semanticSafe ? ChangeSafety.REBUILD : ChangeSafety.DESTRUCTIVE)];
+}
+
+function unexpected(id: ObjectId, have: SchemaObject, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, ns: string): PlannedChange[] {
+    const safety = DESTRUCTIVE_PRUNE.has(id.kind)
+            ? ChangeSafety.DESTRUCTIVE : ChangeSafety.REBUILD;
+    const reason = "unexpected " + id;
+    if (id.kind === ObjectKind.COLUMN) {
+        return [new PlannedChange(0, id, ChangeAction.DROP, safety,
+                [bind("ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(id.parent!)
+                        + " DROP COLUMN " + Sql.quoteIdentifier(id.name), ns)],
+                undefined, reason, false, LOCK)];
+    }
+    if (id.kind === ObjectKind.CHECK && ALTER_353) {
+        return [new PlannedChange(0, id, ChangeAction.DROP, safety,
+                [bind(dropConstraint(id), ns)], undefined, reason, false, LOCK)];
+    }
+    if (id.kind === ObjectKind.PRIMARY_KEY || id.kind === ObjectKind.UNIQUE
+            || id.kind === ObjectKind.FOREIGN_KEY || id.kind === ObjectKind.CHECK) {
+        // Desired still contains the table without this constraint; the rebuild removes it.
+        const tableId = new ObjectId(ObjectKind.TABLE, id.parent!);
+        const tableWant = desired.objects.get(tableId);
+        if (tableWant !== undefined) {
+            return [new PlannedChange(0, id, ChangeAction.DROP, safety,
+                    rebuildStatements(id.parent!, desired, actual, ns), undefined,
+                    reason, false, LOCK)];
+        }
+    }
+    const drop = have.attributes.get(Catalog.DROP_SQL);
+    if (drop === undefined) {
+        throw new PlanningException("unexpected " + id + " has no drop statement");
+    }
+    return [new PlannedChange(0, id, ChangeAction.DROP, safety,
+            [bind(drop, ns)], undefined, reason, false, LOCK)];
+}
+
+function recreate(id: ObjectId, want: SchemaObject, ns: string,
+        reason: string): PlannedChange[] {
+    return [
+        new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.REBUILD,
+                [bindObj(want, Catalog.DROP_SQL, ns)], undefined, reason, false, LOCK),
+        new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.REBUILD,
+                [bindObj(want, Catalog.CREATE_SQL, ns)], want.definition, reason, false, LOCK)];
+}
+
+function rebuild(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, ns: string, reason: string,
+        safety: ChangeSafety = ChangeSafety.DESTRUCTIVE): PlannedChange {
+    const table = id.kind === ObjectKind.TABLE ? id.name : id.parent!;
+    return change(id, ChangeAction.ALTER, safety,
+            rebuildStatements(table, desired, actual, ns), want.definition,
+            reason + " (12-step table rebuild)", false, LOCK);
+}
+
+/** SQLite's documented safe ordering: create replacement, copy, drop old, rename replacement. */
+function rebuildStatements(table: string, desired: SchemaSnapshot,
+        actual: SchemaSnapshot, ns: string): string[] {
+    const desiredTable = desired.objects.get(new ObjectId(ObjectKind.TABLE, table));
+    const actualTable = actual.objects.get(new ObjectId(ObjectKind.TABLE, table));
+    if (desiredTable === undefined || actualTable === undefined) {
+        throw new PlanningException("table " + table + " cannot be rebuilt: "
+                + "its desired or actual definition is missing");
+    }
+    const temp = "__rcl_new_" + table;
+    const desiredSql = desiredTable.attributes.get(Catalog.TABLE_SQL)!;
+    const ts = Sql.tokens(desiredSql);
+    const objectIndex = ts[1]?.upper === "TABLE" ? 1 : 2;
+    const nameToken = Sql.objectNameToken(ts, objectIndex);
+    if (nameToken === undefined) {
+        throw new PlanningException("table " + table + " has an unparseable CREATE TABLE");
+    }
+    const createNew = Sql.replaceToken(desiredSql, nameToken,
+            TOKEN + "." + Sql.quoteIdentifier(temp));
+    const common = commonColumns(table, desired, actual);
+    const q = Sql.quoteIdentifier;
+    const statements = [
+        "PRAGMA defer_foreign_keys = ON",
+        createNew];
+    if (common.length > 0) {
+        const cols = common.map(q).join(", ");
+        statements.push("INSERT INTO " + TOKEN + "." + q(temp)
+                + " (" + cols + ") SELECT " + cols
+                + " FROM " + TOKEN + "." + q(table));
+    }
+    statements.push("DROP TABLE " + TOKEN + "." + q(table));
+    statements.push("ALTER TABLE " + TOKEN + "." + q(temp)
+            + " RENAME TO " + q(table));
+
+    const dependents = dependentViews(table, desired);
+    for (const view of [...dependents].reverse()) {
+        statements.push("DROP VIEW IF EXISTS " + TOKEN + "." + q(view.name));
+    }
+    for (const object of desired.objects.values()) {
+        if ((object.id.kind === ObjectKind.INDEX || object.id.kind === ObjectKind.TRIGGER)
+                && object.id.parent === table) {
+            statements.push(object.attributes.get(Catalog.CREATE_SQL)!);
+        }
+    }
+    for (const view of dependents) {
+        const object = desired.objects.get(view)!;
+        statements.push(object.attributes.get(Catalog.CREATE_SQL)!);
+    }
+    statements.push("PRAGMA " + TOKEN + ".foreign_key_check(" + q(table) + ")");
+    return statements.map(s => bind(s, ns));
+}
+
+function commonColumns(table: string, desired: SchemaSnapshot,
+        actual: SchemaSnapshot): string[] {
+    const have = new Set<string>();
+    for (const o of actual.objects.values()) {
+        if (o.id.kind === ObjectKind.COLUMN && o.id.parent === table) {
+            have.add(o.id.name.toUpperCase());
+        }
+    }
+    const out: string[] = [];
+    for (const o of desired.objects.values()) {
+        if (o.id.kind === ObjectKind.COLUMN && o.id.parent === table
+                && o.attributes.get(Catalog.GENERATED) === ""
+                && have.has(o.id.name.toUpperCase())) {
+            out.push(o.id.name);
+        }
+    }
+    return out;
+}
+
+/** Desired views transitively depending on table, in create-after-prerequisite order. */
+function dependentViews(table: string, desired: SchemaSnapshot): ObjectId[] {
+    const tableId = new ObjectId(ObjectKind.TABLE, table);
+    const memo = new Map<string, boolean>();
+    const depends = (id: ObjectId, seen: Set<string>): boolean => {
+        const key = id.toKey();
+        if (memo.has(key)) return memo.get(key)!;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        const obj = desired.objects.get(id);
+        const result = obj !== undefined && (obj.dependsOn.has(tableId)
+                || [...obj.dependsOn].some(d => depends(d, seen)));
+        memo.set(key, result);
+        return result;
+    };
+    const views = [...desired.objects.values()]
+            .filter(o => o.id.kind === ObjectKind.VIEW && depends(o.id, new Set()))
+            .map(o => o.id)
+            .sort(ObjectIds.ORDER);
+    // dependency-first topological order with ObjectId order as the tie-break
+    const out: ObjectId[] = [];
+    const remaining = [...views];
+    while (remaining.length > 0) {
+        const before = remaining.length;
+        for (let i = 0; i < remaining.length; i++) {
+            const id = remaining[i]!;
+            const obj = desired.objects.get(id)!;
+            if ([...obj.dependsOn].every(d => d.kind !== ObjectKind.VIEW
+                    || !views.some(v => v.equals(d)) || out.some(v => v.equals(d)))) {
+                out.push(id);
+                remaining.splice(i, 1);
+                break;
+            }
+        }
+        if (remaining.length === before) {
+            throw new PlanningException("dependency cycle involving views of " + table);
+        }
+    }
+    return out;
+}
+
+function addConstraint(id: ObjectId, want: SchemaObject): string {
+    return "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(id.parent!)
+            + " ADD CONSTRAINT " + Sql.quoteIdentifier(id.name) + " "
+            + want.attributes.get(Catalog.CONSTRAINT_SQL);
+}
+
+function dropConstraint(id: ObjectId): string {
+    return "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(id.parent!)
+            + " DROP CONSTRAINT " + Sql.quoteIdentifier(id.name);
+}
+
+function change(id: ObjectId, action: ChangeAction, safety: ChangeSafety,
+        statements: string[], expected: Definition | undefined, reason: string,
+        nonTransactional = false, hazard: ChangeHazard = ChangeHazard.NONE): PlannedChange {
+    return new PlannedChange(0, id, action, safety, statements, expected,
+            reason, nonTransactional, hazard);
+}
+
+function manual(id: ObjectId, reason: string): PlannedChange {
+    return new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE,
+            [], undefined, reason);
+}
+
+function fieldsOf(canonical: string): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const part of canonical.split(";")) {
+        const eq = part.indexOf("=");
+        if (eq > 0) out.set(part.substring(0, eq), part.substring(eq + 1));
+    }
+    return out;
+}
+
+function bindObj(object: SchemaObject, key: string, ns: string): string {
+    return bind(object.attributes.get(key)!, ns);
+}
+
+function bind(sql: string, ns: string): string {
+    return sql.replaceAll(TOKEN, Sql.quoteIdentifier(ns));
+}
+
+export function renderRename(from: ObjectId, to: ObjectId,
+        actual: SchemaSnapshot, targetNamespace: string): PlannedChange[] {
+    let sql: string | undefined;
+    if (from.kind === ObjectKind.TABLE) {
+        sql = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(from.name)
+                + " RENAME TO " + Sql.quoteIdentifier(to.name);
+    } else if (from.kind === ObjectKind.COLUMN) {
+        sql = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(from.parent!)
+                + " RENAME COLUMN " + Sql.quoteIdentifier(from.name)
+                + " TO " + Sql.quoteIdentifier(to.name);
+    }
+    if (sql === undefined) {
+        throw new PlanningException("rename of " + from + " is not supported by SQLite");
+    }
+    const have = actual.objects.get(from)!;
+    return [new PlannedChange(0, to, ChangeAction.ALTER, ChangeSafety.REBUILD,
+            [bind(sql, targetNamespace)], have.definition,
+            "renamed " + from + " to " + to, false, LOCK)];
+}
+
+export function coveredChildren(created: Difference,
+        desired: SchemaSnapshot): Iterable<ObjectId> {
+    if (created.id.kind !== ObjectKind.TABLE) return [];
+    const out: ObjectId[] = [];
+    for (const o of desired.objects.values()) {
+        if (o.id.parent === created.id.name
+                && (o.id.kind === ObjectKind.COLUMN
+                        || o.id.kind === ObjectKind.PRIMARY_KEY
+                        || o.id.kind === ObjectKind.UNIQUE
+                        || o.id.kind === ObjectKind.FOREIGN_KEY
+                        || o.id.kind === ObjectKind.CHECK)) {
+            out.push(o.id);
+        }
+    }
+    return out;
+}
+
+export function nameScopes(id: ObjectId): Iterable<string> {
+    switch (id.kind) {
+        case ObjectKind.TABLE:
+        case ObjectKind.VIEW:
+        case ObjectKind.INDEX:
+            return ["relation:" + id.name];
+        case ObjectKind.OTHER: {
+            const colon = id.name.indexOf(":");
+            return ["relation:" + (colon < 0 ? id.name : id.name.substring(colon + 1))];
+        }
+        case ObjectKind.TRIGGER:
+            return ["trigger:" + id.name];
+        case ObjectKind.PRIMARY_KEY:
+        case ObjectKind.UNIQUE:
+        case ObjectKind.FOREIGN_KEY:
+        case ObjectKind.CHECK:
+            return ["constraint:" + (id.parent ?? "") + "." + id.name];
+        default:
+            return [];
+    }
+}

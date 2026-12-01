@@ -53,6 +53,16 @@ type Hooks struct {
 	// UnsupportedCategory is the policy category of the object
 	// UnsupportedScript creates.
 	UnsupportedCategory func() string
+	// UnsupportedCategories is every category UnsupportedScript creates,
+	// when implementation-detail objects are surfaced too.
+	UnsupportedCategories func() []string
+	// AtomicConstraintRebuild reports that constraint replacement is one
+	// atomic ALTER/table rebuild rather than a separate DROP action.
+	AtomicConstraintRebuild func() bool
+	// ExecuteDdl is a dialect-specific execution hook for direct setup DDL.
+	ExecuteDdl func(ctx context.Context, conn spi.Conn, sql string) error
+	// TriggerScript is a dialect-native standalone trigger script for C-11.
+	TriggerScript func() string
 	// ColumnAlterSupported is whether the dialect renders safe
 	// in-place column alterations (C-33).
 	ColumnAlterSupported func() bool
@@ -244,6 +254,10 @@ func (s *suite) reconciler(script string, policy core.ReconcilePolicy) *core.Sch
 
 func (s *suite) reconcilerOn(ds spi.DB, script string,
 	policy core.ReconcilePolicy) *core.SchemaReconciler {
+	if !s.dialect().Capabilities().SessionDefaultNamespace &&
+		!strings.Contains(script, model.NamespaceToken) {
+		script += "\n-- " + model.NamespaceToken + "\n"
+	}
 	r, err := core.NewBuilder().DataSource(ds).Namespace(s.namespace).
 		DesiredState(core.DesiredStateOfScript(script)).
 		Dialect(s.dialect()).Policy(policy).Build()
@@ -264,6 +278,12 @@ func (s *suite) execute(sql string) {
 		s.t.Fatal(err)
 	}
 	defer c.Close()
+	if s.h.ExecuteDdl != nil {
+		if err := s.h.ExecuteDdl(s.ctx, c, sql); err != nil {
+			s.t.Fatalf("execute %q: %v", sql, err)
+		}
+		return
+	}
 	if _, err := c.ExecContext(s.ctx, sql); err != nil {
 		s.t.Fatalf("execute %q: %v", sql, err)
 	}
@@ -636,13 +656,21 @@ func c07(s *suite) {
 		t.Fatalf("outcome = %v", report.Outcome)
 	}
 	found := false
+	atomicRebuild := s.h.AtomicConstraintRebuild != nil && s.h.AtomicConstraintRebuild()
 	for _, c := range report.Plan.Changes {
-		if c.Action == model.ChangeDrop && c.Target.Kind == model.KindUnique {
+		if atomicRebuild && c.Action == model.ChangeAlter && c.Target.Kind == model.KindUnique {
+			found = true
+		}
+		if !atomicRebuild && c.Action == model.ChangeDrop && c.Target.Kind == model.KindUnique {
 			found = true
 		}
 	}
 	if !found {
-		t.Error("expected a DROP on the drifted constraint")
+		if atomicRebuild {
+			t.Error("expected an atomic ALTER rebuild on the drifted constraint")
+		} else {
+			t.Error("expected a DROP on the drifted constraint")
+		}
 	}
 }
 
@@ -735,6 +763,9 @@ CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql
     AS $$ BEGIN RETURN NEW; END $$;
 CREATE TRIGGER users_bump BEFORE INSERT ON users
     FOR EACH ROW EXECUTE FUNCTION bump()`
+	if s.h.TriggerScript != nil {
+		script = s.h.TriggerScript()
+	}
 	s.reconcile(script)
 	s.execute("DROP TRIGGER users_bump ON " + s.qualified("users"))
 	report := s.reconcile(script)
@@ -1031,7 +1062,13 @@ CREATE VIEW v_users AS SELECT id FROM users`)
 func c26(s *suite) {
 	t := s.t
 	r, err := s.reconcilerBuilder().ScratchDataSource(s.scratch()).
-		DesiredState(core.DesiredStateOfScript("CREATE TABLE users (id bigint)")).
+		DesiredState(core.DesiredStateOfScript("CREATE TABLE users (id bigint)" +
+			func() string {
+				if s.dialect().Capabilities().SessionDefaultNamespace {
+					return ""
+				}
+				return "\n-- " + model.NamespaceToken + "\n"
+			}())).
 		Build()
 	if err != nil {
 		t.Fatal(err)

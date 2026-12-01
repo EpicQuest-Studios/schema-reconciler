@@ -127,6 +127,15 @@ type AccessChecker interface {
 	CheckAccess(ctx context.Context, conn Conn, namespace string, createNamespace bool) error
 }
 
+// ActualRenderer is the optional richer render form for dialects whose DDL
+// needs both snapshots (for example a SQLite table rebuild copying columns
+// common to actual and desired). The core prefers it over Dialect.Render when
+// implemented.
+type ActualRenderer interface {
+	RenderWithActual(difference model.Difference, desired, actual model.SchemaSnapshot,
+		targetNamespace string, options RenderOptions) ([]model.PlannedChange, error)
+}
+
 // RenameRenderer renders an explicit rename (spec 5.5): from exists in
 // actual, to is its desired identity. Dialects without a rename statement
 // leave this unimplemented; the core then raises a PlanningError, matching

@@ -454,7 +454,7 @@ export class PlanBuilder {
                 : this.options;
         return renderWith(this.dialect, this.targetNamespace, difference,
                 difference.type === DifferenceType.UNEXPECTED ? this.actual : this.desired,
-                options);
+                this.desired, this.actual, options);
     }
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
@@ -799,10 +799,13 @@ function coverRecreatedChildren(dialect: Dialect, dropped: ObjectId,
 
 function renderWith(dialect: Dialect, targetNamespace: string,
                     difference: Difference, snapshot: SchemaSnapshot,
+                    desired: SchemaSnapshot, actual: SchemaSnapshot,
                     options: RenderOptions): PlannedChange[] {
     let rendered: PlannedChange[];
     try {
-        rendered = dialect.render(difference, snapshot, targetNamespace, options);
+        rendered = dialect.renderWithActual !== undefined
+                ? dialect.renderWithActual(difference, desired, actual, targetNamespace, options)
+                : dialect.render(difference, snapshot, targetNamespace, options);
     } catch (e) {
         if (e instanceof PlanningException) {
             if (messageOf(e).includes("namespace '" + targetNamespace + "'")) {
