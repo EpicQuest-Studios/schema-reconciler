@@ -76,7 +76,18 @@ public final class PgRender {
         final var want = snapshot.objects().get(id);
         return switch (difference.type()) {
             case MISSING -> missing(id, want, snapshot, targetNamespace, options);
-            case DRIFTED -> drifted(id, want, difference, snapshot, targetNamespace, options);
+            case DRIFTED -> {
+                if (options.renames().isEmpty() || difference.actual().isEmpty()
+                        || difference.actual().get().equals(want.definition())) {
+                    yield drifted(id, want, difference, snapshot, targetNamespace, options);
+                }
+                final var renamed = new Definition(PgRenames.renamedDefinition(id,
+                        difference.actual().get().canonical(), want.definition().canonical(),
+                        options.renames(), snapshot));
+                yield renamed.equals(want.definition()) ? List.of() // the renames do it all
+                        : drifted(id, want, new Difference(id, difference.type(), difference.expected(),
+                                Optional.of(renamed)), snapshot, targetNamespace, options);
+            }
             // under a pruning policy the second parameter is the ACTUAL
             // snapshot (spec 5.5): the unexpected object's drop fragments
             // live there — nothing desired exists to read

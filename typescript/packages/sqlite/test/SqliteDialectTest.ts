@@ -886,3 +886,33 @@ test("spaces around a type's length are no difference", async () => {
             "CREATE TABLE t(a DECIMAL( 10,2 ), b varchar(50))");
     assert.deepEqual(plan.changes, []);
 });
+
+for (const [before, after, changes] of [
+    ["CREATE TABLE a (v INTEGER PRIMARY KEY, k TEXT UNIQUE CHECK (k <> 'k')); CREATE TABLE b (r INT REFERENCES a (v), FOREIGN KEY (r) REFERENCES a (v))",
+        "-- @reconciler rename COLUMN a.v -> w\n-- @reconciler rename COLUMN a.k -> l\nCREATE TABLE a (w INTEGER PRIMARY KEY, l TEXT UNIQUE CHECK (l <> 'k')); CREATE TABLE b (r INT REFERENCES a (w), FOREIGN KEY (r) REFERENCES a (w))", 2],
+    ["CREATE TABLE a (v TEXT, key INT, PRIMARY KEY (key, v)); CREATE INDEX i ON a (v, key); CREATE UNIQUE INDEX j ON a (lower(v)) WHERE v <> 'v'",
+        "-- @reconciler rename COLUMN a.v -> w\n-- @reconciler rename COLUMN a.key -> kind\nCREATE TABLE a (w TEXT, kind INT, PRIMARY KEY (kind, w)); CREATE INDEX i ON a (w, kind); CREATE UNIQUE INDEX j ON a (lower(w)) WHERE w <> 'v'", 2],
+    ["CREATE TABLE a (v INT, k INT, g INT GENERATED ALWAYS AS (v * 2) STORED, CONSTRAINT u UNIQUE (k, v), CONSTRAINT c CHECK (v > 0))",
+        "-- @reconciler rename COLUMN a.v -> w\nCREATE TABLE a (w INT, k INT, g INT GENERATED ALWAYS AS (w * 2) STORED, CONSTRAINT u UNIQUE (k, w), CONSTRAINT c CHECK (w > 0))", 1],
+    ["CREATE TABLE a (\"v\" INT, x INT, UNIQUE (\"v\")); CREATE INDEX i ON a (\"v\")",
+        "-- @reconciler rename COLUMN a.v -> \"My w\"\nCREATE TABLE a (\"My w\" INT, x INT, UNIQUE (\"My w\")); CREATE INDEX i ON a (\"My w\")", 1],
+    ["CREATE TABLE a (lower TEXT, x INT, CHECK (lower(lower) <> 'x'))",
+        "-- @reconciler rename COLUMN a.lower -> l\nCREATE TABLE a (l TEXT, x INT, CHECK (lower(l) <> 'x'))", 1],
+    ["CREATE TABLE a (Val INT); CREATE INDEX i ON a (val)",
+        "-- @reconciler rename COLUMN a.Val -> Num\nCREATE TABLE a (Num INT); CREATE INDEX i ON a (num)", 1],
+    ["CREATE TABLE a (v INT, k INT); CREATE INDEX i ON a (v); CREATE INDEX j ON a (k, v)",
+        "-- @reconciler rename COLUMN a.v -> w\nCREATE TABLE a (w INT, k INT); CREATE INDEX i ON a (\"w\"); CREATE INDEX j ON a (k, w)", 3],
+] as const) {
+    for (const prune of [false, true]) {
+        test("what uses a renamed column is not built again" + (prune ? " under prune: " : ": ")
+                + after, async () => {
+            const { report, error, query } = await migrate(before + "; INSERT INTO a DEFAULT VALUES",
+                    after, ReconcilePolicy.defaults().withPrune(prune));
+            assert.equal(report?.applied.length, changes, String(error
+                    ?? report!.applied.map(c => c.statements).join("\n")));
+            assert.deepEqual(report!.unexpected, []);
+            const sql = query("SELECT group_concat(sql, '; ') FROM sqlite_schema")[0]![0] as string;
+            assert.deepEqual((await planned(sql, after)).changes, []);
+        });
+    }
+}

@@ -3,10 +3,11 @@ import { ChangeAction, ChangeHazard, ChangeSafety, Definition, LockLevel,
         ObjectId, ObjectIds, ObjectKind, ObjectSet, PlannedChange, PlanningException,
         SchemaObject, SchemaSnapshot }
         from "@epicquest-studios/schema-reconciler-core";
-import { renamedId, renamedSnapshot } from "@epicquest-studios/schema-reconciler-core";
+import { renamedId } from "@epicquest-studios/schema-reconciler-core";
 import type { Difference, RenderOptions }
         from "@epicquest-studios/schema-reconciler-core";
 import * as Catalog from "./SqliteCatalog.ts";
+import { afterRenames, isBare } from "./SqliteRenames.ts";
 import * as Sql from "./SqliteSql.ts";
 
 const TOKEN = "${namespace}";
@@ -63,9 +64,12 @@ export function render(difference: Difference, desired: SchemaSnapshot,
     if (difference.type === "UNEXPECTED") {
         approved.add(renamedId(id, renames));
     }
-    const state: State = { desired, actual: renamedSnapshot(actual, renames), approved,
-        ns: targetNamespace };
+    const after = afterRenames(actual, desired, renames);
+    const state: State = { desired, actual: after.snapshot, approved, ns: targetNamespace };
     const now = renamedId(id, renames);
+    if (settledByRename(difference, after.newIds.get(now) ?? now, state)) {
+        return [];
+    }
     const table = now.kind === ObjectKind.TABLE ? now.name
             : now.kind === ObjectKind.COLUMN || TABLE_CONSTRAINTS.has(now.kind)
                     ? now.parent : undefined;
@@ -92,6 +96,15 @@ export function render(difference: Difference, desired: SchemaSnapshot,
             throw new PlanningException("difference " + id + " of type "
                     + difference.type + " is not renderable");
     }
+}
+
+/** Whether the renames alone make the object what the script wants; `now` is its id after them. */
+function settledByRename({ id, type, expected, actual }: Difference, now: ObjectId,
+        state: State): boolean {
+    const want = state.desired.objects.get(now);
+    return want !== undefined && state.actual.objects.get(now)?.definition.equals(want.definition) === true
+            && (type === "DRIFTED" ? actual !== undefined && !actual.equals(expected)
+                    : type === "MISSING" || !now.equals(id));
 }
 
 function rebuildNote(table: string, state: State, converts: readonly string[]): string {
@@ -722,8 +735,8 @@ function bind(sql: string, ns: string): string {
     return sql.replaceAll(TOKEN, Sql.quoteIdentifier(ns));
 }
 
-export function renderRename(from: ObjectId, to: ObjectId,
-        actual: SchemaSnapshot, targetNamespace: string): PlannedChange[] {
+export function renderRename(from: ObjectId, to: ObjectId, actual: SchemaSnapshot,
+        desired: SchemaSnapshot, targetNamespace: string): PlannedChange[] {
     let sql: string | undefined;
     if (from.kind === ObjectKind.TABLE) {
         sql = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(from.name)
@@ -738,7 +751,8 @@ export function renderRename(from: ObjectId, to: ObjectId,
         }
         sql = "ALTER TABLE " + TOKEN + "." + Sql.quoteIdentifier(to.parent!) // a renamed table goes first
                 + " RENAME COLUMN " + Sql.quoteIdentifier(from.name)
-                + " TO " + Sql.quoteIdentifier(to.name);
+                // SQLite spells the name this way wherever the column is used
+                + " TO " + (isBare(to, desired) ? to.name : Sql.quoteIdentifier(to.name));
     }
     if (sql === undefined) {
         throw new PlanningException("rename of " + from + " is not supported by SQLite");

@@ -373,7 +373,7 @@ function columnConstraints(ts: readonly Sql.SqlToken[], item: string, column: st
     return out;
 }
 
-function constraintColumns(ts: readonly Sql.SqlToken[], kind: ObjectKind,
+export function constraintColumns(ts: readonly Sql.SqlToken[], kind: ObjectKind,
         column: string | undefined): string[] {
     if (column !== undefined) return [column];
     // PRIMARY KEY (a,b), UNIQUE (a,b), FOREIGN KEY (a,b)
@@ -390,7 +390,7 @@ function constraintColumns(ts: readonly Sql.SqlToken[], kind: ObjectKind,
     return cols;
 }
 
-function referencedTable(ts: readonly Sql.SqlToken[]): string | undefined {
+export function referencedTable(ts: readonly Sql.SqlToken[]): string | undefined {
     const i = ts.findIndex(t => t.upper === "REFERENCES");
     if (i < 0) return undefined;
     const t = ts[i + 1];

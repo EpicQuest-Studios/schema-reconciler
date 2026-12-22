@@ -58,6 +58,18 @@ func Render(difference model.Difference, snapshot model.SchemaSnapshot,
 	case model.DifferenceMissing:
 		return missing(id, want, snapshot, qns, options)
 	case model.DifferenceDrifted:
+		if len(options.Renames) > 0 && difference.Actual != nil && *difference.Actual != want.Definition {
+			renamed, err := renamedDefinition(id, difference.Actual.Canonical(), want.Definition.Canonical(),
+				options.Renames, snapshot)
+			if err != nil {
+				return nil, err
+			}
+			if renamed == want.Definition.Canonical() {
+				return nil, nil // the renames do it all
+			}
+			definition := model.Definition(renamed)
+			difference.Actual = &definition
+		}
 		return drifted(id, want, difference, snapshot, qns, options)
 	case model.DifferenceUnexpected:
 		return unexpected(id, want, snapshot, qns, options)

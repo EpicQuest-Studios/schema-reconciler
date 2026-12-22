@@ -12,7 +12,7 @@ export interface SqlToken {
 
 const ASCII = /[a-z]/g;
 
-function upperAscii(s: string): string {
+export function upperAscii(s: string): string {
     return s.replace(ASCII, c => c.toUpperCase());
 }
 

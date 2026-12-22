@@ -75,6 +75,8 @@ final class PlanBuilder {
     private final Predicate<ObjectId> pruneFilter;
     private final RenderOptions options;
     private List<RenameHint> activeHints = List.of();
+    /** Differences that the renames settle: the dialect rendered nothing for them. */
+    private final List<Difference> settledByRename = new ArrayList<>();
     private Map<String, String> renamedParents = Map.of();
     private Set<ObjectId> approvedDrops = Set.of();
     /**
@@ -210,11 +212,23 @@ final class PlanBuilder {
             changes.addAll(rendered.late());
         }
 
+        settledByRename.forEach(d -> covered.add(d.id()));
+        for (final var d : differences) {
+            if (d.type() == DifferenceType.UNEXPECTED && !covered.contains(d.id()) && isRenamedAway(d)) {
+                covered.add(d.id());
+                pruned.add(d.id());
+            }
+        }
+
         addDependentRebuilds(changes, coveredByParent, pruned);
         validatePairs(changes);
         checkNameCollisions(changes);
         final var ordered = orderChanges(changes, renameChanges);
 
+        for (final var d : settledByRename) {
+            coveredByParent.computeIfAbsent(renamed.getFirst().to(), k -> new LinkedHashMap<>())
+                    .put(d.id(), desired.objects().get(d.id()).definition());
+        }
         final var visible = differences.stream()
                 .filter(d -> !covered.contains(d.id()))
                 .toList();
@@ -279,7 +293,8 @@ final class PlanBuilder {
             final var drift = new Difference(hint.to(), DifferenceType.DRIFTED,
                     Optional.of(want.definition()), Optional.of(have.definition()));
             late.addAll(render(drift));
-        } else if (!want.definition().equals(have.definition())) {
+        }
+        if (late.isEmpty() && !want.definition().equals(have.definition())) {
             // the rename also changes the name inside the definition
             early = early.stream().map(c -> new PlannedChange(c.order(), c.target(), c.action(),
                     c.safety(), c.statements(), Optional.of(want.definition()), c.reason(),
@@ -305,6 +320,16 @@ final class PlanBuilder {
         for (final var hint : renamed) {
             out.newIds().put(hint.from(), hint.to());
             if (hint.from().parent().isPresent()) {
+                if (hint.from().kind() == ObjectKind.COLUMN) {
+                    for (final var partition : partitionsOf(hint.from().parent().get())) {
+                        final var have = actual.objects().get(
+                                new ObjectId(ObjectKind.COLUMN, hint.from().name(), partition));
+                        if (have != null) {
+                            carry(have, new ObjectId(ObjectKind.COLUMN, hint.to().name(), partition),
+                                    renamed, out);
+                        }
+                    }
+                }
                 continue;
             }
             out.parentNames().put(hint.from().name(), hint.to().name());
@@ -326,6 +351,32 @@ final class PlanBuilder {
         }
         out.drift().sort((a, b) -> ObjectIds.ORDER.compare(a.id(), b.id()));
         return out;
+    }
+
+    /** The partitions of a table at every level: a column rename reaches them too. */
+    private List<String> partitionsOf(String table) {
+        return actual.objects().keySet().stream()
+                .filter(id -> id.kind() == ObjectKind.PARTITION && id.parent().orElse("").equals(table))
+                .flatMap(id -> Stream.concat(Stream.of(id.name()), partitionsOf(id.name()).stream()))
+                .toList();
+    }
+
+    /**
+     * Whether an unexpected object is the old side of a missing one that the
+     * renames settle: a dialect can derive a name from those of the columns.
+     */
+    private boolean isRenamedAway(Difference difference) {
+        final var parent = difference.id().parent().map(p -> renamedParents.getOrDefault(p, p));
+        if (parent.isEmpty() || settledByRename.stream().noneMatch(d ->
+                d.type() == DifferenceType.MISSING && d.id().kind() == difference.id().kind()
+                        && d.id().parent().equals(parent))) {
+            return false;
+        }
+        try {
+            return render(difference).isEmpty();
+        } catch (PlanningException e) {
+            return false; // it has no drop, so it is not gone either
+        }
     }
 
     private boolean carry(SchemaObject have, ObjectId wantId, List<RenameHint> renamed,
@@ -694,7 +745,12 @@ final class PlanBuilder {
             return renderWith(dialect, targetNamespace, new Difference(movedTo, difference.type(),
                     Optional.empty(), difference.actual()), moved, opts);
         }
-        return renderWith(dialect, targetNamespace, difference, unexpected ? actual : from, opts);
+        final var changes = renderWith(dialect, targetNamespace, difference,
+                unexpected ? actual : from, opts);
+        if (changes.isEmpty() && !unexpected) {
+            settledByRename.add(difference);
+        }
+        return changes;
     }
 
     /** Whether a table of that name is there before the run, under it or its old name. */
@@ -723,8 +779,10 @@ final class PlanBuilder {
             throw new PlanningException(
                     "namespace '" + targetNamespace + "': dialect failed to render " + difference.id(), e);
         }
-        if (rendered == null
-                || rendered.isEmpty() && difference.type() != DifferenceType.UNEXPECTED) {
+        // nothing to remove, for example privileges equal to the defaults, or
+        // nothing that the renames leave to do
+        if (rendered == null || rendered.isEmpty()
+                && difference.type() != DifferenceType.UNEXPECTED && options.renames().isEmpty()) {
             throw new PlanningException("namespace '" + targetNamespace
                     + "': dialect rendered no changes for " + difference.id());
         }

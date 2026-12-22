@@ -169,6 +169,8 @@ export class PlanBuilder {
     private readonly pruneFilter: (id: ObjectId) => boolean;
     private readonly options: RenderOptions;
     private activeHints: readonly RenameHint[] = [];
+    /** Differences that the renames settle: the dialect rendered nothing for them. */
+    private readonly settledByRename: Difference[] = [];
     private renamedParents: ReadonlyMap<string, string> = new Map();
     private approvedDrops: ObjectSet = new ObjectSet();
     /**
@@ -307,12 +309,29 @@ export class PlanBuilder {
             changes.push(...rendered.late);
         }
 
+        for (const { id } of this.settledByRename) {
+            covered.add(id);
+        }
+        for (const d of differences) {
+            if (d.type === DifferenceType.UNEXPECTED && !covered.has(d.id) && this.isRenamedAway(d)) {
+                covered.add(d.id);
+                pruned.add(d.id);
+            }
+        }
+
         const settled = this.applyCompoundCoverage(changes, coveredByParent);
         this.addDependentRebuilds(changes, coveredByParent, pruned, settled);
         this.validatePairs(changes);
         this.checkNameCollisions(changes);
         const ordered = this.orderChanges(changes, renameChanges);
 
+        if (this.settledByRename.length > 0) {
+            const verified = coveredByParent.get(renamed[0]!.to) ?? new ObjectMap();
+            for (const { id } of this.settledByRename) {
+                verified.set(id, this.desired.objects.get(id)!.definition);
+            }
+            coveredByParent.set(renamed[0]!.to, verified);
+        }
         const visible = differences.filter(d => !covered.has(d.id));
         const plan = new ReconcilePlan(this.targetNamespace, this.dialect.id(),
                 this.actual.fingerprint, this.desired.fingerprint, visible, ordered);
@@ -504,7 +523,8 @@ export class PlanBuilder {
             const drift = new Difference(hint.to, DifferenceType.DRIFTED,
                     want.definition, have.definition);
             late.push(...this.render(drift));
-        } else if (!want.definition.equals(have.definition)) {
+        }
+        if (late.length === 0 && !want.definition.equals(have.definition)) {
             // the rename also changes the name inside the definition
             early = early.map(c => new PlannedChange(c.order, c.target, c.action, c.safety,
                     c.statements, want.definition, c.reason, c.nonTransactional, c.hazard));
@@ -546,6 +566,15 @@ export class PlanBuilder {
         for (const hint of renamed) {
             newIds.set(hint.from, hint.to);
             if (hint.from.parent !== undefined) {
+                if (hint.from.kind === ObjectKind.COLUMN) {
+                    for (const partition of this.partitionsOf(hint.from.parent)) {
+                        const have = this.actual.objects.get(
+                                new ObjectId(ObjectKind.COLUMN, hint.from.name, partition));
+                        if (have !== undefined) {
+                            carry(have, new ObjectId(ObjectKind.COLUMN, hint.to.name, partition));
+                        }
+                    }
+                }
                 continue;
             }
             parentNames.set(hint.from.name, hint.to.name);
@@ -566,6 +595,34 @@ export class PlanBuilder {
         }
         drift.sort((a, b) => ObjectIds.ORDER(a.id, b.id));
         return { suppressed, drift, parentNames, newIds, annotations };
+    }
+
+    /** The partitions of a table at every level: a column rename reaches them too. */
+    private partitionsOf(table: string): string[] {
+        return [...this.actual.objects.keys()]
+                .filter(id => id.kind === ObjectKind.PARTITION && id.parent === table)
+                .flatMap(id => [id.name, ...this.partitionsOf(id.name)]);
+    }
+
+    /**
+     * Whether an unexpected object is the old side of a missing one that the
+     * renames settle: a dialect can derive a name from those of the columns.
+     */
+    private isRenamedAway(difference: Difference): boolean {
+        const { kind, parent } = difference.id;
+        if (parent === undefined || !this.settledByRename.some(({ type, id }) =>
+                type === DifferenceType.MISSING && id.kind === kind
+                        && id.parent === (this.renamedParents.get(parent) ?? parent))) {
+            return false;
+        }
+        try {
+            return this.render(difference).length === 0;
+        } catch (e) {
+            if (e instanceof PlanningException) {
+                return false; // it has no drop, so it is not gone either
+            }
+            throw e;
+        }
     }
 
     /**
@@ -717,9 +774,13 @@ export class PlanBuilder {
                     difference.type, undefined, difference.actual), this.moved, desired,
                     this.actual, options);
         }
-        return renderWith(this.dialect, this.targetNamespace, difference,
+        const changes = renderWith(this.dialect, this.targetNamespace, difference,
                 difference.type === DifferenceType.UNEXPECTED ? this.actual : desired,
                 desired, this.actual, options);
+        if (changes.length === 0 && difference.type !== DifferenceType.UNEXPECTED) {
+            this.settledByRename.push(difference);
+        }
+        return changes;
     }
 
     /** Whether a table of that name is there before the run, under it or its old name. */
@@ -1310,8 +1371,10 @@ function renderWith(dialect: Dialect, targetNamespace: string,
                 "namespace '" + targetNamespace + "': dialect failed to render " + difference.id, e);
     }
     if (rendered != null && rendered.length === 0
-            && difference.type === DifferenceType.UNEXPECTED) {
-        return []; // nothing to remove, for example privileges equal to the defaults
+            && (difference.type === DifferenceType.UNEXPECTED || (options.renames ?? []).length > 0)) {
+        // nothing to remove, for example privileges equal to the defaults, or
+        // nothing that the renames leave to do
+        return [];
     }
     if (rendered == null || rendered.length === 0) {
         throw new PlanningException("namespace '" + targetNamespace

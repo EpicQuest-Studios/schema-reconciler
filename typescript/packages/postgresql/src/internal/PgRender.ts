@@ -1,11 +1,13 @@
 import { PlanningException } from "@epicquest-studios/schema-reconciler-core";
 import { ChangeAction, ChangeSafety, Definition } from "@epicquest-studios/schema-reconciler-core";
 import { ChangeHazard, LockLevel } from "@epicquest-studios/schema-reconciler-core";
-import type { Difference, ObjectId, RenderOptions } from "@epicquest-studios/schema-reconciler-core";
+import { Difference } from "@epicquest-studios/schema-reconciler-core";
+import type { ObjectId, RenderOptions } from "@epicquest-studios/schema-reconciler-core";
 import { ObjectIds, ObjectKind, ObjectSet, PlannedChange } from "@epicquest-studios/schema-reconciler-core";
 import type { SchemaObject, SchemaSnapshot } from "@epicquest-studios/schema-reconciler-core";
 import * as PgCatalog from "./PgCatalog.ts";
 import * as PgIdentifiers from "./PgIdentifiers.ts";
+import { renamedDefinition } from "./PgRenames.ts";
 import * as PgSql from "./PgSql.ts";
 
 const TOKEN = "${namespace}";
@@ -32,8 +34,18 @@ export function render(difference: Difference, snapshot: SchemaSnapshot,
     switch (difference.type) {
         case "MISSING":
             return missing(id, want, snapshot, targetNamespace, options);
-        case "DRIFTED":
-            return drifted(id, want, difference, snapshot, targetNamespace, options);
+        case "DRIFTED": {
+            const renames = options?.renames ?? [];
+            const have = difference.actual;
+            if (renames.length === 0 || have === undefined || have.equals(want.definition)) {
+                return drifted(id, want, difference, snapshot, targetNamespace, options);
+            }
+            const renamed = new Definition(renamedDefinition(id, have.canonical,
+                    want.definition.canonical, renames, snapshot));
+            return renamed.equals(want.definition) ? [] // the renames do it all
+                    : drifted(id, want, new Difference(id, difference.type, difference.expected, renamed),
+                            snapshot, targetNamespace, options);
+        }
         // under a pruning policy the second parameter is the ACTUAL
         // snapshot (spec 5.5): the unexpected object's drop fragments
         // live there — nothing desired exists to read

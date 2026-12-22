@@ -327,7 +327,7 @@ func (e *sqliteValidationError) Error() string {
 
 func (Dialect) RenderRename(from, to model.ObjectId, actual, desired model.SchemaSnapshot,
 	targetNamespace string) ([]model.PlannedChange, error) {
-	return sl.RenderRename(from, to, actual, targetNamespace)
+	return sl.RenderRename(from, to, actual, desired, targetNamespace)
 }
 
 // --- database/sql session adapter -----------------------------------------

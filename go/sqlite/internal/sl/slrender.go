@@ -134,8 +134,15 @@ func Render(d model.Difference, desired, actual model.SchemaSnapshot,
 		return nil, core.NewPlanningErrorf("difference %s is not renderable", id)
 	}
 	now := spi.RenamedID(id, options.Renames)
-	st := &state{desired: desired, actual: spi.RenamedSnapshot(actual, options.Renames),
-		approved: model.NewObjectSet(), ns: targetNamespace}
+	after, newIDs := afterRenames(actual, desired, options.Renames)
+	st := &state{desired: desired, actual: after, approved: model.NewObjectSet(), ns: targetNamespace}
+	renamed := now
+	if to, ok := newIDs[now]; ok {
+		renamed = to
+	}
+	if st.settledByRename(d, renamed) {
+		return nil, nil
+	}
 	for _, drop := range options.ApprovedDrops {
 		st.approved.Add(spi.RenamedID(drop, options.Renames))
 	}
@@ -179,6 +186,24 @@ func Render(d model.Difference, desired, actual model.SchemaSnapshot,
 		return st.unexpected(id, now, obj)
 	default:
 		return nil, core.NewPlanningErrorf("difference %s of type %s is not renderable", id, d.Type)
+	}
+}
+
+// settledByRename reports whether the renames alone make the object what the
+// script wants; now is its id after them.
+func (st *state) settledByRename(d model.Difference, now model.ObjectId) bool {
+	want, wanted := st.desired.Objects[now]
+	have, ok := st.actual.Objects[now]
+	if !wanted || !ok || want.Definition != have.Definition {
+		return false
+	}
+	switch d.Type {
+	case model.DifferenceDrifted:
+		return d.Actual != nil && d.Expected != nil && *d.Actual != *d.Expected
+	case model.DifferenceMissing:
+		return true
+	default:
+		return now != d.ID
 	}
 }
 
@@ -834,7 +859,7 @@ func dropConstraint(id model.ObjectId) string {
 		" DROP CONSTRAINT " + QuoteIdentifier(id.Name)
 }
 
-func RenderRename(from, to model.ObjectId, actual model.SchemaSnapshot, targetNamespace string) ([]model.PlannedChange, error) {
+func RenderRename(from, to model.ObjectId, actual, desired model.SchemaSnapshot, targetNamespace string) ([]model.PlannedChange, error) {
 	sqlText := ""
 	if from.Kind == model.KindTable {
 		sqlText = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(from.Name) +
@@ -850,9 +875,14 @@ func RenderRename(from, to model.ObjectId, actual model.SchemaSnapshot, targetNa
 				"renamed "+from.String()+" to "+to.String()+" requires a manual table rebuild: SQLite 3.54 prohibits RENAME COLUMN for rowid aliases",
 				model.HazardNone)
 		}
+		// SQLite spells the name this way wherever the column is used
+		name := QuoteIdentifier(to.Name)
+		if isBare(to, desired) {
+			name = to.Name
+		}
 		// a renamed table goes first
 		sqlText = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(to.Parent) +
-			" RENAME COLUMN " + QuoteIdentifier(from.Name) + " TO " + QuoteIdentifier(to.Name)
+			" RENAME COLUMN " + QuoteIdentifier(from.Name) + " TO " + name
 	} else {
 		return nil, core.NewPlanningErrorf("rename of %s is not supported by SQLite", from)
 	}

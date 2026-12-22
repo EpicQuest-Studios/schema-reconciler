@@ -149,6 +149,9 @@ type planBuilder struct {
 	pruneFilter     ObjectFilter
 	options         spi.RenderOptions
 	activeHints     []model.RenameHint
+	// settledByRename are the differences that the renames settle: the dialect
+	// rendered nothing for them.
+	settledByRename []model.Difference
 	renamedParents  map[string]string
 	approvedDrops   model.ObjectSet
 	// moved is the actual snapshot under the ids the changes use: a renamed
@@ -313,6 +316,23 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 		renameChanges = append(renameChanges, early...)
 		changes = append(changes, late...)
 	}
+	for _, d := range pb.settledByRename {
+		covered.Add(d.ID)
+	}
+	for _, d := range differences {
+		if d.Type != model.DifferenceUnexpected || covered.Has(d.ID) {
+			continue
+		}
+		away, err := pb.isRenamedAway(d)
+		if err != nil {
+			return nil, err
+		}
+		if away {
+			covered.Add(d.ID)
+			pruned.Add(d.ID)
+		}
+	}
+
 	settled, err := pb.applyCompoundCoverage(&changes, coveredByParent)
 	if err != nil {
 		return nil, err
@@ -331,6 +351,15 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 		return nil, err
 	}
 
+	for _, d := range pb.settledByRename {
+		verified := coveredByParent[renamed[0].To]
+		if verified == nil {
+			verified = map[model.ObjectId]*model.Definition{}
+			coveredByParent[renamed[0].To] = verified
+		}
+		definition := pb.desired.Objects[d.ID].Definition
+		verified[d.ID] = &definition
+	}
 	var visible []model.Difference
 	for _, d := range differences {
 		if !covered.Has(d.ID) {
@@ -410,7 +439,8 @@ func (pb *planBuilder) renderRename(hint model.RenameHint) (early, late []model.
 		if err != nil {
 			return nil, nil, err
 		}
-	} else if want.Definition != have.Definition {
+	}
+	if len(late) == 0 && want.Definition != have.Definition {
 		// the rename also changes the name inside the definition
 		for i := range early {
 			early[i].Expected = &want.Definition
@@ -459,6 +489,15 @@ func (pb *planBuilder) carriedChildren(renamed []model.RenameHint) carriedChildr
 	for _, hint := range renamed {
 		out.newIDs[hint.From] = hint.To
 		if hint.From.Parent != "" {
+			if hint.From.Kind == model.KindColumn {
+				for _, partition := range pb.partitionsOf(hint.From.Parent) {
+					id := model.ObjectId{Kind: model.KindColumn, Name: hint.From.Name, Parent: partition}
+					if have, ok := pb.actual.Objects[id]; ok {
+						id.Name = hint.To.Name
+						carry(have, id)
+					}
+				}
+			}
 			continue
 		}
 		out.parentNames[hint.From.Name] = hint.To.Name
@@ -480,6 +519,39 @@ func (pb *planBuilder) carriedChildren(renamed []model.RenameHint) carriedChildr
 		return a.ID.Compare(b.ID)
 	})
 	return out
+}
+
+// partitionsOf lists the partitions of a table at every level: a column rename
+// reaches them too.
+func (pb *planBuilder) partitionsOf(table string) []string {
+	var out []string
+	for id := range pb.actual.Objects {
+		if id.Kind == model.KindPartition && id.Parent == table {
+			out = append(append(out, id.Name), pb.partitionsOf(id.Name)...)
+		}
+	}
+	return out
+}
+
+// isRenamedAway reports whether an unexpected object is the old side of a
+// missing one that the renames settle: a dialect can derive a name from those
+// of the columns.
+func (pb *planBuilder) isRenamedAway(difference model.Difference) (bool, error) {
+	parent := difference.ID.Parent
+	if to, ok := pb.renamedParents[parent]; ok {
+		parent = to
+	}
+	if parent == "" || !slices.ContainsFunc(pb.settledByRename, func(d model.Difference) bool {
+		return d.Type == model.DifferenceMissing && d.ID.Kind == difference.ID.Kind && d.ID.Parent == parent
+	}) {
+		return false, nil
+	}
+	changes, err := pb.render(difference)
+	var planning *PlanningError
+	if errors.As(err, &planning) {
+		return false, nil // it has no drop, so it is not gone either
+	}
+	return len(changes) == 0, err
 }
 
 // movedOwner is the rename that moves the object an annotation describes.
@@ -978,7 +1050,11 @@ func (pb *planBuilder) renderFrom(difference model.Difference,
 			difference.ID, snapshot = to, pb.moved
 		}
 	}
-	return renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, pb.actual, options)
+	changes, err := renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, pb.actual, options)
+	if err == nil && len(changes) == 0 && difference.Type != model.DifferenceUnexpected {
+		pb.settledByRename = append(pb.settledByRename, difference)
+	}
+	return changes, err
 }
 
 // tableExists reports whether a table of that name is there before the run,
@@ -1643,9 +1719,9 @@ func renderWith(d spi.Dialect, targetNamespace string, difference model.Differen
 		return nil, NewPlanningErrorf("namespace '%s': dialect failed to render %s",
 			targetNamespace, difference.ID).WithCause(err)
 	}
-	// an unexpected object may need nothing, for example privileges equal to the
-	// defaults
-	if len(rendered) == 0 && difference.Type != model.DifferenceUnexpected {
+	// nothing to remove, for example privileges equal to the defaults, or
+	// nothing that the renames leave to do
+	if len(rendered) == 0 && difference.Type != model.DifferenceUnexpected && len(options.Renames) == 0 {
 		return nil, NewPlanningErrorf("namespace '%s': dialect rendered no changes for %s",
 			targetNamespace, difference.ID)
 	}

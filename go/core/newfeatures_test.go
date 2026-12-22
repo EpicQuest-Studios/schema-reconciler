@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
+	"github.com/EpicQuest-Studios/schema-reconciler/go/core/spi"
 )
 
 const featNS = "featx"
@@ -552,6 +553,41 @@ func TestFeatARenamedTableKeepsTheChangesInsideIt(t *testing.T) {
 		" CREATE COLUMN new.b DEF b; CREATE INDEX new.i DEF v1")
 	if !slices.Equal(got, []string{"ALTER TABLE new"}) {
 		t.Errorf("a plain rename = %v", got)
+	}
+}
+
+// indexSkipper renders nothing for an index.
+type indexSkipper struct{ *fakeDialect }
+
+func (d indexSkipper) Render(difference model.Difference, snapshot model.SchemaSnapshot,
+	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	if difference.ID.Kind == model.KindIndex {
+		return nil, nil
+	}
+	return d.fakeDialect.Render(difference, snapshot, targetNamespace, options)
+}
+
+func TestFeatADialectMayRenderNothingForWhatARenameBringsAlong(t *testing.T) {
+	db, dialect := featFixture()
+	db.executeDirect(featNS, "CREATE TABLE t DEF t; CREATE COLUMN t.v DEF c; CREATE INDEX t.i DEF v1")
+	renamed := mustBuild(t, featReconciler(db, dialect, "-- @reconciler rename COLUMN t.v -> w\n"+
+		"CREATE TABLE t DEF t; CREATE COLUMN t.w DEF c; CREATE INDEX t.i DEF w1").Dialect(indexSkipper{dialect}))
+	plan, err := renamed.Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) != 1 || plan.Changes[0].Target.String() != "COLUMN t.w" || len(plan.Differences) != 0 {
+		t.Errorf("changes = %v, differences = %v", plan.Changes, plan.Differences)
+	}
+	// the fake database leaves the index as it was, which must not go unnoticed
+	var verification *VerificationError
+	if _, err := renamed.Reconcile(context.Background()); !errors.As(err, &verification) {
+		t.Errorf("err = %v, want a verification error", err)
+	}
+	var planning *PlanningError
+	if _, err := mustBuild(t, featReconciler(db, dialect, "CREATE TABLE t DEF t; CREATE COLUMN t.v DEF c;"+
+		" CREATE INDEX t.i DEF w1").Dialect(indexSkipper{dialect})).Plan(context.Background()); !errors.As(err, &planning) {
+		t.Errorf("err = %v, want a planning error", err)
 	}
 }
 

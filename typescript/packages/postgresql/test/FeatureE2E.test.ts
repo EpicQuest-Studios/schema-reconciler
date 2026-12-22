@@ -478,6 +478,36 @@ describe("FeatureE2ETest", {
         }
     });
 
+    it("what uses a renamed column is not built again", async () => {
+        for (const [before, after, changes] of [
+            ["CREATE TABLE t (v text, \"My c\" int); CREATE INDEX i ON t (v); CREATE UNIQUE INDEX j ON t (lower(v), \"My c\") WHERE v <> 'v'",
+                "-- @reconciler rename COLUMN t.v -> \"$w\"\n-- @reconciler rename COLUMN t.\"My c\" -> c\nCREATE TABLE t (\"$w\" text, c int); CREATE INDEX i ON t (\"$w\"); CREATE UNIQUE INDEX j ON t (lower(\"$w\"), c) WHERE \"$w\" <> 'v'", 2],
+            ["CREATE TABLE t (v int, k int, r int4range, CONSTRAINT p PRIMARY KEY (v), CONSTRAINT u UNIQUE (k, v), CONSTRAINT c CHECK (v > 0), CONSTRAINT x EXCLUDE USING gist (r WITH &&)); CREATE TABLE s (v int, CONSTRAINT f FOREIGN KEY (v) REFERENCES t (v))",
+                "-- @reconciler rename COLUMN t.v -> w\n-- @reconciler rename COLUMN t.r -> q\nCREATE TABLE t (w int, k int, q int4range, CONSTRAINT p PRIMARY KEY (w), CONSTRAINT u UNIQUE (k, w), CONSTRAINT c CHECK (w > 0), CONSTRAINT x EXCLUDE USING gist (q WITH &&)); CREATE TABLE s (v int, CONSTRAINT f FOREIGN KEY (v) REFERENCES t (w))", 2],
+            ["CREATE TABLE t (btree int); CREATE INDEX i ON t (btree)",
+                "-- @reconciler rename COLUMN t.btree -> b\nCREATE TABLE t (b int); CREATE INDEX i ON t (b)", 1],
+            ["CREATE TABLE t (v int, g int GENERATED ALWAYS AS (v * 2) STORED)",
+                "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, g int GENERATED ALWAYS AS (w * 2) STORED)", 1],
+            ["CREATE TABLE t (v int, k int) PARTITION BY RANGE (v); CREATE TABLE p PARTITION OF t FOR VALUES FROM (0) TO (9) PARTITION BY LIST (k); CREATE TABLE q PARTITION OF p FOR VALUES IN (1); CREATE INDEX i ON p (k, v)",
+                "-- @reconciler rename COLUMN t.v -> w\n-- @reconciler rename COLUMN t.k -> l\nCREATE TABLE t (w int, l int) PARTITION BY RANGE (w); CREATE TABLE p PARTITION OF t FOR VALUES FROM (0) TO (9) PARTITION BY LIST (l); CREATE TABLE q PARTITION OF p FOR VALUES IN (1); CREATE INDEX i ON p (l, w)", 2],
+            ["CREATE TABLE t (v int UNIQUE, CHECK (v > 0)); CREATE TABLE s (r int REFERENCES t (v))",
+                "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\n-- @reconciler rename UNIQUE t.t_v_key -> u.u_w_key\n-- @reconciler rename CHECK t.t_v_check -> u.u_w_check\nCREATE TABLE u (w int UNIQUE, CHECK (w > 0)); CREATE TABLE s (r int REFERENCES u (w))", 4],
+            ["CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
+                "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3],
+        ] as const) {
+            const ns = await namespace();
+            try {
+                await reconciler(ns, before).build().reconcile();
+                const { applied } = await reconciler(ns, after).build().reconcile();
+                assert.equal(applied.length, changes, applied.map(c => c.statements).join("\n"));
+                assert.equal((await reconciler(ns, after).build().reconcile()).outcome,
+                        ReconcileOutcome.UP_TO_DATE);
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
     it("a renamed index is not built again", async () => {
         for (const [before, after, from, to, changes] of [
             ["CREATE TABLE t (a int); CREATE INDEX i ON t (a)",

@@ -12,6 +12,7 @@ import { PolicyViolationException } from "../src/PolicyViolationException.ts";
 import { ReconcileOutcome } from "../src/ReconcileOutcome.ts";
 import { ReconcilePolicy } from "../src/ReconcilePolicy.ts";
 import { SchemaReconciler } from "../src/SchemaReconciler.ts";
+import { VerificationException } from "../src/VerificationException.ts";
 import { parseDirectives } from "../src/internal/RenameHints.ts";
 import { ChangeAction } from "../src/model/ChangeAction.ts";
 import { ChangeHazard } from "../src/model/ChangeHazard.ts";
@@ -329,6 +330,26 @@ test("aRenamedTableKeepsTheChangesInsideIt", async () => {
         "CREATE INDEX new.i", "DROP INDEX new.i"]);
     assert.deepEqual(await planned("CREATE TABLE new DEF t; CREATE COLUMN new.a DEF v1;"
             + " CREATE COLUMN new.b DEF b; CREATE INDEX new.i DEF v1"), ["ALTER TABLE new"]);
+});
+
+test("aDialectMayRenderNothingForWhatARenameBringsAlong", async () => {
+    const { db, dialect } = fixture();
+    const render = dialect.render.bind(dialect);
+    dialect.render = (difference, ...rest) =>
+            difference.id.kind === ObjectKind.INDEX ? [] : render(difference, ...rest);
+    db.executeDirect(NS, "CREATE TABLE t DEF t; CREATE COLUMN t.v DEF c; CREATE INDEX t.i DEF v1");
+    const renamed = reconciler(db, dialect, "-- @reconciler rename COLUMN t.v -> w\n"
+            + "CREATE TABLE t DEF t; CREATE COLUMN t.w DEF c; CREATE INDEX t.i DEF w1").build();
+    const plan = await renamed.plan();
+    assert.deepEqual(plan.changes.map(c => c.action + " " + c.target), ["ALTER COLUMN t.w"]);
+    assert.deepEqual(plan.differences, []);
+    // the fake database leaves the index as it was, which must not go unnoticed
+    const error = await rejected(renamed.reconcile());
+    assert.ok(error instanceof VerificationException, String(error));
+    assert.deepEqual(error.remaining.map(d => d.id.toString()), ["INDEX t.i"]);
+    assert.ok(await rejected(reconciler(db, dialect, "CREATE TABLE t DEF t;"
+            + " CREATE COLUMN t.v DEF c; CREATE INDEX t.i DEF w1").build().plan())
+            instanceof PlanningException);
 });
 
 test("aRenamedTableWithAColumnTheScriptDoesNotListIsRefused", async () => {

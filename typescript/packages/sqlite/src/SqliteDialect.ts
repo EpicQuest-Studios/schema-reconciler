@@ -221,8 +221,8 @@ export class SqliteDialect implements Dialect {
     }
 
     renderRename(from: ObjectId, to: ObjectId, actual: SchemaSnapshot,
-            _desired: SchemaSnapshot, targetNamespace: string): PlannedChange[] {
-        return Render.renderRename(from, to, actual, targetNamespace);
+            desired: SchemaSnapshot, targetNamespace: string): PlannedChange[] {
+        return Render.renderRename(from, to, actual, desired, targetNamespace);
     }
 
     dumpStatements(object: SchemaObject): string[] {

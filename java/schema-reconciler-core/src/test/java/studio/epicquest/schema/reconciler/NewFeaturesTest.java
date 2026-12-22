@@ -15,11 +15,14 @@ import studio.epicquest.schema.reconciler.internal.Json;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
 import studio.epicquest.schema.reconciler.model.ChangeHazard;
 import studio.epicquest.schema.reconciler.model.ChangeSafety;
+import studio.epicquest.schema.reconciler.model.Difference;
 import studio.epicquest.schema.reconciler.model.LockLevel;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.ReconcilePlan;
+import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
+import studio.epicquest.schema.reconciler.spi.RenderOptions;
 
 /**
  * Unit coverage for the spec 5.5–5.6 and serialisation features on
@@ -342,6 +345,29 @@ class NewFeaturesTest {
         return reconciler("-- @reconciler rename TABLE old -> new\n" + script)
                 .build().plan().changes().stream()
                 .map(c -> c.action() + " " + c.target()).toList();
+    }
+
+    @Test
+    void aDialectMayRenderNothingForWhatARenameBringsAlong() {
+        final var skipping = new FakeDialect(db) {
+            @Override
+            public List<PlannedChange> render(Difference difference, SchemaSnapshot snapshot,
+                                              String targetNamespace, RenderOptions options) {
+                return difference.id().kind() == ObjectKind.INDEX ? List.of()
+                        : super.render(difference, snapshot, targetNamespace, options);
+            }
+        };
+        db.executeDirect(NS, "CREATE TABLE t DEF t; CREATE COLUMN t.v DEF c; CREATE INDEX t.i DEF v1");
+        final var renamed = reconciler("-- @reconciler rename COLUMN t.v -> w\n"
+                + "CREATE TABLE t DEF t; CREATE COLUMN t.w DEF c; CREATE INDEX t.i DEF w1")
+                .dialect(skipping).build();
+        final var plan = renamed.plan();
+        assertEquals(List.of("COLUMN t.w"), plan.changes().stream().map(c -> c.target().toString()).toList());
+        assertEquals(List.of(), plan.differences());
+        // the fake database leaves the index as it was, which must not go unnoticed
+        assertThrows(VerificationException.class, renamed::reconcile);
+        assertThrows(PlanningException.class, () -> reconciler("CREATE TABLE t DEF t;"
+                + " CREATE COLUMN t.v DEF c; CREATE INDEX t.i DEF w1").dialect(skipping).build().plan());
     }
 
     @Test
