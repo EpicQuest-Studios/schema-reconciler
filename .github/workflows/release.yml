@@ -4,9 +4,19 @@ name: release
 # with a GitHub artifact attestation, and publishes them to gh-pages with the
 # tags v<version> and go/v<version>. Without `publish` it is a rehearsal:
 # everything up to the signature, and nothing leaves the run.
+#
+# A version that main does not have yet takes two runs. The signatures and
+# tags name the commit a run started from, so the first run sets the version
+# on main and starts the second one there.
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: Version to release. Prefilled with the last one, so raise it.
+        type: string
+        # Fixed text: GitHub allows no expression here, and does not let a
+        # workflow push changes to workflow files. Update it after a release.
+        default: 0.12.2
       publish:
         description: Sign and publish. Leave off for a rehearsal.
         type: boolean
@@ -29,30 +39,57 @@ jobs:
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.plan.outputs.version }}
+      change: ${{ steps.plan.outputs.change }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: version
+      - id: plan
         env:
+          WANTED: ${{ inputs.version }}
           PUBLISH: ${{ inputs.publish }}
         run: |
-          version=$(.github/scripts/release-version.sh)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "### $version, publish: $PUBLISH" >> "$GITHUB_STEP_SUMMARY"
-          [ "$PUBLISH" = true ] || exit 0
-          if [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::Releases are built from main, not $GITHUB_REF"; exit 1
-          fi
-          for tag in "v$version" "go/v$version"; do
-            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-              echo "::error::The tag $tag exists: set a new version first"; exit 1
-            fi
-          done
+          .github/scripts/plan-release.sh "$WANTED" "$PUBLISH" > plan.txt
+          cat plan.txt | tee -a "$GITHUB_OUTPUT"
+          echo "### $(sed -n 's/^version=//p' plan.txt), publish: $PUBLISH" >> "$GITHUB_STEP_SUMMARY"
+
+  set-version:
+    if: inputs.publish && needs.prepare.outputs.change == 'true'
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the version to main
+      actions: write # start the second run
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Set the version on main
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          node .github/scripts/set-version.mjs "$VERSION"
+          [ "$(.github/scripts/release-version.sh)" = "$VERSION" ]
+          git commit --quiet -am "release: set the version to $VERSION"
+          gh auth setup-git
+          git push origin HEAD:refs/heads/main
+      - name: Continue in a new run on that commit
+        run: |
+          gh workflow run release.yml --ref main -f version="$VERSION" -f publish=true
+          echo "main is now $VERSION. The release continues in a new run of this workflow." >> "$GITHUB_STEP_SUMMARY"
 
   test:
+    if: ${{ !inputs.publish || needs.prepare.outputs.change != 'true' }}
     needs: prepare
     permissions:
       contents: read
@@ -60,6 +97,7 @@ jobs:
 
   # Runs Maven plugins and npm packages, so it gets no right to write or sign.
   build:
+    if: ${{ !inputs.publish || needs.prepare.outputs.change != 'true' }}
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -67,7 +105,7 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      PUBLISH: ${{ inputs.publish }}
+      CHANGE: ${{ needs.prepare.outputs.change }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,12 +128,17 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ "$CHANGE" = true ]; then # a rehearsal: only in this run
+            node .github/scripts/set-version.mjs "$VERSION"
+            git commit --quiet -am "release: set the version to $VERSION"
+          fi
           .github/scripts/build-release.sh "$RUNNER_TEMP/pages"
       - name: Check what the release changes
         run: |
           mkdir "$RUNNER_TEMP/release"
           mode=()
-          [ "$PUBLISH" = true ] || mode=(--rehearsal)
+          # Building a released version again can only be a rehearsal.
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then mode=(--rehearsal); fi
           .github/scripts/check-release.sh origin/gh-pages release-pages "$VERSION" \
             "$RUNNER_TEMP/release/SHA256SUMS" "${mode[@]}"
           git bundle create "$RUNNER_TEMP/release/release.bundle" release-pages ^origin/gh-pages

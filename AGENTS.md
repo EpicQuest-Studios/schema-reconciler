@@ -52,9 +52,9 @@ go test ./...
 
 Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) — never to npmjs, Maven Central or another public registry, and don't request the Go module through `proxy.golang.org` or `sum.golang.org` (test with `GOPRIVATE` or `GONOSUMDB` set).
 
-1. Set the new version everywhere (`.github/scripts/release-version.sh` fails while Java, TypeScript and Go differ) and push `main`.
-2. On GitHub, run Actions → `release` → Run workflow. Without `publish` it is a rehearsal: it tests, builds and checks, but signs and publishes nothing.
-3. Run it again with `publish` on. It runs all suites, builds the packages, signs them with a GitHub artifact attestation, pushes `gh-pages` with the tags `v<x.y.z>` and `go/v<x.y.z>` in one step, and verifies the public files.
+1. On GitHub, run Actions → `release` → Run workflow and raise the prefilled version, for example to `0.12.3`. Without `publish` it is a rehearsal: it tests, builds and checks that version, but changes, signs and publishes nothing.
+2. Run it again with the same version and `publish` on. If `main` has another version, that run sets it everywhere (`.github/scripts/set-version.mjs`), pushes `main` and continues in a second run. That one runs all suites, builds the packages, signs them with a GitHub artifact attestation, pushes `gh-pages` with the tags `v<x.y.z>` and `go/v<x.y.z>` in one step, and verifies the public files.
+3. Set the prefilled version (`inputs.version.default` in `.github/workflows/release.yml`) to the one just released and push `main`: the workflow may not change its own file. A stale one is harmless, since a released version is refused.
 
 - Don't publish by hand: packages built elsewhere can't be signed. The workflow runs `go/scripts/publish-pages.sh`, `mvn deploy` and `typescript/scripts/publish-pages.ts` through `.github/scripts/build-release.sh`.
 - `.github/scripts/check-release.sh` rejects a release that changes or removes a published package. The Go package must have the checksum Go computes from the `go/v<x.y.z>` tag; the build compares them.
