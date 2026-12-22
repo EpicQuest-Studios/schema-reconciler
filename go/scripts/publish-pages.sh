@@ -8,11 +8,15 @@
 # @latest} per the GOPROXY protocol, so consumers can
 #
 #   GOPROXY=https://epicquest-studios.github.io/schema-reconciler/go \
+#   GONOSUMDB='github.com/EpicQuest-Studios/*' \
 #       go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.10.0
 #
 # The zip packs every file of this module at its
 # `<module>@<version>/` prefix — go.mod, all sources, tests, the synced
-# sql/ queries and README — exactly the tree `go get` needs.
+# sql/ queries and README, plus the repository's LICENSE — exactly the
+# tree Go builds from the tag, so the checksums match. Run it from a clean
+# checkout of the release commit, and push the tag go/<version> (Go's tag
+# form for a module in a subdirectory) after gh-pages.
 set -euo pipefail
 
 MODULE="github.com/EpicQuest-Studios/schema-reconciler/go"
@@ -67,6 +71,12 @@ mkdir -p "$prefix"
 (cd "$SELF" && find . -type f \
     ! -path './.git/*' ! -name '.DS_Store' \
     -exec sh -c 'mkdir -p "'"$prefix"'/$(dirname "$1")"; cp "$1" "'"$prefix"'/$1"' _ {} \;)
+# Go adds the repository's LICENSE to a module in a subdirectory that has
+# none; without it the checksum differs from the one Go computes from the
+# go/<version> tag, and `go get` refuses the module.
+if [ ! -f "$prefix/LICENSE" ] && [ -f "$SELF/../LICENSE" ]; then
+    cp "$SELF/../LICENSE" "$prefix/LICENSE"
+fi
 rm -f "$VDIR/$version.zip"
 if command -v zip >/dev/null 2>&1; then
     (cd "$stage" && zip -q -r -X "$VDIR/$version.zip" "$MODULE@$version")

@@ -22,15 +22,22 @@ supply their own driver.
 
 ## Getting started
 
+The module is published **on GitHub only**. `GOPRIVATE` makes Go fetch it
+straight from GitHub instead of asking Go's public proxy and checksum
+database:
+
 ```bash
+go env -w GOPRIVATE='github.com/EpicQuest-Studios/*'   # add to an existing value, if any
 go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.0
 ```
 
 Or through the **static GOPROXY on GitHub Pages** — the same mechanism
-as the Maven and npm registries:
+as the Maven and npm registries (leave `GOPRIVATE` unset for this one, it
+bypasses the proxy):
 
 ```bash
-export GOPROXY=https://epicquest-studios.github.io/schema-reconciler/go
+export GOPROXY=https://epicquest-studios.github.io/schema-reconciler/go,https://proxy.golang.org,direct
+export GONOSUMDB='github.com/EpicQuest-Studios/*'
 go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.0
 ```
 
@@ -45,7 +52,9 @@ script writes the `@v/` layout (`list`, `<version>.info`, `.mod`,
 
 ```bash
 scripts/publish-pages.sh --pages <checkout-of-gh-pages> --version v0.12.0
-# then commit + push gh-pages — removal works the same as Maven:
+# run it from a clean checkout of the release commit, commit + push
+# gh-pages, then push the tag `go/v0.12.0` on that same commit
+# (`go get` needs the `go/` prefix) — removal works the same as Maven:
 # git rm the version files, drop the entry from @v/list, and push
 ```
 
