@@ -80,7 +80,8 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run typecheck
-          npm test 2>&1 | tee ../test.log
+          # SQLite has its own job below.
+          npm test -w packages/core -w packages/tck -w packages/postgresql 2>&1 | tee ../test.log
 
       - if: matrix.language == 'go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -97,7 +98,61 @@ jobs:
           diff -r ../sql/postgresql postgresql/internal/queries/sql
           go vet ./...
           # -count=1: a cached result may come from another PostgreSQL version.
-          go test -count=1 -timeout 25m ./... 2>&1 | tee ../test.log
+          # SQLite has its own job below.
+          packages=$(go list ./... | grep -v '/go/sqlite')
+          go test -count=1 -timeout 25m $packages 2>&1 | tee ../test.log
+
+      - if: failure()
+        name: List the failures
+        run: |
+          [ -f test.log ] || exit 0
+          grep -E '^ *✖|^ *--- FAIL|^FAIL|^\[ERROR\]|AssertionError|_test\.go:[0-9]+:' test.log | cut -c1-300 | head -60 > failures.txt || true
+          { echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          head -10 failures.txt | sed 's/%/%25/g; s/^/::error::/'
+
+  # SQLite is embedded in both test suites, so there is no server to start.
+  # Java has no SQLite dialect.
+  sqlite:
+    name: ${{ matrix.language }} / SQLite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [typescript, go]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - if: matrix.language == 'typescript'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+
+      - if: matrix.language == 'typescript'
+        name: TypeScript SQLite suite
+        working-directory: typescript
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test -w packages/sqlite 2>&1 | tee ../test.log
+
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - if: matrix.language == 'go'
+        name: Go SQLite suite
+        working-directory: go
+        run: go test -count=1 ./sqlite/... 2>&1 | tee ../test.log
 
       - if: failure()
         name: List the failures
