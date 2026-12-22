@@ -1,7 +1,7 @@
 {
   "name": "@epicquest-studios/schema-reconciler-sqlite",
   "dist-tags": {
-    "latest": "0.11.0"
+    "latest": "0.12.0"
   },
   "versions": {
     "0.11.0": {
@@ -59,11 +59,68 @@
         "shasum": "49f398ed7914df6ad0cd03bca831e55d1c181790",
         "unpackedSize": 93344
       }
+    },
+    "0.12.0": {
+      "name": "@epicquest-studios/schema-reconciler-sqlite",
+      "version": "0.12.0",
+      "description": "SQLite 3.37+ dialect for the schema reconciler (TypeScript binding of SPEC.md).",
+      "license": "Apache-2.0",
+      "type": "module",
+      "exports": {
+        ".": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.js"
+        }
+      },
+      "files": [
+        "dist"
+      ],
+      "publishConfig": {
+        "registry": "https://epicquest-studios.github.io/schema-reconciler/npm"
+      },
+      "engines": {
+        "node": ">=22.18"
+      },
+      "dependencies": {
+        "@epicquest-studios/schema-reconciler-core": "0.12.0"
+      },
+      "scripts": {
+        "build": "tsc -p tsconfig.build.json",
+        "test": "node --test",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
+      },
+      "devDependencies": {
+        "@epicquest-studios/schema-reconciler-tck": "0.12.0"
+      },
+      "repository": {
+        "type": "git",
+        "url": "https://github.com/EpicQuest-Studios/schema-reconciler",
+        "directory": "typescript/packages/sqlite"
+      },
+      "bugs": "https://github.com/EpicQuest-Studios/schema-reconciler/issues",
+      "keywords": [
+        "schema",
+        "migration",
+        "reconciler",
+        "declarative",
+        "ddl",
+        "database",
+        "sqlite"
+      ],
+      "homepage": "https://github.com/EpicQuest-Studios/schema-reconciler#readme",
+      "sideEffects": false,
+      "dist": {
+        "tarball": "https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-sqlite-0.12.0.tgz",
+        "integrity": "sha512-6X28ETl8SYHZ5VZvrn30gbs2edUEH7SPtX5vwXLZAxyhgE3E67o4gM8FRGRkVSdUj1etlaHTq8WB8z5E81tObg==",
+        "shasum": "a904e77a1a1da91dfe795064ffd6ee197ad34256",
+        "unpackedSize": 104731
+      }
     }
   },
   "time": {
     "created": "2026-12-01T15:04:31.345Z",
-    "modified": "2026-12-01T18:37:01.130Z",
-    "0.11.0": "2026-12-01T18:37:01.130Z"
+    "modified": "2026-12-22T13:49:28.076Z",
+    "0.11.0": "2026-12-01T18:37:01.130Z",
+    "0.12.0": "2026-12-22T13:49:28.076Z"
   }
 }
