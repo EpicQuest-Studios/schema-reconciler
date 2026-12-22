@@ -1,7 +1,7 @@
 {
   "name": "@epicquest-studios/schema-reconciler-postgresql",
   "dist-tags": {
-    "latest": "0.12.0"
+    "latest": "0.12.1"
   },
   "versions": {
     "0.9.0": {
@@ -239,14 +239,74 @@
         "shasum": "f21533df3f8535f4e2765806f26eb4aebfcbd521",
         "unpackedSize": 381486
       }
+    },
+    "0.12.1": {
+      "name": "@epicquest-studios/schema-reconciler-postgresql",
+      "version": "0.12.1",
+      "description": "PostgreSQL 14+ reference dialect for the schema reconciler (TypeScript binding of SPEC.md).",
+      "license": "Apache-2.0",
+      "type": "module",
+      "exports": {
+        ".": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.js"
+        }
+      },
+      "files": [
+        "dist"
+      ],
+      "publishConfig": {
+        "registry": "https://epicquest-studios.github.io/schema-reconciler/npm"
+      },
+      "engines": {
+        "node": ">=22.18"
+      },
+      "dependencies": {
+        "@epicquest-studios/schema-reconciler-core": "0.12.1"
+      },
+      "scripts": {
+        "build": "tsc -p tsconfig.build.json && node -e \"const fs=require('fs');fs.cpSync('../../../sql/postgresql','dist/sql/postgresql',{recursive:true})\"",
+        "test": "node --test",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
+      },
+      "devDependencies": {
+        "@epicquest-studios/schema-reconciler-tck": "0.12.1",
+        "@types/pg": "^8.23.1",
+        "pg": "^8.16.3"
+      },
+      "repository": {
+        "type": "git",
+        "url": "https://github.com/EpicQuest-Studios/schema-reconciler",
+        "directory": "typescript/packages/postgresql"
+      },
+      "bugs": "https://github.com/EpicQuest-Studios/schema-reconciler/issues",
+      "keywords": [
+        "schema",
+        "migration",
+        "reconciler",
+        "declarative",
+        "ddl",
+        "database",
+        "postgresql",
+        "postgres"
+      ],
+      "homepage": "https://github.com/EpicQuest-Studios/schema-reconciler#readme",
+      "sideEffects": false,
+      "dist": {
+        "tarball": "https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-postgresql-0.12.1.tgz",
+        "integrity": "sha512-vLNNiAOYbQ9ekrKjJD0TG7joZ/mYTnJQHF+eEtHyGiWt4ws4oq3UabSKuwleEGtLzwYnS5ac89DYSKE93AqVkg==",
+        "shasum": "981697155bab108e6322c83c5a58985a3abb04ef",
+        "unpackedSize": 384249
+      }
     }
   },
   "time": {
     "created": "2026-10-31T18:30:49.997Z",
-    "modified": "2026-12-22T13:49:26.166Z",
+    "modified": "2026-12-22T15:53:18.428Z",
     "0.9.0": "2026-10-31T18:30:49.997Z",
     "0.10.0": "2026-11-24T21:32:55.365Z",
     "0.11.0": "2026-12-01T18:37:00.574Z",
-    "0.12.0": "2026-12-22T13:49:26.166Z"
+    "0.12.0": "2026-12-22T13:49:26.166Z",
+    "0.12.1": "2026-12-22T15:53:18.428Z"
   }
 }
