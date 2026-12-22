@@ -38,6 +38,11 @@ type reconcilerConfig struct {
 	// statementTimeout is a pointer because the option is itself optional:
 	// nil means "unbounded"; once set it must be positive (spec 3.1).
 	statementTimeout *time.Duration
+
+	// optional like statementTimeout; ddlLockRetries needs ddlLockTimeout
+	ddlLockTimeout    *time.Duration
+	ddlLockRetries    *int
+	stagedConstraints bool
 }
 
 // NewBuilder starts a SchemaReconciler builder (spec 3.1).
@@ -130,6 +135,30 @@ func (b *Builder) StatementTimeout(timeout time.Duration) *Builder {
 // CREATE INDEX CONCURRENTLY outside a transaction, spec 5.6). Default false.
 func (b *Builder) ConcurrentIndexes(enabled bool) *Builder {
 	b.cfg.concurrentIndexes = enabled
+	return b
+}
+
+// DDLLockTimeout bounds how long an applied statement may wait for a lock, so
+// a blocked change does not make every later query on its table queue behind
+// it. On a timeout the run rolls back, waits and starts again, up to
+// DDLLockRetries times (spec 5.1). Unset by default; a non-positive value
+// fails at Build.
+func (b *Builder) DDLLockTimeout(timeout time.Duration) *Builder {
+	b.cfg.ddlLockTimeout = &timeout
+	return b
+}
+
+// DDLLockRetries sets how often a run restarts after DDLLockTimeout. Default 3.
+func (b *Builder) DDLLockRetries(retries int) *Builder {
+	b.cfg.ddlLockRetries = &retries
+	return b
+}
+
+// StagedConstraints adds constraints to existing tables without checking the
+// stored rows, commits, then validates them under a weaker lock, where the
+// dialect supports it (spec 6.4). Default false.
+func (b *Builder) StagedConstraints(enabled bool) *Builder {
+	b.cfg.stagedConstraints = enabled
 	return b
 }
 
@@ -255,6 +284,17 @@ func (b *Builder) Build() (*SchemaReconciler, error) {
 	}
 	if b.cfg.statementTimeout != nil && *b.cfg.statementTimeout <= 0 {
 		return nil, NewConfigurationError("statementTimeout must be positive")
+	}
+	if b.cfg.ddlLockTimeout != nil && *b.cfg.ddlLockTimeout <= 0 {
+		return nil, NewConfigurationError("ddlLockTimeout must be positive")
+	}
+	if b.cfg.ddlLockRetries != nil {
+		if *b.cfg.ddlLockRetries < 0 {
+			return nil, NewConfigurationError("ddlLockRetries must not be negative")
+		}
+		if b.cfg.ddlLockTimeout == nil {
+			return nil, NewConfigurationError("ddlLockRetries requires ddlLockTimeout")
+		}
 	}
 	if b.cfg.dialect == nil && len(RegisteredDialects()) == 0 {
 		return nil, NewConfigurationErrorf(

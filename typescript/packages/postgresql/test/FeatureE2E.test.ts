@@ -1092,4 +1092,399 @@ describe("FeatureE2ETest", {
                     (await readFile(new URL("expected.txt", dir), "utf8")).trim());
         } finally { await drop(ns); }
     });
+
+    // ---- 0.12: changes that used to be refused -----------------------------
+
+    const APPROVE_ALL = ReconcilePolicy.defaults().withDestructive(Decision.APPLY);
+
+    /** Runs `sql` with the namespace as search_path. */
+    async function setup(ns: string, sql: string): Promise<void> {
+        await execute(ds, "SET search_path = " + dialect.quoteIdentifier(ns) + "; "
+                + sql + "; RESET search_path");
+    }
+
+    async function rows(ns: string, sql: string): Promise<Record<string, unknown>[]> {
+        const c = await ds.connect();
+        try {
+            return await c.query(sql.replaceAll("$ns", dialect.quoteIdentifier(ns)));
+        } finally {
+            await c.close();
+        }
+    }
+
+    async function inNamespace(body: (ns: string) => Promise<void>): Promise<void> {
+        const ns = await namespace();
+        try {
+            await body(ns);
+        } finally {
+            await drop(ns);
+        }
+    }
+
+    async function converges(ns: string, script: string,
+            policy = ReconcilePolicy.defaults()) {
+        const report = await reconciler(ns, script, policy).build().reconcile();
+        assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+        assert.equal((await reconciler(ns, script, policy).build().reconcile()).outcome,
+                ReconcileOutcome.UP_TO_DATE);
+        return report;
+    }
+
+    it("adds a NOT NULL DEFAULT now() column to a table with rows under the"
+            + " default policy", () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (id int); INSERT INTO t VALUES (1), (2)");
+        await converges(ns, "CREATE TABLE t (id int, at timestamptz NOT NULL DEFAULT now())");
+        assert.equal((await rows(ns, "SELECT id FROM $ns.t WHERE at IS NOT NULL")).length, 2);
+    }));
+
+    it("adds a NOT NULL column with a volatile default once approved",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (id int); INSERT INTO t VALUES (1), (2)");
+        const script = "CREATE TABLE t (id int, u uuid NOT NULL DEFAULT gen_random_uuid())";
+        await rejects(reconciler(ns, script).build().reconcile(), PolicyViolationException);
+        await converges(ns, script, APPROVE_ALL);
+        assert.equal((await rows(ns, "SELECT DISTINCT u FROM $ns.t")).length, 2);
+    }));
+
+    it("adds a NOT NULL column without a default to an empty table once"
+            + " approved, and fails cleanly on a filled one", () => inNamespace(async ns => {
+        const script = "CREATE TABLE t (id int, must int NOT NULL)";
+        await setup(ns, "CREATE TABLE t (id int); INSERT INTO t VALUES (1)");
+        await rejects(reconciler(ns, script, APPROVE_ALL).build().reconcile(), ApplyException);
+        assert.ok(!(await columnExists(ns, "t", "must")));
+        assert.equal((await rows(ns, "SELECT * FROM $ns.t")).length, 1);
+        await setup(ns, "DELETE FROM t");
+        await converges(ns, script, APPROVE_ALL);
+    }));
+
+    it("adds serial and identity columns to a table with rows",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (a int); INSERT INTO t VALUES (1), (2)");
+        await converges(ns, "CREATE TABLE t (a int, s bigserial,"
+                + " i bigint GENERATED ALWAYS AS IDENTITY)", APPROVE_ALL);
+        assert.equal((await rows(ns, "SELECT DISTINCT s, i FROM $ns.t")).length, 2);
+        await setup(ns, "INSERT INTO t (a) VALUES (3)");
+    }));
+
+    it("adds a nullable column that owns its sequence", () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (a int)");
+        await converges(ns, "CREATE TABLE t (a int, id bigint);"
+                + " CREATE SEQUENCE s OWNED BY t.id;"
+                + " ALTER TABLE t ALTER id SET DEFAULT nextval('s')");
+    }));
+
+    const PARTITIONED = "CREATE TABLE p (k int, note text) PARTITION BY RANGE (k);"
+            + " CREATE INDEX p_k ON p (k);";
+
+    it("moves partition bounds without losing rows or dependents",
+            () => inNamespace(async ns => {
+        await setup(ns, PARTITIONED
+                + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10);"
+                + " CREATE TABLE b PARTITION OF p FOR VALUES FROM (10) TO (20);"
+                + " CREATE INDEX a_note ON a (note);"
+                + " INSERT INTO p SELECT g, 'x' FROM generate_series(0, 4) g;"
+                + " INSERT INTO p VALUES (17, 'x')");
+        // the shared border moves, so neither side fits before the other left
+        const script = PARTITIONED
+                + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (15);"
+                + " CREATE TABLE b PARTITION OF p FOR VALUES FROM (15) TO (20);"
+                + " CREATE INDEX a_note ON a (note);";
+        await rejects(reconciler(ns, script).build().reconcile(), PolicyViolationException);
+        const report = await converges(ns, script, APPROVE_ALL);
+        assert.equal((await rows(ns, "SELECT * FROM $ns.p")).length, 6);
+        assert.deepEqual([...new Set(report.applied.map(c => c.target.toString()))].sort(),
+                ["PARTITION p.a", "PARTITION p.b"]);
+    }));
+
+    it("splits a partition into the space it leaves", () => inNamespace(async ns => {
+        await setup(ns, PARTITIONED
+                + " CREATE TABLE b PARTITION OF p FOR VALUES FROM (0) TO (20);"
+                + " INSERT INTO p VALUES (15, 'x')");
+        await converges(ns, PARTITIONED
+                + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10);"
+                + " CREATE TABLE b PARTITION OF p FOR VALUES FROM (10) TO (20);", APPROVE_ALL);
+        assert.equal((await rows(ns, "SELECT * FROM $ns.b")).length, 1);
+    }));
+
+    it("keeps every row when a narrower bound does not fit them",
+            () => inNamespace(async ns => {
+        await setup(ns, PARTITIONED
+                + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10);"
+                + " INSERT INTO p VALUES (9, 'x')");
+        await rejects(reconciler(ns, PARTITIONED
+                + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (5);", APPROVE_ALL)
+                .build().reconcile(), ApplyException);
+        assert.equal((await rows(ns, "SELECT * FROM $ns.p")).length, 1);
+    }));
+
+    it("keeps a sub-partitioned partition's whole subtree", () => inNamespace(async ns => {
+        const parent = "CREATE TABLE p (k int, j int) PARTITION BY RANGE (k);";
+        const leaf = " CREATE TABLE cc PARTITION OF c FOR VALUES FROM (0) TO (10);";
+        await setup(ns, parent + " CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10)"
+                + " PARTITION BY RANGE (j);" + leaf + " INSERT INTO p VALUES (1, 1)");
+        await converges(ns, parent + " CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (20)"
+                + " PARTITION BY RANGE (j);" + leaf, APPROVE_ALL);
+        assert.equal((await rows(ns, "SELECT * FROM $ns.cc")).length, 1);
+    }));
+
+    const VIEW_SETUP = "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM t;";
+    const VIEW_WANTED = "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a, b FROM t;";
+
+    it("changes a view and keeps the grants, owner and comment the script"
+            + " does not mention", () => inNamespace(async ns => {
+        const role = "rcl_keep_" + RUN_ID + "_" + sequence;
+        const state = "SELECT relowner::regrole::text AS o, relacl::text AS acl,"
+                + " obj_description(oid) AS d, (SELECT attacl::text FROM pg_attribute"
+                + " WHERE attrelid = pg_class.oid AND attname = 'a') AS col"
+                + " FROM pg_class WHERE oid = '$ns.v'::regclass";
+        await execute(ds, "CREATE ROLE " + role);
+        try {
+            await execute(ds, "GRANT ALL ON SCHEMA " + dialect.quoteIdentifier(ns) + " TO " + role);
+            await setup(ns, VIEW_SETUP + " GRANT SELECT ON v TO PUBLIC;"
+                    + " GRANT SELECT (a) ON v TO PUBLIC;"
+                    + " COMMENT ON VIEW v IS 'by hand'; ALTER VIEW v OWNER TO " + role
+                    + "; GRANT SELECT ON t TO " + role);
+            const before = await rows(ns, state);
+            const report = await reconciler(ns, VIEW_WANTED).build().reconcile();
+            assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+            assert.deepEqual(await rows(ns, state), before);
+            assert.equal((await reconciler(ns, VIEW_WANTED).build().reconcile()).outcome,
+                    ReconcileOutcome.UP_TO_DATE);
+        } finally {
+            await execute(ds, "DROP OWNED BY " + role + " CASCADE; DROP ROLE " + role);
+        }
+    }));
+
+    it("changes a view whose grant and comment are in the script",
+            () => inNamespace(async ns => {
+        const notes = " GRANT SELECT ON v TO PUBLIC; COMMENT ON VIEW v IS 'x'";
+        await setup(ns, VIEW_SETUP + notes);
+        await converges(ns, VIEW_WANTED + notes);
+    }));
+
+    it("changes a view and its grant in the same run", () => inNamespace(async ns => {
+        await setup(ns, VIEW_SETUP + " GRANT SELECT ON v TO PUBLIC");
+        await converges(ns, VIEW_WANTED + " GRANT SELECT, INSERT ON v TO PUBLIC");
+    }));
+
+    it("applies a preserving plan issued by another reconciler", () => inNamespace(async ns => {
+        await setup(ns, VIEW_SETUP + " GRANT SELECT ON v TO PUBLIC");
+        const plan = await reconciler(ns, VIEW_WANTED).build().plan();
+        const report = await reconciler(ns, VIEW_WANTED).build().applyJson(plan.toJson());
+        assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+        assert.equal((await rows(ns, "SELECT 1 FROM pg_class WHERE oid = '$ns.v'::regclass"
+                + " AND relacl IS NOT NULL")).length, 1);
+    }));
+
+    it("creates and recreates a function PUBLIC may not execute",
+            () => inNamespace(async ns => {
+        const revoke = "; REVOKE ALL ON FUNCTION f() FROM PUBLIC";
+        await converges(ns, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'" + revoke);
+        await converges(ns, "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql"
+                + " AS 'select 1::bigint'" + revoke);
+        // and when the script no longer mentions it
+        await converges(ns, "CREATE FUNCTION f() RETURNS smallint LANGUAGE sql"
+                + " AS 'select 1::smallint'");
+        assert.equal((await rows(ns, "SELECT 1 FROM pg_proc WHERE oid = '$ns.f'::regproc"
+                + " AND NOT has_function_privilege('pg_monitor', oid, 'EXECUTE')")).length, 1);
+    }));
+
+    // ---- 0.12: approvals ---------------------------------------------------
+
+    it("an approval for one kind of change does not cover another",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (id int, old int); INSERT INTO t VALUES (1, 1)");
+        const alterOnly = ReconcilePolicy.defaults().withPrune(true)
+                .withDestructiveCategory("column:alter", Decision.APPLY);
+        await converges(ns, "CREATE TABLE t (id int NOT NULL, old int)", alterOnly);
+        await rejects(reconciler(ns, "CREATE TABLE t (id int NOT NULL)", alterOnly)
+                .build().reconcile(), PolicyViolationException);
+        await converges(ns, "CREATE TABLE t (id int NOT NULL)", ReconcilePolicy.defaults()
+                .withPrune(true).withDestructiveObject(
+                        new ObjectId(ObjectKind.COLUMN, "old", "t"), Decision.APPLY));
+    }));
+
+    it("a moved partition bound is approved as an alteration", () => inNamespace(async ns => {
+        await setup(ns, PARTITIONED + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10)");
+        await converges(ns, PARTITIONED + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (20)",
+                ReconcilePolicy.defaults().withDestructiveCategory("partition:alter", Decision.APPLY));
+    }));
+
+    // ---- 0.12: DDL lock timeout --------------------------------------------
+
+    /** Runs `body` while another session holds an ACCESS SHARE lock on `t`. */
+    async function whileReading(ns: string,
+            body: (release: () => Promise<void>) => Promise<void>): Promise<void> {
+        const c = await ds.connect();
+        await c.setAutoCommit(false);
+        await c.query("SELECT * FROM " + dialect.quoteIdentifier(ns) + ".t");
+        try {
+            await body(() => c.rollback());
+        } finally {
+            await c.rollback();
+            await c.close();
+        }
+    }
+
+    it("ddlLockTimeout retries the run until the lock is free",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (id int)");
+        await whileReading(ns, async release => {
+            const run = reconciler(ns, "CREATE TABLE t (id int, extra int)")
+                    .ddlLockTimeout(Duration.ofMillis(100)).ddlLockRetries(20)
+                    .build().reconcile();
+            await new Promise(r => setTimeout(r, 600));
+            await release();
+            assert.equal((await run).outcome, ReconcileOutcome.RECONCILED);
+        });
+        assert.ok(await columnExists(ns, "t", "extra"));
+    }));
+
+    it("ddlLockTimeout fails with ApplyException once its retries are used up",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (id int)");
+        await whileReading(ns, async release => {
+            // without a bound the statement would wait for the reader, then succeed
+            const unblock = setTimeout(() => void release(), 30000);
+            try {
+                await rejects(reconciler(ns, "CREATE TABLE t (id int, extra int)")
+                        .ddlLockTimeout(Duration.ofMillis(100)).ddlLockRetries(1)
+                        .build().reconcile(), ApplyException);
+            } finally {
+                clearTimeout(unblock);
+            }
+        });
+        assert.ok(!(await columnExists(ns, "t", "extra")));
+    }));
+
+    // ---- 0.12: staged constraints ------------------------------------------
+
+    const STAGED = "CREATE TABLE r (id int PRIMARY KEY);"
+            + " CREATE TABLE t (id int, r int, CONSTRAINT c CHECK (id > 0),"
+            + " CONSTRAINT f FOREIGN KEY (r) REFERENCES r (id));";
+
+    it("stagedConstraints adds NOT VALID, commits, then validates",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE t (id int, r int);"
+                + " INSERT INTO t VALUES (1, NULL)");
+        const report = await reconciler(ns, STAGED).stagedConstraints(true).build().reconcile();
+        assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+        const validations = report.applied.filter(c =>
+                c.statements.join().includes("VALIDATE CONSTRAINT"));
+        assert.equal(report.applied.filter(c =>
+                c.statements.join().endsWith(" NOT VALID")).length, 2);
+        assert.equal(validations.length, 2);
+        assert.ok(validations.every(c => c.nonTransactional && c.hazard.validatesRows
+                && c.hazard.lockLevel === LockLevel.SHARE_UPDATE_EXCLUSIVE));
+        assert.deepEqual(report.plan.changes.filter(c => c.target.name === "c")
+                .map(c => c.action), [ChangeAction.CREATE, ChangeAction.ALTER]);
+        assert.equal((await reconciler(ns, STAGED).build().reconcile()).outcome,
+                ReconcileOutcome.UP_TO_DATE);
+    }));
+
+    it("a staged constraint that rows violate stays NOT VALID and is finished"
+            + " by a later run", () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE t (id int, r int);"
+                + " INSERT INTO t VALUES (-1, NULL)");
+        await rejects(reconciler(ns, STAGED).stagedConstraints(true).build().reconcile(),
+                ApplyException);
+        await setup(ns, "UPDATE t SET id = 1");
+        const report = await converges(ns, STAGED);
+        assert.ok(report.applied.length > 0);
+        assert.ok(report.applied.every(c => c.safety === ChangeSafety.REBUILD
+                && c.statements.join().includes("VALIDATE CONSTRAINT")));
+    }));
+
+    it("a table created in the run gets its constraints in one step",
+            () => inNamespace(async ns => {
+        const report = await reconciler(ns, STAGED).stagedConstraints(true).build().reconcile();
+        assert.ok(report.applied.every(c => !c.nonTransactional));
+    }));
+
+    it("stagedConstraints leaves what PostgreSQL cannot stage in one step",
+            () => inNamespace(async ns => {
+        const partitioned = " CREATE TABLE p (id int, r int";
+        await setup(ns, "CREATE TABLE r (id int PRIMARY KEY);" + partitioned
+                + ") PARTITION BY RANGE (id)");
+        const report = await reconciler(ns, "CREATE TABLE r (id int PRIMARY KEY);"
+                + " ALTER TABLE r ADD CONSTRAINT nv CHECK (id > 0) NOT VALID;" + partitioned
+                + ", CONSTRAINT f FOREIGN KEY (r) REFERENCES r (id)) PARTITION BY RANGE (id)")
+                .stagedConstraints(true).build().reconcile();
+        assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+        assert.ok(report.applied.every(c => !c.nonTransactional));
+    }));
+
+    it("stagedConstraints adds a sub-partitioned partition's foreign key in one step",
+            () => inNamespace(async ns => {
+        const script = (fk: string) => "CREATE TABLE r (id int PRIMARY KEY);"
+                + " CREATE TABLE p (id int, r int) PARTITION BY RANGE (id); CREATE TABLE c"
+                + " PARTITION OF p" + fk + " FOR VALUES FROM (0) TO (9) PARTITION BY RANGE (r)";
+        await setup(ns, script(""));
+        const wanted = script(" (CONSTRAINT f FOREIGN KEY (r) REFERENCES r (id))");
+        const report = await reconciler(ns, wanted).stagedConstraints(true).build().reconcile();
+        assert.deepEqual(report.applied.map(c => c.nonTransactional), [false]);
+    }));
+
+    // ---- 6.4: namespace of the non-transactional phase ------------------------
+
+    const INDEXED = "CREATE TABLE t (name text); CREATE FUNCTION up(text) RETURNS text"
+            + " IMMUTABLE LANGUAGE sql AS 'SELECT upper($1)'; CREATE UNIQUE INDEX i ON t (up(name))";
+
+    /** Runs on one reused session; returns the error, if any, and the search_path left behind. */
+    async function onPooledSession(ns: string): Promise<{ error: unknown; path: unknown }> {
+        const connection = await ds.connect();
+        const close = connection.close.bind(connection);
+        connection.close = async () => {};
+        try {
+            await connection.execute("SET search_path = pg_catalog, \"$user\"");
+            const error = await reconciler(ns, INDEXED).concurrentIndexes(true)
+                    .dataSource({ connect: async () => connection }).build().reconcile()
+                    .then(() => undefined, (e: unknown) => e);
+            const [row] = await connection.query("SELECT current_setting('search_path') AS path");
+            return { error, path: row!["path"] };
+        } finally {
+            await close();
+        }
+    }
+
+    it("a concurrent index may call a function of the namespace",
+            () => inNamespace(async ns => {
+        assert.deepEqual(await onPooledSession(ns),
+                { error: undefined, path: 'pg_catalog, "$user"' });
+        assert.equal((await reconciler(ns, INDEXED).build().reconcile()).outcome,
+                ReconcileOutcome.UP_TO_DATE);
+    }));
+
+    it("a failed concurrent index restores the session's search_path",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (name text); INSERT INTO t VALUES ('a'), ('A')");
+        const { error, path } = await onPooledSession(ns);
+        assert.ok(error instanceof ApplyException);
+        assert.match(String((error.cause as Error).message), /could not create unique index/);
+        assert.equal(path, 'pg_catalog, "$user"');
+    }));
+
+    // ---- A.5: definitions are the same whatever the session's settings --------
+
+    it("a snapshot does not depend on the session's settings", () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE t (id int, at timestamptz DEFAULT '2020-01-01 00:00:00+00', d date DEFAULT '2020-02-01', i interval DEFAULT '1 day 02:03', f float8 DEFAULT 0.1)");
+        const connection = await ds.connect();
+        try {
+            const read = async (settings: string) => {
+                await connection.execute("BEGIN; " + settings);
+                const { fingerprint } = await dialect.readSnapshot(connection, ns);
+                const [row] = await connection.query("SELECT current_setting('TimeZone') AS zone,"
+                        + " current_setting('DateStyle') AS dates");
+                await connection.execute("ROLLBACK");
+                return { fingerprint, ...row };
+            };
+            const plain = await read("SET LOCAL TimeZone = 'UTC'");
+            assert.deepEqual(await read("SET LOCAL TimeZone = 'Asia/Tokyo';"
+                    + " SET LOCAL DateStyle = 'German, DMY'; SET LOCAL IntervalStyle = 'iso_8601';"
+                    + " SET LOCAL extra_float_digits = -15; SET LOCAL quote_all_identifiers = on"),
+                    { fingerprint: plain.fingerprint, zone: "Asia/Tokyo", dates: "German, DMY" });
+        } finally {
+            await connection.close();
+        }
+    }));
 });

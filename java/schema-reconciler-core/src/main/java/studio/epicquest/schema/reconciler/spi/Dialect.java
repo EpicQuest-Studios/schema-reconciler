@@ -74,6 +74,60 @@ public interface Dialect {
     default boolean commitsFirst(PlannedChange change, List<PlannedChange> applying) { return false; }
 
     /**
+     * Binds unqualified names for the non-transactional phase (6.4), which runs
+     * in auto-commit mode, where a transaction-scoped setting has no effect.
+     * {@link #unbindDeferredNamespace} restores the session's own setting; the
+     * core calls it on every exit path. Override both or neither.
+     */
+    default void bindDeferredNamespace(Connection connection, String namespace)
+            throws SQLException { }
+
+    default void unbindDeferredNamespace(Connection connection) throws SQLException { }
+
+    /**
+     * Whether this dialect implements {@link #ddlLockTimeout} and
+     * {@link #isLockTimeout}. One that does not cannot be used with
+     * {@code ddlLockTimeout}. The default is false.
+     */
+    default boolean supportsDdlLockTimeout() { return false; }
+
+    /**
+     * Bounds how long a statement of the current transaction may wait for a
+     * lock (for example {@code SET LOCAL lock_timeout}). Called before the
+     * first change and again in every later transaction of the run.
+     */
+    default void ddlLockTimeout(Connection connection, Duration timeout) throws SQLException { }
+
+    /** Whether a driver error means that {@link #ddlLockTimeout} expired. */
+    default boolean isLockTimeout(SQLException error) { return false; }
+
+    /**
+     * Whether this {@code DROP} change only takes its object out of service: the
+     * paired {@code CREATE} puts the same object back with its data, so nothing
+     * that depends on it has to be recreated (for example detaching and
+     * reattaching a PostgreSQL partition). The core runs such a pair back to
+     * back, between all other drops and all other creates. The default is
+     * false.
+     */
+    default boolean keepsObject(PlannedChange change) { return false; }
+
+    /**
+     * Whether the database refuses {@code change}, an alteration in place,
+     * while the existing {@code dependent} refers to its target (for example a
+     * policy on a column whose type changes). The core then drops the
+     * dependent before the change and creates it again afterwards (5.8.2).
+     * The default is never.
+     */
+    default boolean mustRebuildAround(PlannedChange change, ObjectId dependent) { return false; }
+
+    /**
+     * The object whose approval governs a {@code DESTRUCTIVE} change (3.3),
+     * when the change affects more than its target (for example the table a
+     * compound column change rebuilds). The default is the change's target.
+     */
+    default ObjectId approvalTarget(PlannedChange change) { return change.target(); }
+
+    /**
      * Bounds how long any single statement may run during this run (for
      * example {@code SET LOCAL statement_timeout} on PostgreSQL). Called once
      * on the target connection after the namespace lock is acquired, so it

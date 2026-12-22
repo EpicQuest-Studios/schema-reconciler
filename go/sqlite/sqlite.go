@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,14 +25,14 @@ import (
 type Dialect struct{}
 
 var (
-	_ spi.Dialect         = Dialect{}
-	_ spi.ActualRenderer  = Dialect{}
-	_ spi.ChildrenCoverer = Dialect{}
-	_ spi.StatementDumper = Dialect{}
-	_ spi.NameScoper      = Dialect{}
-	_ spi.CompoundCoverer = Dialect{}
-	_ spi.ChangeValidator = Dialect{}
-	_ spi.RenameRenderer  = Dialect{}
+	_ spi.Dialect          = Dialect{}
+	_ spi.ActualRenderer   = Dialect{}
+	_ spi.ChildrenCoverer  = Dialect{}
+	_ spi.StatementDumper  = Dialect{}
+	_ spi.NameScoper       = Dialect{}
+	_ spi.CompoundCoverer  = Dialect{}
+	_ spi.AppliedValidator = Dialect{}
+	_ spi.RenameRenderer   = Dialect{}
 )
 
 func init() { core.RegisterDialect(Dialect{}) }
@@ -104,6 +105,8 @@ type lockState struct {
 	// foreignKeys is set for a connection whose adapter cannot restore
 	// foreign-key enforcement itself.
 	foreignKeys bool
+	// legacyAlter is set for a connection that had legacy_alter_table on.
+	legacyAlter bool
 }
 
 var lockStates sync.Map // spi.Conn -> lockState
@@ -127,6 +130,20 @@ func suspendForeignKeys(ctx context.Context, conn spi.Conn, namespace string) (r
 	return err == nil, err
 }
 
+// suspendLegacyAlter switches legacy_alter_table off: rename hints must rewrite
+// views and triggers. Rebuilds switch it on for their own rename.
+func suspendLegacyAlter(ctx context.Context, conn spi.Conn) (restore bool, err error) {
+	legacy := 0
+	if err := conn.QueryRowContext(ctx, "PRAGMA legacy_alter_table").Scan(&legacy); err != nil {
+		return false, err
+	}
+	if legacy != 1 {
+		return false, nil
+	}
+	_, err = conn.ExecContext(ctx, "PRAGMA legacy_alter_table = OFF")
+	return err == nil, err
+}
+
 func (d Dialect) AcquireLock(ctx context.Context, conn spi.Conn, namespace string, timeout time.Duration) error {
 	foreignKeys, err := suspendForeignKeys(ctx, conn, namespace)
 	if err != nil {
@@ -136,7 +153,13 @@ func (d Dialect) AcquireLock(ctx context.Context, conn spi.Conn, namespace strin
 	_ = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&previous)
 	// the timeout stays raised until ReleaseLock: COMMIT waits for other
 	// connections' readers as BEGIN IMMEDIATE waits for their writers
-	lockStates.Store(conn, lockState{busyTimeout: previous, foreignKeys: foreignKeys})
+	state := lockState{busyTimeout: previous, foreignKeys: foreignKeys}
+	state.legacyAlter, err = suspendLegacyAlter(ctx, conn)
+	lockStates.Store(conn, state)
+	if err != nil {
+		_ = d.ReleaseLock(ctx, conn, namespace)
+		return err
+	}
 	millis := min(max(timeout.Milliseconds(), 0), 2147483647)
 	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(millis, 10)); err == nil {
 		_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
@@ -163,6 +186,13 @@ func (Dialect) ReleaseLock(ctx context.Context, conn spi.Conn, namespace string)
 	// pooled connection
 	ctx = context.WithoutCancel(ctx)
 	_, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.Itoa(state.busyTimeout))
+	// pragmas survive a rollback, so a rebuild that failed midway is undone too
+	legacy := "OFF"
+	if state.legacyAlter {
+		legacy = "ON"
+	}
+	_, legacyErr := conn.ExecContext(ctx, "PRAGMA legacy_alter_table = "+legacy)
+	err = errors.Join(err, legacyErr)
 	if state.foreignKeys {
 		_, fkErr := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
 		err = errors.Join(err, fkErr)
@@ -254,32 +284,34 @@ func (Dialect) CoveredChildren(created model.Difference, desired model.SchemaSna
 func (Dialect) DumpStatements(object model.SchemaObject) []string { return sl.DumpStatements(object) }
 func (Dialect) NameScopes(id model.ObjectId) []string             { return sl.NameScopes(id) }
 
-func (Dialect) CoveredByCompoundChange(change model.PlannedChange, desired, actual model.SchemaSnapshot) []model.ObjectId {
-	return sl.CoveredByCompoundChange(change, desired)
+func (Dialect) ApprovalTarget(change model.PlannedChange) model.ObjectId {
+	return sl.ApprovalTarget(change)
 }
 
-var fkCheckRE = regexp.MustCompile(`(?i)foreign_key_check`)
+func (Dialect) CoveredByCompoundChange(change model.PlannedChange, desired, actual model.SchemaSnapshot) []model.ObjectId {
+	return sl.CoveredByCompoundChange(change, desired, actual)
+}
 
-func (Dialect) ValidateChange(ctx context.Context, conn spi.Conn, change model.PlannedChange, targetNamespace string) error {
-	for _, stmt := range change.Statements {
-		if !fkCheckRE.MatchString(stmt) {
-			continue
-		}
-		rows, err := conn.QueryContext(ctx, stmt)
-		if err != nil {
-			return fmt.Errorf("PRAGMA foreign_key_check in namespace %s failed: %w", targetNamespace, err)
-		}
-		count := 0
-		for rows.Next() {
-			count++
-		}
-		_ = rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if count > 0 {
-			return &sqliteValidationError{table: targetNamespace, violations: count}
-		}
+// ValidateApplied checks the foreign keys once: a parent key and the foreign
+// keys onto it may change in separate rebuilds.
+func (Dialect) ValidateApplied(ctx context.Context, conn spi.Conn, applied []model.PlannedChange, targetNamespace string) error {
+	if !slices.ContainsFunc(applied, sl.IsRebuild) {
+		return nil
+	}
+	rows, err := conn.QueryContext(ctx, "PRAGMA "+sl.QuoteIdentifier(targetNamespace)+".foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("PRAGMA foreign_key_check in namespace %s failed: %w", targetNamespace, err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count > 0 {
+		return &sqliteValidationError{table: targetNamespace, violations: count}
 	}
 	return nil
 }

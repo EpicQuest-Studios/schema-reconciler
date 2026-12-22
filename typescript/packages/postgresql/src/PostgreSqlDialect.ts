@@ -23,6 +23,12 @@ const LOCK_KEY_PREFIX = "studio.epicquest.schema.reconciler:";
 /** The session-scoped namespace lock key per pinned connection, so scratch
  *  cleanup can release script locks without releasing the run's lock. */
 const NAMESPACE_LOCKS = new WeakMap<SqlConnection, string>();
+/** The search_path a session had before {@code bindDeferredNamespace}. */
+const SESSION_PATHS = new WeakMap<SqlConnection, string>();
+
+async function setSearchPath(connection: SqlConnection, path: string): Promise<void> {
+    await connection.query("SELECT set_config('search_path', $1, false)", [path]);
+}
 
 const CREATE_EXTENSION = /^\s*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")*"|[\w-]+)/i;
 
@@ -125,9 +131,42 @@ export class PostgreSqlDialect implements Dialect {
         }
     }
 
+    async bindDeferredNamespace(connection: SqlConnection, namespace: string): Promise<void> {
+        const [row] = await connection.query<{ path: string }>(
+                "SELECT current_setting('search_path') AS path");
+        SESSION_PATHS.set(connection, row!.path);
+        await setSearchPath(connection, PgIdentifiers.quote(namespace));
+    }
+
+    async unbindDeferredNamespace(connection: SqlConnection): Promise<void> {
+        const path = SESSION_PATHS.get(connection);
+        SESSION_PATHS.delete(connection);
+        if (path !== undefined) {
+            await setSearchPath(connection, path);
+        }
+    }
+
     /** An enum label another change uses must be committed first (A.6). */
     commitsFirst(change: PlannedChange, applying: readonly PlannedChange[]): boolean {
         return PgRender.addsUsedLabel(change, applying);
+    }
+
+    mustRebuildAround(change: PlannedChange, dependent: ObjectId): boolean {
+        return PgRender.mustRebuildAround(change, dependent);
+    }
+
+    /** Detaching a partition keeps its rows, indexes and grants (A.6). */
+    keepsObject(change: PlannedChange): boolean {
+        return PgRender.detaches(change);
+    }
+
+    async ddlLockTimeout(connection: SqlConnection, timeout: Duration): Promise<void> {
+        await connection.execute("SET LOCAL lock_timeout = '"
+                + millisBounded(timeout) + "ms'");
+    }
+
+    isLockTimeout(error: unknown): boolean {
+        return sqlState(error) === "55P03";
     }
 
     async statementTimeout(connection: SqlConnection, timeout: Duration): Promise<void> {

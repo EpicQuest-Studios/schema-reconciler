@@ -494,21 +494,33 @@ class PostgreSqlInternalsTest {
         assertEquals(ChangeSafety.ADDITIVE,
                 PgRender.render(missing(col), constant, "core").get(0).safety());
 
-        // NOT NULL + volatile default → manual DESTRUCTIVE
+        // NOT NULL + volatile default → DESTRUCTIVE, fills the rows
         final var volatileDefault = snap(obj(col, "c",
-                Map.of(PgCatalog.COLUMN_SQL, "\"c\" timestamptz DEFAULT now() NOT NULL",
-                        PgCatalog.NOTNULL, "true", PgCatalog.DEFAULT, "now()")));
+                Map.of(PgCatalog.COLUMN_SQL, "\"c\" bigint DEFAULT nextval('s') NOT NULL",
+                        PgCatalog.NOTNULL, "true", PgCatalog.DEFAULT, "nextval('s')")));
         final var v = PgRender.render(missing(col), volatileDefault, "core").get(0);
         assertEquals(ChangeSafety.DESTRUCTIVE, v.safety());
-        assertTrue(v.isManual());
+        assertFalse(v.isManual());
+        assertTrue(v.hazard().rewritesTable());
 
-        // NOT NULL without default → manual DESTRUCTIVE
+        // NOT NULL + transaction-time default → ADDITIVE, bare calls only
+        Map.of("now()", ChangeSafety.ADDITIVE,
+                "CURRENT_TIMESTAMP(3)", ChangeSafety.ADDITIVE,
+                "CURRENT_DATE", ChangeSafety.ADDITIVE,
+                "(now() + '1 day'::interval)", ChangeSafety.DESTRUCTIVE,
+                "clock_timestamp()", ChangeSafety.DESTRUCTIVE,
+                "${namespace}.now()", ChangeSafety.DESTRUCTIVE).forEach((dflt, safety) ->
+                        assertEquals(safety, PgRender.render(missing(col), snap(obj(col, "c",
+                                Map.of(PgCatalog.COLUMN_SQL, "\"c\" x", PgCatalog.NOTNULL, "true",
+                                        PgCatalog.DEFAULT, dflt))), "core").get(0).safety(), dflt));
+
+        // NOT NULL without default → DESTRUCTIVE, the engine refuses a filled table
         final var noDefault = snap(obj(col, "c",
                 Map.of(PgCatalog.COLUMN_SQL, "\"c\" bigint NOT NULL",
                         PgCatalog.NOTNULL, "true")));
         final var m = PgRender.render(missing(col), noDefault, "core").get(0);
         assertEquals(ChangeSafety.DESTRUCTIVE, m.safety());
-        assertTrue(m.isManual());
+        assertFalse(m.isManual());
     }
 
     @Test

@@ -36,6 +36,9 @@ var createExtension = regexp.MustCompile(
 // the run's lock.
 var namespaceLocks sync.Map // spi.Conn -> int64
 
+// sessionPaths is the search_path a session had before BindDeferredNamespace.
+var sessionPaths sync.Map // spi.Conn -> string
+
 // Dialect is the PostgreSQL dialect of spec Appendix A — stateless,
 // safe to share. It implements spi.Dialect plus the optional
 // CoreVersioner, SessionNamespaceBinder, StatementTimeoutSetter,
@@ -184,10 +187,57 @@ func (Dialect) BindSessionNamespace(ctx context.Context, conn spi.Conn,
 	return err
 }
 
+// BindDeferredNamespace remembers the session's search_path and binds the
+// namespace for the whole session.
+func (Dialect) BindDeferredNamespace(ctx context.Context, conn spi.Conn, namespace string) error {
+	q, err := pg.Quote(namespace)
+	if err != nil {
+		return err
+	}
+	var path string
+	if err := conn.QueryRowContext(ctx, "SELECT current_setting('search_path')").Scan(&path); err != nil {
+		return err
+	}
+	sessionPaths.Store(conn, path)
+	return setSearchPath(ctx, conn, q)
+}
+
+// UnbindDeferredNamespace restores the remembered search_path.
+func (Dialect) UnbindDeferredNamespace(ctx context.Context, conn spi.Conn) error {
+	path, ok := sessionPaths.LoadAndDelete(conn)
+	if !ok {
+		return nil
+	}
+	return setSearchPath(ctx, conn, path.(string))
+}
+
+func setSearchPath(ctx context.Context, conn spi.Conn, path string) error {
+	_, err := conn.ExecContext(ctx, "SELECT set_config('search_path', $1, false)", path)
+	return err
+}
+
 // CommitsFirst: an enum label another change uses must be committed first (A.6).
 func (Dialect) CommitsFirst(index int, applying []model.PlannedChange) bool {
 	return pg.AddsUsedLabel(index, applying)
 }
+
+// MustRebuildAround: a column's type cannot change under what uses it (A.6).
+func (Dialect) MustRebuildAround(change model.PlannedChange, dependent model.ObjectId) bool {
+	return pg.MustRebuildAround(change, dependent)
+}
+
+// KeepsObject: detaching a partition keeps its rows, indexes and grants (A.6).
+func (Dialect) KeepsObject(change model.PlannedChange) bool { return pg.Detaches(change) }
+
+// SetDDLLockTimeout bounds the lock waits of the current transaction.
+func (Dialect) SetDDLLockTimeout(ctx context.Context, conn spi.Conn, timeout time.Duration) error {
+	_, err := conn.ExecContext(ctx, "SET LOCAL lock_timeout = '"+
+		itoaMillis(millisBounded(timeout))+"ms'")
+	return err
+}
+
+// IsLockTimeout recognises an expired lock_timeout.
+func (Dialect) IsLockTimeout(err error) bool { return sqlState(err) == "55P03" }
 
 // SetStatementTimeout bounds single-statement runtime for the rest of
 // the run (called after the lock, so it never bounds the lock wait).

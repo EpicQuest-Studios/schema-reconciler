@@ -122,13 +122,35 @@ WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'n'
                        'pg_ts_parser'::regclass,'pg_ts_template'::regclass,
                        'pg_operator'::regclass,'pg_opclass'::regclass,'pg_opfamily'::regclass)
 
+-- name: dep_column
+-- what uses one column of a table. A sequence owned by the column is left
+-- out: the column's default already depends on the sequence
+SELECT d.classid::regclass::text AS cls, d.objid, d.refobjid AS tbl,
+       a.attname AS col, r.ev_class AS viewer, g.attname AS gencol
+FROM pg_depend d
+JOIN pg_class rc ON rc.oid = d.refobjid
+JOIN pg_namespace rn ON rn.oid = rc.relnamespace AND rn.nspname = ?
+JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+    AND NOT a.attisdropped
+LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass
+    AND r.oid = d.objid AND r.rulename = '_RETURN'
+LEFT JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass
+    AND ad.oid = d.objid
+LEFT JOIN pg_attribute g ON g.attrelid = ad.adrelid AND g.attnum = ad.adnum
+WHERE d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0
+  AND d.classid IN ('pg_class'::regclass, 'pg_constraint'::regclass,
+                    'pg_statistic_ext'::regclass, 'pg_trigger'::regclass,
+                    'pg_policy'::regclass, 'pg_rewrite'::regclass,
+                    'pg_proc'::regclass, 'pg_attrdef'::regclass)
+
 -- name: dep_partition
+-- partitions and their indexes, and classic-inheritance children ('n')
 SELECT d.objid AS child, d.refobjid AS dep
 FROM pg_depend d
 JOIN pg_class cc ON cc.oid = d.objid
 JOIN pg_namespace cn ON cn.oid = cc.relnamespace AND cn.nspname = ?
 WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
-  AND d.deptype IN ('a', 'P')
+  AND d.deptype IN ('a', 'P', 'n')
 
 -- name: dep_other
 SELECT d.classid::regclass::text AS cls, d.objid,

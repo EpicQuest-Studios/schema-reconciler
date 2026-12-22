@@ -261,22 +261,35 @@ test("missingColumnVariants", () => {
     assert.equal(PgRender.render(missing(col), constant, "core")[0]!.safety,
             ChangeSafety.ADDITIVE);
 
-    // NOT NULL + volatile default → manual DESTRUCTIVE
+    // NOT NULL + volatile default → DESTRUCTIVE, fills the rows
     const volatile_ = snap(obj(col, "c",
             new Map([[PgCatalog.COLUMN_SQL, "\"c\" bigint DEFAULT nextval('s') NOT NULL"],
                     [PgCatalog.NOTNULL, "true"],
                     [PgCatalog.DEFAULT, "nextval('s')"]])));
     const v = PgRender.render(missing(col), volatile_, "core")[0]!;
     assert.equal(v.safety, ChangeSafety.DESTRUCTIVE);
-    assert.ok(v.isManual);
+    assert.ok(!v.isManual);
+    assert.ok(v.hazard.rewritesTable);
 
-    // NOT NULL + no default → manual DESTRUCTIVE
+    // NOT NULL + no default → DESTRUCTIVE, the engine refuses a filled table
     const noDefault = snap(obj(col, "c",
             new Map([[PgCatalog.COLUMN_SQL, "\"c\" bigint NOT NULL"],
                     [PgCatalog.NOTNULL, "true"]])));
     const m = PgRender.render(missing(col), noDefault, "core")[0]!;
     assert.equal(m.safety, ChangeSafety.DESTRUCTIVE);
-    assert.ok(m.isManual);
+    assert.ok(!m.isManual);
+
+    // NOT NULL + transaction-time default → ADDITIVE, bare calls only
+    for (const [dflt, safety] of [["now()", ChangeSafety.ADDITIVE],
+            ["CURRENT_TIMESTAMP(3)", ChangeSafety.ADDITIVE],
+            ["CURRENT_DATE", ChangeSafety.ADDITIVE],
+            ["(now() + '1 day'::interval)", ChangeSafety.DESTRUCTIVE],
+            ["clock_timestamp()", ChangeSafety.DESTRUCTIVE],
+            ["${namespace}.now()", ChangeSafety.DESTRUCTIVE]] as const) {
+        const timed = snap(obj(col, "c", new Map([[PgCatalog.COLUMN_SQL, "\"c\" x"],
+                [PgCatalog.NOTNULL, "true"], [PgCatalog.DEFAULT, dflt]])));
+        assert.equal(PgRender.render(missing(col), timed, "core")[0]!.safety, safety, dflt);
+    }
 });
 
 test("driftedViewIsDropCreatePair", () => {

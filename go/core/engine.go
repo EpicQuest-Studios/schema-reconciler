@@ -19,7 +19,7 @@ import (
 // planMeta is the metadata retained per issued plan for Apply.
 type planMeta struct {
 	desired         model.SchemaSnapshot
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition
+	coveredByParent coverage
 }
 
 // planMetaMap is the WeakMap<ReconcilePlan, PlanMeta> analog: it remembers
@@ -87,6 +87,9 @@ type engine struct {
 	pruneFilter        ObjectFilter
 	hooks              []SchemaHook
 	hookStore          HookStore
+	ddlLockTimeout     *time.Duration
+	ddlLockRetries     int
+	stagedConstraints  bool
 }
 
 func sortedHooks(hooks []SchemaHook) []SchemaHook {
@@ -120,6 +123,10 @@ func newEngine(cfg reconcilerConfig) *engine {
 			}
 		}
 	}
+	ddlLockRetries := 3
+	if cfg.ddlLockRetries != nil {
+		ddlLockRetries = *cfg.ddlLockRetries
+	}
 	return &engine{
 		resolver:           newDialectResolver(cfg.dialect, nil),
 		planMeta:           newPlanMetaMap(),
@@ -139,6 +146,9 @@ func newEngine(cfg reconcilerConfig) *engine {
 		pruneFilter:        cfg.pruneFilter,
 		hooks:              sortedHooks(cfg.hooks),
 		hookStore:          cfg.hookStore,
+		ddlLockTimeout:     cfg.ddlLockTimeout,
+		ddlLockRetries:     ddlLockRetries,
+		stagedConstraints:  cfg.stagedConstraints,
 	}
 }
 
@@ -149,6 +159,7 @@ func (e *engine) sessionConfig() sessionConfig {
 		namespace:         e.namespace,
 		lockTimeout:       e.lockTimeout,
 		statementTimeout:  e.statementTimeout,
+		ddlLockTimeout:    e.ddlLockTimeout,
 		objectFilter:      e.objectFilter,
 		resolver:          e.resolver,
 	}
@@ -241,6 +252,37 @@ func (e *engine) Reconcile(ctx context.Context) (ReconcileReport, error) {
 	if err := e.requireDesiredState("reconcile"); err != nil {
 		return ReconcileReport{}, err
 	}
+	return e.retryingLockTimeouts(ctx, func(lockTimedOut *bool) (ReconcileReport, error) {
+		return e.reconcileOnce(ctx, lockTimedOut)
+	})
+}
+
+// retryingLockTimeouts runs again, from the connection on, when a change could
+// not get its lock in time and nothing was committed: the rollback in between
+// lets the queries that queued behind the change proceed (5.1).
+func (e *engine) retryingLockTimeouts(ctx context.Context,
+	run func(lockTimedOut *bool) (ReconcileReport, error)) (ReconcileReport, error) {
+	for retry := 0; ; retry++ {
+		lockTimedOut := false
+		report, err := run(&lockTimedOut)
+		if err == nil || !lockTimedOut || retry >= e.ddlLockRetries {
+			return report, err
+		}
+		delay := 5 * time.Second
+		if retry < 5 {
+			delay = min(delay, 200*time.Millisecond<<retry)
+		}
+		warnf("namespace '%s': a change could not get its lock within %s, retrying in %s (%d of %d)",
+			e.namespace, *e.ddlLockTimeout, delay, retry+1, e.ddlLockRetries)
+		select {
+		case <-ctx.Done():
+			return report, err
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (e *engine) reconcileOnce(ctx context.Context, lockTimedOut *bool) (ReconcileReport, error) {
 	start := time.Now()
 	clock := &phaseClock{}
 	session, err := openSession(ctx, e.sessionConfig(), true)
@@ -276,13 +318,14 @@ func (e *engine) Reconcile(ctx context.Context) (ReconcileReport, error) {
 		if err := e.notifyPlanned(built.plan, nil); err != nil {
 			return ReconcileReport{}, err
 		}
-		eval, err := evaluatePolicy(session.dialect, e.policy, built.plan, effectiveActual, desired.snapshot)
+		eval, err := evaluatePolicy(session.dialect, e.policy, built.plan, effectiveActual, desired.snapshot, built.coveredByParent)
 		if err != nil {
 			return ReconcileReport{}, err
 		}
 		outcome, err := e.applyAndVerify(ctx, session, built.plan, eval,
 			built.coveredByParent, clock, desired.snapshot)
 		if err != nil {
+			*lockTimedOut = session.lockTimedOut(err)
 			return ReconcileReport{}, err
 		}
 		if err := session.commit(ctx); err != nil {
@@ -314,6 +357,13 @@ func (e *engine) Apply(ctx context.Context, plan *model.ReconcilePlan) (Reconcil
 	if err := e.requireDesiredState("apply"); err != nil {
 		return ReconcileReport{}, err
 	}
+	return e.retryingLockTimeouts(ctx, func(lockTimedOut *bool) (ReconcileReport, error) {
+		return e.applyOnce(ctx, plan, lockTimedOut)
+	})
+}
+
+func (e *engine) applyOnce(ctx context.Context, plan *model.ReconcilePlan,
+	lockTimedOut *bool) (ReconcileReport, error) {
 	start := time.Now()
 	clock := &phaseClock{}
 	// reject a foreign plan before touching the database: a namespace or
@@ -366,23 +416,25 @@ func (e *engine) Apply(ctx context.Context, plan *model.ReconcilePlan) (Reconcil
 		if err := e.notifyPlanned(plan, nil); err != nil {
 			return ReconcileReport{}, err
 		}
-		eval, err := evaluatePolicy(session.dialect, e.policy, plan, effectiveActual, desired.snapshot)
-		if err != nil {
-			return ReconcileReport{}, err
-		}
-		var covered map[model.ObjectId]map[model.ObjectId]model.Definition
+		var covered coverage
 		if meta, ok := e.planMeta.get(plan); ok {
 			covered = meta.coveredByParent
 		} else {
 			covered, err = coverageOf(session.dialect, e.namespace,
-				plan.Differences, desired.snapshot, plan.Changes)
+				plan.Differences, desired.snapshot, plan.Changes, effectiveActual,
+				append(slices.Clone(e.renameHints), desired.hints...))
 			if err != nil {
 				return ReconcileReport{}, err
 			}
 		}
+		eval, err := evaluatePolicy(session.dialect, e.policy, plan, effectiveActual, desired.snapshot, covered)
+		if err != nil {
+			return ReconcileReport{}, err
+		}
 		outcome, err := e.applyAndVerify(ctx, session, plan, eval, covered,
 			clock, desired.snapshot)
 		if err != nil {
+			*lockTimedOut = session.lockTimedOut(err)
 			return ReconcileReport{}, err
 		}
 		if err := session.commit(ctx); err != nil {
@@ -453,7 +505,7 @@ type runOutcome struct {
 
 func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 	plan *model.ReconcilePlan, eval *evaluation,
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition,
+	coveredByParent coverage,
 	clock *phaseClock, desired model.SchemaSnapshot) (runOutcome, error) {
 	var applied, reported []model.PlannedChange
 	// non-transactional APPLY changes (CREATE INDEX CONCURRENTLY and
@@ -461,6 +513,9 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 	// verifies and commits
 	var deferred []model.PlannedChange
 	if err := session.bindNamespace(ctx); err != nil {
+		return runOutcome{}, err
+	}
+	if err := session.boundLockWaits(ctx); err != nil {
 		return runOutcome{}, err
 	}
 	anyApply := false
@@ -506,6 +561,9 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 				}
 			}
 		}
+		if err := e.validateApplied(ctx, session, applied); err != nil {
+			return err
+		}
 		if hooksEligible {
 			if err := e.runHooks(ctx, session, HookPostApply, plan, &applied); err != nil {
 				return err
@@ -542,14 +600,19 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 					err = restoreErr
 				}
 			}()
-			for _, change := range deferred {
-				if err := e.executeChange(ctx, session, change, &applied); err != nil {
+			if len(deferred) > 0 {
+				if err := session.inDeferredNamespace(ctx, func() error {
+					for _, change := range deferred {
+						if err := e.executeChange(ctx, session, change, &applied); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
 					return err
 				}
-			}
-			if len(deferred) > 0 {
 				deferredVerifyStart := clock.now()
-				verifyErr := e.verify(ctx, session, applied[phase1Count:], coveredByParent, desired)
+				verifyErr := e.verifyDeferred(ctx, session, applied[phase1Count:], coveredByParent, desired)
 				clock.verify += clock.since(deferredVerifyStart)
 				if verifyErr != nil {
 					return verifyErr
@@ -652,6 +715,20 @@ func (e *engine) runHooks(ctx context.Context, session *engineSession,
 	return nil
 }
 
+func (e *engine) validateApplied(ctx context.Context, session *engineSession,
+	applied []model.PlannedChange) error {
+	validator, ok := session.dialect.(spi.AppliedValidator)
+	if !ok || len(applied) == 0 {
+		return nil
+	}
+	if err := validator.ValidateApplied(ctx, session.conn, slices.Clone(applied), e.namespace); err != nil {
+		return NewApplyError(fmt.Sprintf(
+			"namespace '%s': the applied changes are not valid together: %s", e.namespace, err),
+			slices.Clone(applied), nil).WithCause(err)
+	}
+	return nil
+}
+
 func (e *engine) executeChange(ctx context.Context, session *engineSession,
 	change model.PlannedChange, applied *[]model.PlannedChange) error {
 	if err := e.notifyApplying(change, *applied); err != nil {
@@ -674,9 +751,27 @@ func (e *engine) executeChange(ctx context.Context, session *engineSession,
 	return e.notifyApplied(change, time.Since(t0), *applied)
 }
 
+// verifyDeferred verifies the non-transactional phase inside a transaction: a
+// dialect may read its snapshot under transaction-scoped settings.
+func (e *engine) verifyDeferred(ctx context.Context, session *engineSession,
+	applied []model.PlannedChange,
+	coveredByParent coverage,
+	desired model.SchemaSnapshot) error {
+	if err := session.autoCommit(ctx, false); err != nil {
+		return err
+	}
+	if err := e.verify(ctx, session, applied, coveredByParent, desired); err != nil {
+		return err
+	}
+	if err := session.commit(ctx); err != nil {
+		return err
+	}
+	return session.autoCommit(ctx, true)
+}
+
 func (e *engine) verify(ctx context.Context, session *engineSession,
 	applied []model.PlannedChange,
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition,
+	coveredByParent coverage,
 	desired model.SchemaSnapshot) error {
 	expectations := map[model.ObjectId]model.Definition{}
 	var expectationOrder []model.ObjectId
@@ -699,7 +794,11 @@ func (e *engine) verify(ctx context.Context, session *engineSession,
 		}
 		if covered, ok := coveredByParent[change.Target]; ok {
 			for id, def := range covered {
-				setExpected(id, def)
+				if def == nil {
+					droppedTargets = append(droppedTargets, id)
+				} else {
+					setExpected(id, *def)
+				}
 			}
 		}
 	}
@@ -838,7 +937,8 @@ func (e *engine) buildPlan(session *engineSession,
 	retires := append(append([]model.ObjectId{}, e.retireTargets...), scriptRetires...)
 	return newPlanBuilder(session.dialect, e.namespace, actual, desired,
 		e.policy.prune, hints, retires, e.pruneFilter,
-		spi.RenderOptions{ConcurrentIndexes: e.concurrentIndexes}).build(differences)
+		spi.RenderOptions{ConcurrentIndexes: e.concurrentIndexes,
+			StagedConstraints: e.stagedConstraints}).build(differences)
 }
 
 func (e *engine) loadDesired(ctx context.Context, session *engineSession) (desiredAndHints, error) {

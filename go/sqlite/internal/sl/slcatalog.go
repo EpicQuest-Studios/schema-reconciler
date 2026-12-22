@@ -22,6 +22,11 @@ const (
 	Generated       = "sqlite.generated"
 	Collation       = "sqlite.collation"
 	Autoincrement   = "sqlite.autoincrement"
+	// ColumnDefault is the raw default expression, for a copy that has nothing
+	// else to insert.
+	ColumnDefault = "sqlite.columnDefault"
+	// InlineColumn is the column whose definition declares the constraint.
+	InlineColumn = "sqlite.inlineColumn"
 )
 
 type tableListRow struct {
@@ -68,6 +73,7 @@ type constraintDef struct {
 	Named    bool
 	Clause   string
 	Columns  []string
+	Inline   string
 	RefTable string
 	HasRef   bool
 }
@@ -158,7 +164,7 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 		if strings.HasPrefix(row.Name, "sqlite_") {
 			continue
 		}
-		parsed := parseCreateTable(NormalizePreserveCase(row.SQL, namespace), row.Name)
+		parsed := parseCreateTable(NormalizePreserveCase(row.SQL, namespace))
 		tableObjects = append(tableObjects, tableObject{row: row, list: list, hasList: hasList, parsed: parsed})
 	}
 
@@ -217,10 +223,14 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 				"generated=" + generated,
 				"autoincrement=" + fmt.Sprint(autoincrement),
 			}, ";")
-			put(objects, object(oid(model.KindColumn, col.Name, table), canonical, nil, map[string]string{
+			attrs := map[string]string{
 				ColumnSQL: fragment, Generated: generated, Collation: collation,
 				Autoincrement: fmt.Sprint(autoincrement),
-			}))
+			}
+			if col.HasDefault {
+				attrs[ColumnDefault] = col.Default
+			}
+			put(objects, object(oid(model.KindColumn, col.Name, table), canonical, nil, attrs))
 		}
 
 		fkRowsRaw, err := queryRows(ctx, conn,
@@ -266,9 +276,11 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 					deps = append(deps, ref)
 				}
 			}
-			put(objects, object(oid(c.Kind, c.Name, table), canonical, deps, map[string]string{
-				ConstraintSQL: c.Clause, ConstraintNamed: fmt.Sprint(c.Named),
-			}))
+			attrs := map[string]string{ConstraintSQL: c.Clause, ConstraintNamed: fmt.Sprint(c.Named)}
+			if c.Inline != "" {
+				attrs[InlineColumn] = c.Inline
+			}
+			put(objects, object(oid(c.Kind, c.Name, table), canonical, deps, attrs))
 		}
 	}
 
@@ -350,7 +362,7 @@ func anchoredCreateSQL(normalizedCreate string) string {
 	return ReplaceToken(normalizedCreate, name, NamespaceToken+"."+name.Text)
 }
 
-func parseCreateTable(sqlText, table string) parsedTable {
+func parseCreateTable(sqlText string) parsedTable {
 	ts := Tokens(sqlText)
 	open := -1
 	for i, t := range ts {
@@ -389,19 +401,19 @@ func parseCreateTable(sqlText, table string) parsedTable {
 		first := its[0].Upper
 		tableConstraint := first == "CONSTRAINT" || first == "PRIMARY" || first == "UNIQUE" || first == "CHECK" || first == "FOREIGN"
 		if tableConstraint {
-			if c, ok := constraintFromTokens(its, item, "", table, ordinals); ok {
+			if c, ok := constraintFromTokens(its, item, "", ordinals); ok {
 				out.Constraints = append(out.Constraints, c)
 			}
 		} else {
 			name := UnquoteIdentifier(its[0].Text)
 			out.Columns = append(out.Columns, columnDef{Name: name, SQL: item})
-			out.Constraints = append(out.Constraints, columnConstraints(its, item, name, table, ordinals)...)
+			out.Constraints = append(out.Constraints, columnConstraints(its, item, name, ordinals)...)
 		}
 	}
 	return out
 }
 
-func constraintFromTokens(ts []Token, item, column, table string,
+func constraintFromTokens(ts []Token, item, column string,
 	ordinals map[model.ObjectKind]int) (constraintDef, bool) {
 	i := 0
 	declared := ""
@@ -430,7 +442,17 @@ func constraintFromTokens(ts []Token, item, column, table string,
 	cols := constraintColumns(ts, kind, column)
 	refTable, hasRef := referencedTable(ts)
 	ordinals[kind]++
-	n := ordinals[kind]
+	name := declared
+	if name == "" {
+		name = syntheticName(kind, ordinals[kind], cols)
+	}
+	return constraintDef{Kind: kind, Name: name, Named: declared != "", Clause: clause, Columns: cols,
+		Inline: column, RefTable: refTable, HasRef: hasRef}, true
+}
+
+// syntheticName names the n-th constraint of a kind when the script declares no
+// name. It leaves out the table, so that renaming one keeps its constraints.
+func syntheticName(kind model.ObjectKind, n int, columns []string) string {
 	stem := "fk"
 	switch kind {
 	case model.KindPrimaryKey:
@@ -440,24 +462,17 @@ func constraintFromTokens(ts []Token, item, column, table string,
 	case model.KindCheck:
 		stem = "ck"
 	}
-	synthetic := table + "_" + stem
+	name := "unnamed_" + stem
 	if n != 1 {
-		synthetic += "_" + fmt.Sprint(n)
+		name += "_" + fmt.Sprint(n)
 	}
-	if len(cols) > 0 {
-		synthetic += "_" + strings.Join(cols, "_")
+	if len(columns) > 0 {
+		name += "_" + strings.Join(columns, "_")
 	}
-	name := declared
-	named := true
-	if name == "" {
-		name = synthetic
-		named = false
-	}
-	return constraintDef{Kind: kind, Name: name, Named: named, Clause: clause, Columns: cols,
-		RefTable: refTable, HasRef: hasRef}, true
+	return name
 }
 
-func columnConstraints(ts []Token, item, column, table string,
+func columnConstraints(ts []Token, item, column string,
 	ordinals map[model.ObjectKind]int) []constraintDef {
 	var out []constraintDef
 	for i := 0; i < len(ts); i++ {
@@ -492,7 +507,7 @@ func columnConstraints(ts []Token, item, column, table string,
 			sliceTs[k].End -= base
 		}
 		slice := strings.TrimSpace(item[ts[i].Start:ts[end-1].End])
-		if c, ok := constraintFromTokens(sliceTs, slice, column, table, ordinals); ok {
+		if c, ok := constraintFromTokens(sliceTs, slice, column, ordinals); ok {
 			out = append(out, c)
 		}
 		i = end - 1
@@ -609,7 +624,8 @@ func foreignKeyCanonical(rows []fkRow) []string {
 	for id := range groups {
 		ids = append(ids, id)
 	}
-	sort.Ints(ids)
+	// the pragma numbers foreign keys from the last declared to the first
+	sort.Sort(sort.Reverse(sort.IntSlice(ids)))
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		rs := groups[id]
@@ -624,7 +640,7 @@ func foreignKeyCanonical(rows []fkRow) []string {
 }
 
 type indexKeyJSON struct {
-	Cid  int    `json:"cid"`
+	Cid  int    `json:"cid,omitempty"`
 	Name any    `json:"name"`
 	Desc bool   `json:"desc"`
 	Coll string `json:"coll"`
@@ -672,7 +688,8 @@ func readIndexMetadata(ctx context.Context, conn spi.Conn, qn, table string) (ma
 			if x.HasName {
 				name = x.Name
 			}
-			keys = append(keys, indexKeyJSON{Cid: x.Cid, Name: name, Desc: x.Desc != 0, Coll: x.Coll})
+			// a column by name: its position depends on when it was added
+			keys = append(keys, indexKeyJSON{Cid: min(x.Cid, 0), Name: name, Desc: x.Desc != 0, Coll: x.Coll})
 		}
 		buf, err := json.Marshal(indexMetadataJSON{Origin: row.Origin, Unique: row.Unique != 0,
 			Partial: row.Partial != 0, Keys: keys})

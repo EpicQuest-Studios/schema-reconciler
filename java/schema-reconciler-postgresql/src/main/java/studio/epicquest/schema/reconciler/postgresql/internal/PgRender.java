@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.regex.Matcher;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
@@ -54,6 +55,9 @@ public final class PgRender {
     /** {@code CREATE/DROP INDEX CONCURRENTLY} — SHARE UPDATE EXCLUSIVE, off-transaction. */
     private static final ChangeHazard INDEX_CONCURRENT =
             new ChangeHazard(LockLevel.SHARE_UPDATE_EXCLUSIVE, false, false);
+    /** {@code VALIDATE CONSTRAINT} scans the rows while reads and writes go on. */
+    private static final ChangeHazard VALIDATES_ONLINE =
+            new ChangeHazard(LockLevel.SHARE_UPDATE_EXCLUSIVE, false, true);
     /** An {@code ALTER COLUMN TYPE} whose cast is not binary-compatible rewrites the table. */
     private static final ChangeHazard REWRITES =
             new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
@@ -98,7 +102,9 @@ public final class PgRender {
             case INDEX -> List.of(indexCreate(id, want, desired, ns, "missing " + id,
                     options, ChangeSafety.ADDITIVE));
             case PRIMARY_KEY, UNIQUE, FOREIGN_KEY, CHECK, EXCLUSION ->
-                    List.of(additive(id, want, ns, "missing " + id, false,
+                    stageable(id, want, desired, options)
+                            ? stagedCreate(id, want, ns, ChangeSafety.ADDITIVE, "missing " + id)
+                            : List.of(additive(id, want, ns, "missing " + id, false,
                             id.kind() == ObjectKind.FOREIGN_KEY
                                     ? VALIDATES : VALIDATES_EXCLUSIVE));
             case VIEW, TRIGGER, TYPE, DOMAIN, POLICY, EXTENSION, STATISTICS, RULE,
@@ -119,8 +125,7 @@ public final class PgRender {
             case OWNERSHIP -> List.of(new PlannedChange(0, id, ChangeAction.ALTER,
                     ChangeSafety.REBUILD, List.of(bind(want, PgCatalog.CREATE_SQL, ns)),
                     Optional.of(want.definition()), "missing ownership on " + id));
-            case PRIVILEGES, DEFAULT_PRIVILEGES -> privilegesChanges(id, want,
-                    List.of(), ns, "missing privileges on " + id);
+            case PRIVILEGES, DEFAULT_PRIVILEGES -> missingPrivileges(id, want, ns);
             case SEQUENCE -> {
                 final var statements = new ArrayList<String>();
                 statements.add(bind(want, PgCatalog.CREATE_SQL, ns));
@@ -256,7 +261,10 @@ public final class PgRender {
         return idx < 0 ? "p" : def.substring(idx + 15, idx + 16);
     }
 
-    /** A.6: ADD COLUMN — additive for nullable or constant-default columns, manual otherwise. */
+    /**
+     * A.6: ADD COLUMN — additive for nullable columns and constant or
+     * transaction-time defaults, destructive otherwise.
+     */
     private static List<PlannedChange> missingColumn(ObjectId id, SchemaObject want,
                                                      SchemaSnapshot desired, String ns) {
         final var parent = id.parent().orElse("");
@@ -268,24 +276,144 @@ public final class PgRender {
                 + PgIdentifiers.quote(routed != null ? routed : parent)
                 + " ADD COLUMN IF NOT EXISTS "
                 + want.attributes().get(PgCatalog.COLUMN_SQL);
-        final var notnull = Boolean.parseBoolean(want.attributes().get(PgCatalog.NOTNULL));
-        if (!notnull) {
-            return List.of(new PlannedChange(0, id, ChangeAction.CREATE,
-                    ChangeSafety.ADDITIVE, List.of(bind(alter, ns)),
-                    Optional.of(want.definition()), "missing nullable column " + id.name(),
-                    false, LOCK_EXCLUSIVE));
-        }
+        // a sequence the column owns has to exist before it and be tied to it after
+        final var owned = ownedSequences(id, desired);
+        final var statements = new ArrayList<String>();
+        owned.forEach(seq -> statements.add(bind(seq, PgCatalog.CREATE_SQL, ns)));
+        statements.add(bind(alter, ns));
+        owned.forEach(seq -> statements.add(bind(seq, PgCatalog.OWNED_SQL, ns)));
         final var defexpr = want.attributes().get(PgCatalog.DEFAULT);
-        if (defexpr != null && PgIdentifiers.isConstantDefault(defexpr)) {
-            return List.of(new PlannedChange(0, id, ChangeAction.CREATE,
-                    ChangeSafety.ADDITIVE, List.of(bind(alter, ns)),
-                    Optional.of(want.definition()),
-                    "missing NOT NULL column " + id.name() + " with a constant default",
-                    false, LOCK_EXCLUSIVE));
+        var safety = ChangeSafety.ADDITIVE;
+        var hazard = LOCK_EXCLUSIVE;
+        final String reason;
+        if (!Boolean.parseBoolean(want.attributes().get(PgCatalog.NOTNULL))) {
+            reason = "missing nullable column " + id.name();
+        } else if (PgIdentifiers.isConstantDefault(defexpr)) {
+            reason = "missing NOT NULL column " + id.name() + " with a constant default";
+        } else if (PgIdentifiers.isTransactionTimeDefault(defexpr)) {
+            reason = "missing NOT NULL column " + id.name() + " with a transaction-time default";
+        } else {
+            // PostgreSQL fills the rows or, with nothing to fill them with, refuses
+            // a table that has any; either way the stored data survives
+            reason = "missing NOT NULL column " + id.name() + " (fills or fails on existing rows)";
+            safety = ChangeSafety.DESTRUCTIVE;
+            hazard = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true);
         }
-        return List.of(new PlannedChange(0, id, ChangeAction.ALTER,
-                ChangeSafety.DESTRUCTIVE, List.of(), Optional.empty(),
-                "missing NOT NULL column " + id.name() + " requires a manual change"));
+        return List.of(new PlannedChange(0, id, ChangeAction.CREATE, safety, statements,
+                Optional.of(want.definition()), reason, false, hazard));
+    }
+
+    /** The desired sequences {@code OWNED BY} this column, by name. */
+    private static List<SchemaObject> ownedSequences(ObjectId column, SchemaSnapshot desired) {
+        final var tail = "." + PgIdentifiers.quote(column.parent().orElse(""))
+                + "." + PgIdentifiers.quote(column.name());
+        return desired.objects().values().stream()
+                .filter(o -> o.id().kind() == ObjectKind.SEQUENCE
+                        && o.attributes().getOrDefault(PgCatalog.OWNED_SQL, "").endsWith(tail))
+                .sorted(Comparator.comparing(SchemaObject::id, ObjectIds.ORDER))
+                .toList();
+    }
+
+    private static final String NOT_VALID = " NOT VALID";
+
+    /** Whether to add the constraint {@code NOT VALID} first (6.4). */
+    private static boolean stageable(ObjectId id, SchemaObject want, SchemaSnapshot desired,
+                                     RenderOptions options) {
+        final var def = want.definition().canonical();
+        return options.stagedConstraints()
+                && (id.kind() == ObjectKind.CHECK || (id.kind() == ObjectKind.FOREIGN_KEY
+                        && !parentPartitioned(id, desired)))
+                && !def.endsWith(NOT_VALID) && !def.endsWith(" NOT ENFORCED");
+    }
+
+    private static String validateSql(ObjectId id, String ns) {
+        return "ALTER TABLE " + PgIdentifiers.quote(ns) + "."
+                + PgIdentifiers.quote(id.parent().orElse(""))
+                + " VALIDATE CONSTRAINT " + PgIdentifiers.quote(id.name());
+    }
+
+    /** {@code ADD CONSTRAINT … NOT VALID}, then {@code VALIDATE CONSTRAINT} after the commit. */
+    private static List<PlannedChange> stagedCreate(ObjectId id, SchemaObject want, String ns,
+                                                    ChangeSafety safety, String reason) {
+        return List.of(
+                new PlannedChange(0, id, ChangeAction.CREATE, safety,
+                        List.of(bind(want, PgCatalog.CREATE_SQL, ns) + NOT_VALID),
+                        Optional.of(new Definition(want.definition().canonical() + NOT_VALID)),
+                        reason, false, id.kind() == ObjectKind.FOREIGN_KEY
+                                ? LOCK_ROW_EXCLUSIVE : LOCK_EXCLUSIVE),
+                new PlannedChange(0, id, ChangeAction.ALTER, safety, List.of(validateSql(id, ns)),
+                        Optional.of(want.definition()), reason + " (validation)",
+                        true, VALIDATES_ONLINE));
+    }
+
+    /** Whether this is the {@code DETACH} half of a partition that keeps its rows. */
+    public static boolean detaches(PlannedChange change) {
+        return change.action() == ChangeAction.DROP
+                && change.target().kind() == ObjectKind.PARTITION
+                && change.statements().stream().anyMatch(s -> s.startsWith("ALTER TABLE "));
+    }
+
+    private static final String PARTKEY_FIELD = ";partkey=";
+
+    /**
+     * A.6: a partition whose bound alone moved is detached and reattached with
+     * its rows; a changed partition key recreates it.
+     */
+    private static List<PlannedChange> driftedPartition(ObjectId id, SchemaObject want,
+                                                        Difference difference, String ns) {
+        final var have = difference.actual().map(Definition::canonical).orElse("");
+        final var canonical = want.definition().canonical();
+        final var split = canonical.lastIndexOf(PARTKEY_FIELD);
+        final var bound = split < 0 ? canonical : canonical.substring(0, split);
+        final var samePartkey = split < 0 ? !have.contains(PARTKEY_FIELD)
+                : have.endsWith(canonical.substring(split));
+        final var reason = "drifted " + id;
+        if (have.equals(canonical) || !samePartkey) {
+            return partitionPair(id, want, reason, bind(want, PgCatalog.DROP_SQL, ns),
+                    bind(want, PgCatalog.CREATE_SQL, ns), LOCK_EXCLUSIVE);
+        }
+        final var alter = "ALTER TABLE " + PgIdentifiers.quote(ns) + "."
+                + PgIdentifiers.quote(id.parent().orElse(""));
+        final var child = PgIdentifiers.quote(ns) + "." + PgIdentifiers.quote(id.name());
+        return partitionPair(id, want, reason + " (bound moved, rows kept)",
+                alter + " DETACH PARTITION " + child,
+                alter + " ATTACH PARTITION " + child + " "
+                        + bind(bound.replaceFirst("^bound=", ""), ns), VALIDATES_EXCLUSIVE);
+    }
+
+    private static List<PlannedChange> partitionPair(ObjectId id, SchemaObject want, String reason,
+                                                     String drop, String create,
+                                                     ChangeHazard createHazard) {
+        return List.of(
+                new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
+                        List.of(drop), Optional.empty(), reason, false, LOCK_EXCLUSIVE),
+                new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
+                        List.of(create), Optional.of(want.definition()), reason,
+                        false, createHazard));
+    }
+
+    /**
+     * Privileges on an object that carries only its built-in defaults: routines
+     * and types start out usable by PUBLIC, which the script may have revoked.
+     */
+    private static List<PlannedChange> missingPrivileges(ObjectId id, SchemaObject want, String ns) {
+        final var reason = "missing privileges on " + id;
+        final var target = bind(want, PgCatalog.GRANT_TARGET, ns);
+        final var plain = !want.attributes().containsKey(PgCatalog.GRANT_COLUMN)
+                && !want.attributes().containsKey(PgCatalog.GRANT_PREFIX);
+        final var changes = privilegesChanges(id, want, builtInGrants(want, target), ns,
+                reason, List.of());
+        if (!changes.isEmpty()) {
+            return changes;
+        }
+        // the defaults are what is wanted, but spelled out: any statement does that
+        final var granted = privilegesChanges(id, want, List.of(), ns, reason, List.of());
+        if (!granted.isEmpty() || !plain) {
+            return granted;
+        }
+        return List.of(new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
+                List.of("REVOKE ALL PRIVILEGES ON " + target + " FROM PUBLIC"),
+                Optional.of(want.definition()), reason));
     }
 
     // ---- DRIFTED ----------------------------------------------------------
@@ -312,7 +440,7 @@ public final class PgRender {
     }
 
     private static final Pattern ADD_VALUE = Pattern.compile(
-            "ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')", Pattern.DOTALL);
+            "ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')(?: BEFORE '(?:[^']|'')*')?", Pattern.DOTALL);
 
     /**
      * Whether {@code change} appends an enum label whose literal another
@@ -336,8 +464,8 @@ public final class PgRender {
     }
 
     /**
-     * A.6: an enum's labels append in place — a pure in-order suffix
-     * addition renders one {@code ALTER TYPE ... ADD VALUE} per new label
+     * A.6: an enum gains labels in place — when the existing ones keep their
+     * order, each new label renders one {@code ALTER TYPE ... ADD VALUE}
      * ({@code ADDITIVE}); a removed or reordered label cannot be altered
      * in place and stays a manual change ({@code DESTRUCTIVE}).
      */
@@ -345,15 +473,22 @@ public final class PgRender {
                                                    Difference difference, String ns) {
         final var have = enumLabels(difference.actual().map(d -> d.canonical()).orElse(""));
         final var wantLabels = enumLabels(want.definition().canonical());
-        if (wantLabels.size() > have.size() && have.equals(wantLabels.subList(0, have.size()))) {
+        if (wantLabels.size() > have.size()
+                && have.equals(wantLabels.stream().filter(have::contains).toList())) {
             final var qName = TOKEN + "." + PgIdentifiers.quote(id.name());
-            final var statements = wantLabels.subList(have.size(), wantLabels.size()).stream()
-                    .map(l -> "ALTER TYPE " + qName + " ADD VALUE " + literal(l))
-                    .map(s -> bind(s, ns))
-                    .toList();
+            final var statements = new ArrayList<String>();
+            for (var i = 0; i < wantLabels.size(); i++) {
+                final var label = wantLabels.get(i);
+                if (!have.contains(label)) {
+                    final var before = wantLabels.stream().skip(i).filter(have::contains)
+                            .findFirst().map(next -> " BEFORE " + literal(next)).orElse("");
+                    statements.add(bind("ALTER TYPE " + qName + " ADD VALUE "
+                            + literal(label) + before, ns));
+                }
+            }
             return List.of(new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.ADDITIVE,
                     statements, Optional.of(want.definition()),
-                    "drifted " + id + " (labels appended in order)"));
+                    "drifted " + id + " (labels added)"));
         }
         return List.of(new PlannedChange(0, id, ChangeAction.ALTER,
                 ChangeSafety.DESTRUCTIVE, List.of(), Optional.empty(),
@@ -516,19 +651,12 @@ public final class PgRender {
             case INDEX -> indexRecreate(id, want, desired, ns, "drifted " + id,
                     options);
             case PRIMARY_KEY, UNIQUE, FOREIGN_KEY, CHECK, EXCLUSION ->
-                    constraintRecreate(id, want, ns, "drifted " + id);
+                    driftedConstraint(id, want, difference, desired, ns, options);
             case VIEW, TRIGGER, POLICY, STATISTICS, RULE, COLLATION, CONVERSION,
                     PUBLICATION, CAST, TRANSFORM ->
                     recreate(id, want, ns, "drifted " + id);
             // a bound change re-homes rows — DESTRUCTIVE, not REBUILD
-            case PARTITION -> List.of(
-                    new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
-                            List.of(bind(want, PgCatalog.DROP_SQL, ns)),
-                            Optional.empty(), "drifted " + id, false, LOCK_EXCLUSIVE),
-                    new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
-                            List.of(bind(want, PgCatalog.CREATE_SQL, ns)),
-                            Optional.of(want.definition()), "drifted " + id,
-                            false, LOCK_EXCLUSIVE));
+            case PARTITION -> driftedPartition(id, want, difference, ns);
             // no local data — a server/options change is a plain drop+create
             case FOREIGN_TABLE -> List.of(
                     new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.REBUILD,
@@ -558,7 +686,8 @@ public final class PgRender {
             case PRIVILEGES, DEFAULT_PRIVILEGES -> privilegesChanges(id, want,
                     difference.actual().map(d -> aclTokens(d.canonical()))
                             .orElse(List.of()),
-                    ns, "drifted privileges on " + id);
+                    ns, "drifted privileges on " + id,
+                    columnGrantsBeside(id, desired, RenderOptions.DEFAULT));
             case SEQUENCE -> {
                 final var statements = new ArrayList<String>();
                 final var seqOptions = want.attributes().get(PgCatalog.OPTIONS_SQL);
@@ -585,6 +714,12 @@ public final class PgRender {
             case ROUTINE -> {
                 final var haveDef = difference.actual()
                         .map(d -> d.canonical()).orElse("");
+                if (haveDef.equals(want.definition().canonical())) {
+                    yield recreate(id, want, ns, "drifted " + id); // rebuilt for a dependency
+                }
+                if (!replaceableArguments(haveDef, want.definition().canonical())) {
+                    yield recreate(id, want, ns, "drifted " + id + " (parameters changed)");
+                }
                 final var wantProcedure = "p".equals(
                         want.attributes().getOrDefault(PgCatalog.PROKIND, "f"));
                 final var haveProcedure = haveDef.startsWith(
@@ -620,6 +755,24 @@ public final class PgRender {
     }
 
     /**
+     * What the core must recreate around a column's type change: PostgreSQL
+     * refuses it while one of these uses the column. A generated column cannot
+     * be recreated, so it makes the change a manual one.
+     */
+    private static final Set<ObjectKind> TYPE_CHANGE_BLOCKERS = Set.of(
+            ObjectKind.VIEW, ObjectKind.MATERIALIZED_VIEW, ObjectKind.RULE,
+            ObjectKind.POLICY, ObjectKind.TRIGGER, ObjectKind.COLUMN);
+
+    private static final Pattern TYPE_CHANGE = Pattern.compile(
+            "^ALTER TABLE \\S.* ALTER COLUMN \"(?:[^\"]|\"\")*\" TYPE ");
+
+    public static boolean mustRebuildAround(PlannedChange change, ObjectId dependent) {
+        return change.target().kind() == ObjectKind.COLUMN
+                && TYPE_CHANGE_BLOCKERS.contains(dependent.kind())
+                && change.statements().stream().anyMatch(s -> TYPE_CHANGE.matcher(s).find());
+    }
+
+    /**
      * The GRANT/REVOKE statement list converging a PRIVILEGES object's acl
      * token set onto the desired one ({@code grantee:PRIVILEGE[*]}, A.5).
      * Implicit owner rights ({@code <owner>} grantees) are skipped — they
@@ -627,17 +780,30 @@ public final class PgRender {
      * renders {@code REVOKE GRANT OPTION FOR} so the base privilege stays.
      */
     private static List<PlannedChange> privilegesChanges(ObjectId id, SchemaObject want,
-            List<String> actual, String ns, String reason) {
-        final var target = bind(want, PgCatalog.GRANT_TARGET, ns);
+            List<String> actual, String ns, String reason, List<SchemaObject> columnGrants) {
+        final var stmts = privilegeStatements(want, aclTokens(want.definition().canonical()),
+                actual, ns, columnGrants);
+        return stmts.isEmpty() ? List.of() : List.of(new PlannedChange(0, id,
+                ChangeAction.ALTER, ChangeSafety.REBUILD, stmts,
+                Optional.of(want.definition()), reason));
+    }
+
+    /**
+     * The statements taking the object's grants from {@code actual} to
+     * {@code desired}. Revoking a table privilege also revokes it on every
+     * column, so the {@code columnGrants} that hold it are granted again.
+     */
+    private static List<String> privilegeStatements(SchemaObject object, List<String> desired,
+            List<String> actual, String ns, List<SchemaObject> columnGrants) {
+        final var target = bind(object, PgCatalog.GRANT_TARGET, ns);
         // a column-level grant parenthesizes its column after the privilege
         // word: GRANT SELECT ("c") ON TABLE t — absent on object-level grants
-        final var column = want.attributes().get(PgCatalog.GRANT_COLUMN);
+        final var column = object.attributes().get(PgCatalog.GRANT_COLUMN);
         final var colClause = column == null ? "" : " (" + bind(column, ns) + ")";
         // a scoped default-privileges object prefixes every statement with
         // ALTER DEFAULT PRIVILEGES FOR ROLE "r" IN SCHEMA "ns"
-        final var prefix = want.attributes().get(PgCatalog.GRANT_PREFIX);
+        final var prefix = object.attributes().get(PgCatalog.GRANT_PREFIX);
         final var pfx = prefix == null ? "" : bind(prefix, ns) + " ";
-        final var desired = aclTokens(want.definition().canonical());
         final var stmts = new ArrayList<String>();
         for (final var tok : desired) {
             final var g = grantee(tok);
@@ -675,11 +841,44 @@ public final class PgRender {
             }
             // else: held bare, wanted grantable — the GRANT above upgrades it
         }
-        if (stmts.isEmpty()) {
+        for (final var grant : columnGrants) {
+            final var lost = aclTokens(grant.definition().canonical()).stream()
+                    .filter(tok -> actual.stream().anyMatch(t -> !desired.contains(t)
+                            && tokenSansOption(t).equals(tokenSansOption(tok))))
+                    .toList();
+            stmts.addAll(privilegeStatements(grant, lost, List.of(), ns, List.of()));
+        }
+        return stmts;
+    }
+
+    /** The column grants beside a relation's own grant, other than those being pruned. */
+    private static List<SchemaObject> columnGrantsBeside(ObjectId id, SchemaSnapshot snapshot,
+                                                         RenderOptions options) {
+        final var object = snapshot.objects().get(id);
+        if (object == null || object.attributes().containsKey(PgCatalog.GRANT_COLUMN)) {
             return List.of();
         }
-        return List.of(new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
-                List.copyOf(stmts), Optional.of(want.definition()), reason));
+        return snapshot.objects().values().stream()
+                .filter(o -> o.id().kind() == ObjectKind.PRIVILEGES
+                        && !options.approvedDrops().contains(o.id())
+                        && o.attributes().containsKey(PgCatalog.GRANT_COLUMN)
+                        && Objects.equals(o.attributes().get(PgCatalog.GRANT_TARGET),
+                                object.attributes().get(PgCatalog.GRANT_TARGET)))
+                .sorted(Comparator.comparing(SchemaObject::id, ObjectIds.ORDER))
+                .toList();
+    }
+
+    /** The grants an object has before any {@code GRANT} or {@code REVOKE} (A.5). */
+    private static List<String> builtInGrants(SchemaObject object, String target) {
+        if (object.attributes().containsKey(PgCatalog.GRANT_COLUMN)
+                || object.attributes().containsKey(PgCatalog.GRANT_PREFIX)) {
+            return List.of();
+        }
+        return switch (target.split(" ", 2)[0]) {
+            case "FUNCTION", "PROCEDURE", "ROUTINE" -> List.of("PUBLIC:EXECUTE");
+            case "TYPE", "DOMAIN" -> List.of("PUBLIC:USAGE");
+            default -> List.of();
+        };
     }
 
     /** The {@code grantee:PRIVILEGE[*]} token list of a {@code privileges=} canonical. */
@@ -992,6 +1191,26 @@ public final class PgRender {
 
     /** Constraint recreate: DROP CONSTRAINT is ACCESS EXCLUSIVE; the CREATE
      *  half carries the constraint kind's own lock/validation hazard. */
+    private static List<PlannedChange> driftedConstraint(ObjectId id, SchemaObject want,
+            Difference difference, SchemaSnapshot desired, String ns, RenderOptions options) {
+        final var reason = "drifted " + id;
+        final var unvalidated = want.definition().canonical() + NOT_VALID;
+        if (difference.actual().filter(d -> d.canonical().equals(unvalidated)).isPresent()) {
+            return List.of(new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
+                    List.of(validateSql(id, ns)), Optional.of(want.definition()),
+                    reason + " (not validated yet)", options.stagedConstraints(),
+                    VALIDATES_ONLINE));
+        }
+        final var recreated = constraintRecreate(id, want, ns, reason);
+        if (!stageable(id, want, desired, options)) {
+            return recreated;
+        }
+        final var out = new ArrayList<PlannedChange>();
+        out.add(recreated.get(0));
+        out.addAll(stagedCreate(id, want, ns, ChangeSafety.REBUILD, reason));
+        return out;
+    }
+
     private static List<PlannedChange> constraintRecreate(ObjectId id, SchemaObject want,
                                                           String ns, String reason) {
         final var createHazard = id.kind() == ObjectKind.FOREIGN_KEY
@@ -1035,6 +1254,23 @@ public final class PgRender {
         return sql.replace(TOKEN, PgIdentifiers.quote(ns));
     }
 
+    /**
+     * Whether {@code CREATE OR REPLACE} accepts the change in the argument
+     * list: it may name an unnamed parameter and add or change defaults,
+     * nothing else.
+     */
+    private static boolean replaceableArguments(String have, String want) {
+        final var before = PgSql.argumentList(have);
+        final var after = PgSql.argumentList(want);
+        return before.size() == after.size() && IntStream.range(0, before.size()).allMatch(i -> {
+            final var b = before.get(i).split(" DEFAULT ", 2);
+            final var a = after.get(i).split(" DEFAULT ", 2);
+            final var was = b[0].strip();
+            final var is = a[0].strip();
+            return (is.equals(was) || is.endsWith(" " + was)) && (a.length > 1 || b.length == 1);
+        });
+    }
+
     /** Extracts the {@code RETURNS <type>} clause from a normalised function definition. */
     private static String returnTypeOf(String functionDef) {
         final var matcher = Pattern
@@ -1075,10 +1311,12 @@ public final class PgRender {
                 // name — the old one no longer exists once the rename ran
                 final var parent = options.renamedParents()
                         .getOrDefault(id.parent().orElse(""), id.parent().orElse(""));
-                final var routed = partitionParent(parent, actual);
+                if (partitionParent(parent, actual) != null) {
+                    return List.of(); // goes with the partitioned table's column
+                }
                 return List.of(new PlannedChange(0, id, ChangeAction.DROP, safety,
                         List.of(bind("ALTER TABLE " + TOKEN + "."
-                                + PgIdentifiers.quote(routed != null ? routed : parent)
+                                + PgIdentifiers.quote(parent)
                                 + " DROP COLUMN " + PgIdentifiers.quote(id.name()), ns)),
                         Optional.empty(), reason, false, LOCK_EXCLUSIVE));
             }
@@ -1116,18 +1354,10 @@ public final class PgRender {
                         Optional.empty(), reason));
             }
             case PRIVILEGES, DEFAULT_PRIVILEGES -> {
-                final var target = bind(have, PgCatalog.GRANT_TARGET, ns);
-                final var prefix = have.attributes().get(PgCatalog.GRANT_PREFIX);
-                final var pfx = prefix == null ? "" : bind(prefix, ns) + " ";
-                final var stmts = new ArrayList<String>();
-                for (final var tok : aclTokens(have.definition().canonical())) {
-                    final var g = grantee(tok);
-                    if (g.equals("<owner>")) {
-                        continue;
-                    }
-                    stmts.add(pfx + "REVOKE ALL PRIVILEGES ON " + target
-                            + " FROM " + granteeSql(g));
-                }
+                final var stmts = privilegeStatements(have,
+                        builtInGrants(have, bind(have, PgCatalog.GRANT_TARGET, ns)),
+                        aclTokens(have.definition().canonical()), ns,
+                        columnGrantsBeside(id, actual, options));
                 if (stmts.isEmpty()) {
                     return List.of();
                 }
@@ -1219,7 +1449,7 @@ public final class PgRender {
                     false, LOCK_EXCLUSIVE);
         }
         return new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.REBUILD,
-                List.of(drop.replaceFirst("^DROP\\s+INDEX\\s", "DROP INDEX CONCURRENTLY ")),
+                List.of(drop.replaceFirst("^DROP\\s+INDEX\\s", "DROP INDEX CONCURRENTLY IF EXISTS ")),
                 Optional.empty(), reason, true, INDEX_CONCURRENT);
     }
 
@@ -1247,7 +1477,8 @@ public final class PgRender {
         final var qFrom = TOKEN + "." + PgIdentifiers.quote(from.name());
         final var qNew = PgIdentifiers.quote(to.name());
         final var qParent = from.parent().isEmpty() ? null
-                : TOKEN + "." + PgIdentifiers.quote(from.parent().orElseThrow());
+                : TOKEN + "." + PgIdentifiers.quote(
+                        to.parent().or(from::parent).orElseThrow()); // renamed first
         switch (from.kind()) {
             case TABLE, PARTITION -> {
                 return "ALTER TABLE " + qFrom + " RENAME TO " + qNew;
@@ -1349,6 +1580,10 @@ public final class PgRender {
     // ---- SPI helpers -------------------------------------------------------
 
     public static Set<ObjectId> coveredChildren(Difference created, SchemaSnapshot desired) {
+        if (created.id().kind() == ObjectKind.COLUMN) {
+            return ownedSequences(created.id(), desired).stream().map(SchemaObject::id)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+        }
         if (created.id().kind() != ObjectKind.TABLE
                 && created.id().kind() != ObjectKind.PARTITION
                 && created.id().kind() != ObjectKind.FOREIGN_TABLE) {

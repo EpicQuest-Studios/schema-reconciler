@@ -100,6 +100,9 @@ public final class MultiNamespaceReconciler {
         private ReconcileListener listener = ReconcileListener.NONE;
         private Predicate<ObjectId> objectFilter = id -> true;
         private boolean concurrentIndexes;
+        private Duration ddlLockTimeout;
+        private Integer ddlLockRetries;
+        private boolean stagedConstraints;
         private final List<BiPredicate<String, String>> externalPartitionMatchers = new ArrayList<>();
         private Predicate<ObjectId> pruneFilter = id -> true;
         private HookStore hookStore;
@@ -146,6 +149,33 @@ public final class MultiNamespaceReconciler {
 
         public Builder filter(Predicate<ObjectId> include) {
             this.objectFilter = Objects.requireNonNull(include, "include");
+            return this;
+        }
+
+        /**
+         * Bounds how long an applied statement may wait for a lock, so a blocked
+         * change does not make every later query on its table queue behind it. On
+         * a timeout the run rolls back, waits and starts again, up to
+         * {@link #ddlLockRetries} times (spec 5.1). Unset by default.
+         */
+        public Builder ddlLockTimeout(Duration timeout) {
+            this.ddlLockTimeout = Objects.requireNonNull(timeout, "timeout");
+            return this;
+        }
+
+        /** How often a run restarts after {@link #ddlLockTimeout}. Default 3. */
+        public Builder ddlLockRetries(int retries) {
+            this.ddlLockRetries = retries;
+            return this;
+        }
+
+        /**
+         * Adds constraints to existing tables without checking the stored rows,
+         * commits, then validates them under a weaker lock, where the dialect
+         * supports it (spec 6.4). Default {@code false}.
+         */
+        public Builder stagedConstraints(boolean enabled) {
+            this.stagedConstraints = enabled;
             return this;
         }
 
@@ -268,6 +298,7 @@ public final class MultiNamespaceReconciler {
                         .listener(listener)
                         .filter(objectFilter)
                         .concurrentIndexes(concurrentIndexes)
+                        .stagedConstraints(stagedConstraints)
                         .pruneFilter(pruneFilter);
                 for (final var matcher : externalPartitionMatchers) {
                     b.externalPartitions(matcher);
@@ -283,6 +314,12 @@ public final class MultiNamespaceReconciler {
                 }
                 if (statementTimeout != null) {
                     b.statementTimeout(statementTimeout);
+                }
+                if (ddlLockTimeout != null) {
+                    b.ddlLockTimeout(ddlLockTimeout);
+                }
+                if (ddlLockRetries != null) {
+                    b.ddlLockRetries(ddlLockRetries);
                 }
                 if (reg.desiredState() != null) {
                     b.desiredState(reg.desiredState());

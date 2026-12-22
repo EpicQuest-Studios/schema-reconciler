@@ -105,6 +105,9 @@ export class MultiNamespaceBuilder {
     private listener_: ReconcileListener = {};
     private objectFilter_: (id: ObjectId) => boolean = () => true;
     private concurrentIndexes_ = false;
+    private ddlLockTimeout_: Duration | undefined;
+    private ddlLockRetries_: number | undefined;
+    private stagedConstraints_ = false;
     private externalPartitionMatchers_: ExternalPartitionMatcher[] = [];
     private pruneFilter_: (id: ObjectId) => boolean = () => true;
     private hookStore_: HookStore | undefined;
@@ -176,6 +179,36 @@ export class MultiNamespaceBuilder {
 
     concurrentIndexes(enabled: boolean): this {
         this.concurrentIndexes_ = enabled;
+        return this;
+    }
+
+    /**
+     * Bounds how long an applied statement may wait for a lock, so a blocked
+     * change does not make every later query on its table queue behind it. On a
+     * timeout the run rolls back, waits and starts again, up to
+     * {@link ddlLockRetries} times (spec 5.1). Unset by default.
+     */
+    ddlLockTimeout(timeout: Duration): this {
+        if (timeout == null) {
+            throw new TypeError("timeout is required");
+        }
+        this.ddlLockTimeout_ = timeout;
+        return this;
+    }
+
+    /** How often a run restarts after {@link ddlLockTimeout}. Default 3. */
+    ddlLockRetries(retries: number): this {
+        this.ddlLockRetries_ = retries;
+        return this;
+    }
+
+    /**
+     * Adds constraints to existing tables without checking the stored rows,
+     * commits, then validates them under a weaker lock, where the dialect
+     * supports it (spec 6.4). Default `false`.
+     */
+    stagedConstraints(enabled: boolean): this {
+        this.stagedConstraints_ = enabled;
         return this;
     }
 
@@ -275,6 +308,7 @@ export class MultiNamespaceBuilder {
                     .listener(this.listener_)
                     .filter(this.objectFilter_)
                     .concurrentIndexes(this.concurrentIndexes_)
+                    .stagedConstraints(this.stagedConstraints_)
                     .pruneFilter(this.pruneFilter_);
             for (const matcher of this.externalPartitionMatchers_) {
                 b.externalPartitions(matcher);
@@ -290,6 +324,12 @@ export class MultiNamespaceBuilder {
             }
             if (this.statementTimeout_ !== undefined) {
                 b.statementTimeout(this.statementTimeout_);
+            }
+            if (this.ddlLockTimeout_ !== undefined) {
+                b.ddlLockTimeout(this.ddlLockTimeout_);
+            }
+            if (this.ddlLockRetries_ !== undefined) {
+                b.ddlLockRetries(this.ddlLockRetries_);
             }
             if (reg.desiredState !== undefined) {
                 b.desiredState(reg.desiredState);

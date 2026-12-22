@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApplyException } from "../src/ApplyException.ts";
+import { ConfigurationException } from "../src/ConfigurationException.ts";
 import { Decision } from "../src/Decision.ts";
 import { DesiredState } from "../src/DesiredState.ts";
+import { Duration } from "../src/Duration.ts";
 import { IllegalArgumentError } from "../src/IllegalArgumentError.ts";
 import { PlanningException } from "../src/PlanningException.ts";
+import { PolicyViolationException } from "../src/PolicyViolationException.ts";
 import { ReconcileOutcome } from "../src/ReconcileOutcome.ts";
 import { ReconcilePolicy } from "../src/ReconcilePolicy.ts";
 import { SchemaReconciler } from "../src/SchemaReconciler.ts";
@@ -15,6 +19,7 @@ import { ObjectId } from "../src/model/ObjectId.ts";
 import { ObjectKind } from "../src/model/ObjectKind.ts";
 import { PlannedChange } from "../src/model/PlannedChange.ts";
 import { ReconcilePlan } from "../src/model/ReconcilePlan.ts";
+import type { Dialect } from "../src/spi/Dialect.ts";
 import { FakeDb } from "./fake/FakeDb.ts";
 import { FakeDialect } from "./fake/FakeDialect.ts";
 
@@ -410,4 +415,170 @@ test("hooksRunInDeterministicOrderButNeverDuringPlanning", async () => {
             .hook({ id: "x", phase: "PRE_APPLY", run: () => {} })
             .hook({ id: "x", phase: "POST_APPLY", run: () => {} })
             .build(), /duplicate/);
+});
+
+// ---- destructive approvals (3.3) ---------------------------------------
+
+test("destructiveApprovalsPickTheMostSpecificDecision", () => {
+    const id = new ObjectId(ObjectKind.COLUMN, "c", "t");
+    const other = new ObjectId(ObjectKind.COLUMN, "d", "t");
+    const policy = ReconcilePolicy.defaults()
+            .withDestructiveCategory("column", Decision.REPORT)
+            .withDestructiveCategory("column:alter", Decision.APPLY)
+            .withDestructiveObject(other, Decision.FAIL);
+    assert.equal(policy.destructiveDecision(id, "alter"), Decision.APPLY);
+    assert.equal(policy.destructiveDecision(id, "drop"), Decision.REPORT);
+    assert.equal(policy.destructiveDecision(other, "alter"), Decision.FAIL);
+    assert.equal(policy.destructiveDecision(
+            new ObjectId(ObjectKind.TABLE, "t"), "drop"), Decision.FAIL);
+    // later edits keep the approvals
+    assert.equal(policy.withPrune(true).withRebuild(Decision.REPORT)
+            .destructiveDecision(id, "alter"), Decision.APPLY);
+});
+
+test("destructiveCategoryRejectsUnknownNames", () => {
+    for (const bad of ["colum", "COLUMN", "column:remove", "column:", ":drop", "other", ""]) {
+        assert.throws(() => ReconcilePolicy.defaults()
+                .withDestructiveCategory(bad, Decision.FAIL), IllegalArgumentError, bad);
+    }
+    ReconcilePolicy.defaults().withDestructiveCategory("materialized_view:recreate", Decision.APPLY);
+});
+
+test("anApprovedTableDropLeavesOtherDropsRefused", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TABLE a DEF a; CREATE TABLE b DEF b; CREATE TABLE keep DEF k");
+    const policy = ReconcilePolicy.defaults().withPrune(true)
+            .withDestructiveObject(new ObjectId(ObjectKind.TABLE, "a"), Decision.APPLY);
+    const e = await rejected(reconciler(db, dialect, "CREATE TABLE keep DEF k", policy)
+            .build().reconcile());
+    assert.ok(e instanceof PolicyViolationException);
+    const report = await reconciler(db, dialect, "CREATE TABLE keep DEF k",
+            policy.withDestructive(Decision.REPORT)).build().reconcile();
+    assert.deepEqual(report.applied.map(c => c.target.name), ["a"]);
+    assert.deepEqual(report.reported.map(c => c.target.name), ["b"]);
+});
+
+test("aDestructiveRecreateIsApprovedAsRecreateInBothHalves", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TABLE t DEF old");
+    for (const half of ["table:drop", "table:create", "table:alter"]) {
+        assert.ok(await rejected(reconciler(db, dialect, "CREATE TABLE t DEF new",
+                ReconcilePolicy.defaults().withDestructiveCategory(half, Decision.APPLY))
+                .build().reconcile()) instanceof PolicyViolationException, half);
+    }
+    const report = await reconciler(db, dialect, "CREATE TABLE t DEF new",
+            ReconcilePolicy.defaults().withDestructiveCategory("table:recreate", Decision.APPLY))
+            .build().reconcile();
+    assert.equal(report.applied.length, 2);
+});
+
+// an approval never turns a manual change into an executable one
+test("anApprovedManualChangeStillFails", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TABLE t; CREATE COLUMN t.c REQUIRES TABLE:t DEF old");
+    assert.ok(await rejected(reconciler(db, dialect,
+            "CREATE TABLE t; CREATE COLUMN t.c REQUIRES TABLE:t DEF new",
+            ReconcilePolicy.defaults().withDestructiveObject(
+                    new ObjectId(ObjectKind.COLUMN, "c", "t"), Decision.APPLY))
+            .build().reconcile()) instanceof PolicyViolationException);
+});
+
+// ---- DDL lock timeout (5.1) ---------------------------------------------
+
+class LockedOut extends Error {}
+
+/** A dialect whose applied statements hit a lock timeout `failures` times. */
+class BusyDialect extends FakeDialect {
+    failures: number;
+    timeouts = 0;
+    constructor(db: FakeDb, failures: number) {
+        super(db);
+        this.failures = failures;
+    }
+    async ddlLockTimeout(): Promise<void> {
+        this.timeouts++;
+    }
+    isLockTimeout(error: unknown): boolean {
+        return error instanceof LockedOut;
+    }
+    async validateChange(): Promise<void> {
+        if (this.failures > 0) {
+            this.failures--;
+            throw new LockedOut("canceling statement due to lock timeout");
+        }
+    }
+}
+
+test("aLockTimeoutRollsBackAndRunsAgain", async () => {
+    const db = new FakeDb();
+    const dialect = new BusyDialect(db, 2);
+    const report = await reconciler(db, dialect, "CREATE TABLE t DEF x")
+            .ddlLockTimeout(Duration.ofMillis(5)).ddlLockRetries(2).build().reconcile();
+    assert.equal(report.outcome, ReconcileOutcome.RECONCILED);
+    assert.equal(dialect.timeouts, 3);
+    assert.ok(!db.lockHeld(NS));
+});
+
+test("aLockTimeoutFailsOnceRetriesAreUsedUp", async () => {
+    const db = new FakeDb();
+    const dialect = new BusyDialect(db, 2);
+    const e = await rejected(reconciler(db, dialect, "CREATE TABLE t DEF x")
+            .ddlLockTimeout(Duration.ofMillis(5)).ddlLockRetries(1).build().reconcile());
+    assert.ok(e instanceof ApplyException);
+    assert.equal(dialect.timeouts, 2);
+    assert.equal(db.objectsIn(NS).size, 0);
+});
+
+test("applyRetriesALockTimeoutWithTheSamePlan", async () => {
+    const db = new FakeDb();
+    const dialect = new BusyDialect(db, 1);
+    const r = reconciler(db, dialect, "CREATE TABLE t DEF x")
+            .ddlLockTimeout(Duration.ofMillis(5)).ddlLockRetries(1).build();
+    assert.equal((await r.apply(await r.plan())).outcome, ReconcileOutcome.RECONCILED);
+});
+
+test("otherFailuresAreNotRetried", async () => {
+    const db = new FakeDb();
+    const dialect = new BusyDialect(db, 0);
+    let calls = 0;
+    dialect.validateChange = async () => {
+        calls++;
+        throw new Error("boom");
+    };
+    await rejected(reconciler(db, dialect, "CREATE TABLE t DEF x")
+            .ddlLockTimeout(Duration.ofMillis(5)).ddlLockRetries(3).build().reconcile());
+    assert.equal(calls, 1);
+});
+
+test("nothingIsRetriedAfterAPartialCommit", async () => {
+    const db = new FakeDb();
+    const dialect = new BusyDialect(db, 0);
+    const seen: string[] = [];
+    dialect.validateChange = async (...args: unknown[]) => {
+        const change = args[1] as PlannedChange;
+        seen.push(change.target.name);
+        if (change.target.name === "b") {
+            throw new LockedOut("lock timeout");
+        }
+    };
+    (dialect as Dialect).commitsFirst = change => change.target.name === "a";
+    const e = await rejected(reconciler(db, dialect, "CREATE TABLE a DEF x; CREATE TABLE b DEF x")
+            .ddlLockTimeout(Duration.ofMillis(5)).ddlLockRetries(3).build().reconcile());
+    assert.ok(e instanceof ApplyException);
+    assert.deepEqual(seen, ["a", "b"]);
+});
+
+test("ddlLockSettingsAreValidated", async () => {
+    const { db, dialect } = fixture();
+    const script = "CREATE TABLE t DEF x";
+    assert.throws(() => reconciler(db, dialect, script)
+            .ddlLockTimeout(Duration.ZERO).build(), ConfigurationException);
+    assert.throws(() => reconciler(db, dialect, script)
+            .ddlLockTimeout(Duration.ofMillis(5)).ddlLockRetries(-1).build(), ConfigurationException);
+    assert.throws(() => reconciler(db, dialect, script)
+            .ddlLockRetries(1).build(), ConfigurationException);
+    // the plain fake cannot bound lock waits
+    assert.ok(await rejected(reconciler(db, dialect, script)
+            .ddlLockTimeout(Duration.ofMillis(5)).build().reconcile())
+            instanceof ConfigurationException);
 });

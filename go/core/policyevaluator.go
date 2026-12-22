@@ -2,6 +2,8 @@ package reconciler
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/spi"
@@ -19,11 +21,21 @@ type evaluation struct {
 // order: fail check, recreate pairing, then prerequisite closure to a fixed
 // point.
 func evaluatePolicy(d spi.Dialect, policy ReconcilePolicy, plan *model.ReconcilePlan,
-	actual, desired model.SchemaSnapshot) (*evaluation, error) {
+	actual, desired model.SchemaSnapshot, covered coverage) (*evaluation, error) {
+	byTarget := map[model.ObjectId][]int{}
+	for i, c := range plan.Changes {
+		byTarget[c.Target] = append(byTarget[c.Target], i)
+	}
 	decisions := make([]Decision, len(plan.Changes))
 	fail := false
 	for i, change := range plan.Changes {
-		decision := policy.DecisionFor(change.Safety)
+		decision := decisionFor(d, policy, plan.Changes, change, byTarget[change.Target])
+		// a compound change that also drops columns needs their approval too
+		for id, expected := range covered[change.Target] {
+			if id.Kind == model.KindColumn && expected == nil && id != change.Target {
+				decision = stricter(decision, policy.DestructiveDecision(id, DestructiveDrop))
+			}
+		}
 		if change.IsManual() && decision == DecisionApply {
 			decision = DecisionFail
 		}
@@ -46,10 +58,6 @@ func evaluatePolicy(d spi.Dialect, policy ReconcilePolicy, plan *model.Reconcile
 			plan.TargetNamespace), plan)
 	}
 
-	byTarget := map[model.ObjectId][]int{}
-	for i, c := range plan.Changes {
-		byTarget[c.Target] = append(byTarget[c.Target], i)
-	}
 	blocked := model.NewObjectSet()
 	for i, decision := range decisions {
 		if decision != DecisionApply {
@@ -63,15 +71,26 @@ func evaluatePolicy(d spi.Dialect, policy ReconcilePolicy, plan *model.Reconcile
 	}
 
 	demotedBy := map[int]model.ObjectId{}
-	desiredDeps := prerequisitesOf(d, desired)
+	actualDeps := prerequisitesOf(d, actual)
+	actualDependents := reverseDeps(actualDeps)
+	desiredDeps := withPreserved(plan.Changes, prerequisitesOf(d, desired), actualDeps)
 	for changed := true; changed; {
 		changed = false
 		for i, change := range plan.Changes {
 			if decisions[i] != DecisionApply {
 				continue
 			}
-			blocker, blocked_ := blockedPrerequisite(change.Target, desiredDeps, blocked)
-			if !blocked_ {
+			// a standalone drop has no prerequisites left to wait for
+			drop := change.Action == model.ChangeDrop
+			var blocker model.ObjectId
+			found := false
+			if !drop || contains(desired, change.Target) {
+				blocker, found = blockedPrerequisite(change.Target, desiredDeps, blocked)
+			}
+			if !found {
+				blocker, found = blockedUser(d, change, actualDependents, blocked)
+			}
+			if !found {
 				continue
 			}
 			halves, ok := byTarget[change.Target]
@@ -91,6 +110,66 @@ func evaluatePolicy(d spi.Dialect, policy ReconcilePolicy, plan *model.Reconcile
 		}
 	}
 	return &evaluation{decisions: decisions, demotedBy: demotedBy}, nil
+}
+
+// blockedUser finds a blocked dependent the change needs out of the way: a drop
+// needs every change that ends a use of its target, and an alteration those of
+// the dependents that are rebuilt around it.
+func blockedUser(d spi.Dialect, change model.PlannedChange,
+	dependents map[model.ObjectId]model.ObjectSet, blocked model.ObjectSet) (model.ObjectId, bool) {
+	for _, id := range edgesOf(dependents, change.Target).Sorted() {
+		if !blocked.Has(id) {
+			continue
+		}
+		if change.Action == model.ChangeDrop {
+			if !spi.KeepsObject(d, change) {
+				return id, true
+			}
+		} else if spi.MustRebuildAround(d, change, id) {
+			return id, true
+		}
+	}
+	return model.ObjectId{}, false
+}
+
+// stricter returns the stricter of two decisions: FAIL, then REPORT.
+func stricter(a, b Decision) Decision {
+	rank := func(d Decision) int {
+		return slices.Index([]Decision{DecisionApply, DecisionReport, DecisionFail}, d)
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}
+
+// decisionFor: a DESTRUCTIVE change answers to the object it really affects —
+// both halves of a recreate share one action, a pair that keeps the object
+// alters it, and a compound change is approved through its owner. siblings
+// are the plan indexes of the changes with the same target.
+func decisionFor(d spi.Dialect, policy ReconcilePolicy, changes []model.PlannedChange,
+	change model.PlannedChange, siblings []int) Decision {
+	if change.Safety != model.SafetyDestructive {
+		return policy.DecisionFor(change.Safety)
+	}
+	dropped, created, kept := false, false, false
+	for _, i := range siblings {
+		switch changes[i].Action {
+		case model.ChangeDrop:
+			dropped = true
+			kept = kept || spi.KeepsObject(d, changes[i])
+		case model.ChangeCreate:
+			created = true
+		}
+	}
+	target := spi.ApprovalTarget(d, change)
+	action := DestructiveAction(strings.ToLower(change.Action.String()))
+	if target != change.Target || kept {
+		action = DestructiveAlter
+	} else if change.Action != model.ChangeAlter && dropped && created {
+		action = DestructiveRecreate
+	}
+	return policy.DestructiveDecision(target, action)
 }
 
 func equalInActual(difference model.Difference, actual model.SchemaSnapshot) bool {

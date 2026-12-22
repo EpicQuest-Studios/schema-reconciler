@@ -37,6 +37,25 @@ func prerequisitesOf(d spi.Dialect, snapshot model.SchemaSnapshot) map[model.Obj
 	return out
 }
 
+// withPreserved adds to the desired prerequisites the actual ones of every
+// annotation the plan preserves (5.8.2): those objects are not in the desired
+// snapshot.
+func withPreserved(changes []model.PlannedChange,
+	desired, actual map[model.ObjectId]model.ObjectSet) map[model.ObjectId]model.ObjectSet {
+	for _, c := range changes {
+		if c.Expected == nil {
+			continue
+		}
+		if _, ok := desired[c.Target]; ok {
+			continue
+		}
+		if prereqs, ok := actual[c.Target]; ok {
+			desired[c.Target] = prereqs
+		}
+	}
+	return desired
+}
+
 // reverseDeps reverses an object->prerequisites map into object->dependents.
 func reverseDeps(prerequisites map[model.ObjectId]model.ObjectSet) map[model.ObjectId]model.ObjectSet {
 	dependents := make(map[model.ObjectId]model.ObjectSet, len(prerequisites))
@@ -57,6 +76,13 @@ func reverseDeps(prerequisites map[model.ObjectId]model.ObjectSet) map[model.Obj
 // object->objects map, not including 'from' itself unless a cycle leads
 // back to it.
 func reachable(from model.ObjectId, edges map[model.ObjectId]model.ObjectSet) model.ObjectSet {
+	return reachableUntil(from, edges, func(model.ObjectId) bool { return false })
+}
+
+// reachableUntil is reachable leaving out the objects stop selects and what
+// only they lead to.
+func reachableUntil(from model.ObjectId, edges map[model.ObjectId]model.ObjectSet,
+	stop func(model.ObjectId) bool) model.ObjectSet {
 	seen := model.NewObjectSet()
 	var stack []model.ObjectId
 	for id := range edgesOf(edges, from) {
@@ -65,7 +91,7 @@ func reachable(from model.ObjectId, edges map[model.ObjectId]model.ObjectSet) mo
 	for len(stack) > 0 {
 		id := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if seen.Has(id) {
+		if seen.Has(id) || stop(id) {
 			continue
 		}
 		seen.Add(id)

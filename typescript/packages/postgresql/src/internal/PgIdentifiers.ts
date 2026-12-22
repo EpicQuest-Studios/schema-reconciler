@@ -34,6 +34,15 @@ export function quote(identifier: string): string {
 }
 
 /**
+ * A default PostgreSQL evaluates once per statement and that cannot fail
+ * (A.6): one of the transaction-time functions, with nothing around it.
+ */
+export function isTransactionTimeDefault(expression: string): boolean {
+    return /^((now|transaction_timestamp|statement_timestamp)\(\)|(CURRENT_(DATE|TIME|TIMESTAMP)|LOCALTIME(STAMP)?)(\(\d\))?)$/
+            .test(expression.trim());
+}
+
+/**
  * The conservative lexical rule of spec A.6: a default is constant only if
  * it is a numeric literal, a boolean literal, `NULL`, or a quoted
  * string literal, each optionally followed by one `::type` cast.

@@ -19,6 +19,10 @@ export const TABLE_OPTIONS = "sqlite.tableOptions";
 export const GENERATED = "sqlite.generated";
 export const COLLATION = "sqlite.collation";
 export const AUTOINCREMENT = "sqlite.autoincrement";
+/** The raw default expression, for a copy that has nothing else to insert. */
+export const COLUMN_DEFAULT = "sqlite.columnDefault";
+/** The column whose definition declares the constraint. */
+export const INLINE_COLUMN = "sqlite.inlineColumn";
 
 const TOKEN = "${namespace}";
 
@@ -49,6 +53,7 @@ interface ConstraintDef {
     named: boolean;
     clause: string;
     columns: string[];
+    inline?: string;
     refTable?: string;
 }
 
@@ -100,7 +105,7 @@ export async function read(connection: SqlConnection, namespace: string): Promis
         if (row.name.startsWith("sqlite_")) {
             continue;
         }
-        const parsed = parseCreateTable(Sql.normalizePreserveCase(sqlText, namespace), row.name);
+        const parsed = parseCreateTable(Sql.normalizePreserveCase(sqlText, namespace));
         tableObjects.push({ row, list, parsed });
     }
 
@@ -144,7 +149,8 @@ export async function read(connection: SqlConnection, namespace: string): Promis
             put(objects, new SchemaObject(id, new Definition(fields.join(";")), deps,
                     attrs(new Map([[COLUMN_SQL, fragment],
                             [GENERATED, generated], [COLLATION, collation],
-                            [AUTOINCREMENT, String(autoincrement)]]))));
+                            [AUTOINCREMENT, String(autoincrement)]]),
+                            new Map(col.dflt_value == null ? [] : [[COLUMN_DEFAULT, col.dflt_value]]))));
         }
 
         const fkRows = await connection.query<FkRow>(
@@ -171,7 +177,8 @@ export async function read(connection: SqlConnection, namespace: string): Promis
             }
             put(objects, new SchemaObject(id, new Definition(kindCanonical), deps,
                     attrs(new Map([[CONSTRAINT_SQL, c.clause],
-                            [CONSTRAINT_NAMED, String(c.named)]]))));
+                            [CONSTRAINT_NAMED, String(c.named)]]),
+                            new Map(c.inline === undefined ? [] : [[INLINE_COLUMN, c.inline]]))));
         }
     }
 
@@ -253,7 +260,7 @@ export function anchoredCreateSql(normalizedCreate: string): string {
     return Sql.replaceToken(normalizedCreate, name, TOKEN + "." + name.text);
 }
 
-function parseCreateTable(sql: string, table: string): ParsedTable {
+function parseCreateTable(sql: string): ParsedTable {
     const ts = Sql.tokens(sql);
     const open = ts.findIndex(t => t.text === "(");
     if (open < 0) return { columns: [], constraints: [] };
@@ -279,19 +286,19 @@ function parseCreateTable(sql: string, table: string): ParsedTable {
         const tableConstraint = first === "CONSTRAINT" || first === "PRIMARY"
                 || first === "UNIQUE" || first === "CHECK" || first === "FOREIGN";
         if (tableConstraint) {
-            const c = constraintFromTokens(its, item, undefined, table, ordinals);
+            const c = constraintFromTokens(its, item, undefined, ordinals);
             if (c !== undefined) constraints.push(c);
         } else {
             const name = Sql.unquoteIdentifier(its[0]!.text);
             columns.push({ name, sql: item });
-            constraints.push(...columnConstraints(its, item, name, table, ordinals));
+            constraints.push(...columnConstraints(its, item, name, ordinals));
         }
     }
     return { columns, constraints };
 }
 
 function constraintFromTokens(ts: readonly Sql.SqlToken[], item: string,
-        column: string | undefined, table: string,
+        column: string | undefined,
         ordinals: Map<ObjectKind, number>): ConstraintDef | undefined {
     let i = 0;
     let declared: string | undefined;
@@ -310,17 +317,26 @@ function constraintFromTokens(ts: readonly Sql.SqlToken[], item: string,
     const refTable = referencedTable(ts);
     const n = (ordinals.get(kind) ?? 0) + 1;
     ordinals.set(kind, n);
+    return { kind, name: declared ?? syntheticName(kind, n, cols),
+        named: declared !== undefined, clause, columns: cols,
+        ...(column !== undefined ? { inline: column } : {}), ...(refTable !== undefined ? { refTable } : {}) };
+}
+
+/**
+ * The name given to the n-th constraint of a kind when the script declares
+ * none. It leaves out the table, so that renaming one keeps its constraints.
+ */
+export function syntheticName(kind: ObjectKind, n: number,
+        columns: readonly string[]): string {
     const stem = kind === ObjectKind.PRIMARY_KEY ? "pk"
             : kind === ObjectKind.UNIQUE ? "uk"
             : kind === ObjectKind.CHECK ? "ck" : "fk";
-    const synthetic = table + "_" + stem + (n === 1 ? "" : "_" + n)
-            + (cols.length > 0 ? "_" + cols.join("_") : "");
-    return { kind, name: declared ?? synthetic, named: declared !== undefined,
-        clause, columns: cols, ...(refTable !== undefined ? { refTable } : {}) };
+    return "unnamed_" + stem + (n === 1 ? "" : "_" + n)
+            + (columns.length > 0 ? "_" + columns.join("_") : "");
 }
 
 function columnConstraints(ts: readonly Sql.SqlToken[], item: string, column: string,
-        table: string, ordinals: Map<ObjectKind, number>): ConstraintDef[] {
+        ordinals: Map<ObjectKind, number>): ConstraintDef[] {
     const out: ConstraintDef[] = [];
     for (let i = 0; i < ts.length; i++) {
         const u = ts[i]!.upper;
@@ -341,8 +357,9 @@ function columnConstraints(ts: readonly Sql.SqlToken[], item: string, column: st
             }
         }
         const sliceTs = ts.slice(i, end);
-        const slice = item.substring(ts[i]!.start, ts[end - 1]!.end).trim();
-        const c = constraintFromTokens(sliceTs, slice, column, table, ordinals);
+        // cut only the end: the token offsets count from the start of the item
+        const c = constraintFromTokens(sliceTs, item.substring(0, ts[end - 1]!.end),
+                column, ordinals);
         if (c !== undefined) out.push(c);
         i = end - 1;
     }
@@ -411,7 +428,8 @@ function foreignKeyCanonical(rows: readonly FkRow[]): string[] {
         list.push(row);
         groups.set(row.id, list);
     }
-    return [...groups.entries()].sort((a, b) => a[0] - b[0]).map(([, rs]) => {
+    // the pragma numbers foreign keys from the last declared to the first
+    return [...groups.entries()].sort((a, b) => b[0] - a[0]).map(([, rs]) => {
         rs.sort((a, b) => a.seq - b.seq);
         return rs.map(r => [r.table, r.from ?? "", r.to ?? "", r.on_update, r.on_delete, r.match]
                 .join(":")).join(",");
@@ -428,7 +446,8 @@ async function readIndexMetadata(connection: SqlConnection, qn: string,
                 "PRAGMA " + qn + ".index_xinfo(" + Sql.stringLiteral(row.name) + ")");
         const keys = xinfo.filter(x => x.key !== 0)
                 .sort((a, b) => a.seqno - b.seqno)
-                .map(x => ({ cid: x.cid, name: x.name,
+                // a column by name: its position depends on when it was added
+                .map(x => ({ ...(x.cid < 0 ? { cid: x.cid } : {}), name: x.name,
                     desc: x.desc !== 0, coll: x.coll }));
         out.set(row.name, JSON.stringify({
             origin: row.origin,

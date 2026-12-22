@@ -4,8 +4,8 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 
 | | |
 |---|---|
-| Specification version | 0.11 |
-| Implementation version | v0.11.0 |
+| Specification version | 0.12 |
+| Implementation version | v0.12.0 |
 | Module | `github.com/EpicQuest-Studios/schema-reconciler/go` |
 | Go baseline | Go 1.26 or later |
 | Database access | `database/sql` through the SPI's `spi.DB`/`spi.Conn` abstraction |
@@ -80,7 +80,9 @@ The `sqlite` package contains no SQLite driver import. Tests blank-import `moder
 
 ## API spelling
 
-`core.NewBuilder()` constructs the single-namespace builder. Setters use Go capitalization: `DataSource`, `Namespace`, `DesiredState`, `Dialect`, `ScratchDataSource`, `Policy`, `LockTimeout`, `StatementTimeout`, `ConcurrentIndexes`, `Rename`, `Retire`, `ExternalPartitions`, `ExternalPartitionsPrefix`, `ExternalPartitionsFunc`, `PruneFilter`, `Hook`, `HookStore`, `Listener` and `Filter`. `Build()` validates configuration and returns `(*SchemaReconciler, error)` without opening a connection.
+`core.NewBuilder()` constructs the single-namespace builder. Setters use Go capitalization: `DataSource`, `Namespace`, `DesiredState`, `Dialect`, `ScratchDataSource`, `Policy`, `LockTimeout`, `StatementTimeout`, `ConcurrentIndexes`, `DDLLockTimeout`, `DDLLockRetries`, `StagedConstraints`, `Rename`, `Retire`, `ExternalPartitions`, `ExternalPartitionsPrefix`, `ExternalPartitionsFunc`, `PruneFilter`, `Hook`, `HookStore`, `Listener` and `Filter`. `Build()` validates configuration and returns `(*SchemaReconciler, error)` without opening a connection.
+
+`ReconcilePolicy.WithDestructiveCategory(category, decision)` and `WithDestructiveObject(id, decision)` narrow the destructive decision. Unlike the other `With...` methods they return `(ReconcilePolicy, error)`, because an unknown category or an invalid object id is rejected. `DestructiveAction` has the values `DestructiveCreate`, `DestructiveAlter`, `DestructiveDrop` and `DestructiveRecreate`. Cancelling the context ends the wait before a lock-timeout retry.
 
 `SchemaReconciler` operations are `Plan(ctx)`, `PlanTimed(ctx)`, `Reconcile(ctx)`, `Apply(ctx, plan)`, `ApplyJSON(ctx, serializedPlan)` and `Dump(ctx)`. `DesiredStateOfScript`, `DesiredStateOfReader` and `DesiredStateOfPath` construct desired state.
 
@@ -88,7 +90,7 @@ The `sqlite` package contains no SQLite driver import. Tests blank-import `moder
 
 ## Dialect SPI and registration
 
-`spi.Dialect` contains the required operations. The specification's optional/default SPI operations are represented by small optional interfaces — `CoreVersioner`, `SessionNamespaceBinder`, `StatementTimeoutSetter`, `AccessChecker`, `ActualRenderer`, `RenameRenderer`, `StatementDumper`, `ChildrenCoverer`, `NameScoper`, `CompoundCoverer`, `ChangeValidator` and `FirstCommitter` (`commitsFirst`) — with helper functions in `spi` applying the required fallback when an interface is absent. `spi.RenderOptions` carries `ConcurrentIndexes`, `RenamedParents` and `ApprovedDrops`.
+`spi.Dialect` contains the required operations. The specification's optional/default SPI operations are represented by small optional interfaces — `CoreVersioner`, `SessionNamespaceBinder`, `DeferredNamespaceBinder` (`bindDeferredNamespace` and `unbindDeferredNamespace`), `StatementTimeoutSetter`, `AccessChecker`, `ActualRenderer`, `RenameRenderer`, `StatementDumper`, `ChildrenCoverer`, `NameScoper`, `CompoundCoverer`, `ChangeValidator`, `AppliedValidator` (`validateApplied`), `AroundRebuilder` (`mustRebuildAround`), `FirstCommitter` (`commitsFirst`), `DDLLockBounder` (`ddlLockTimeout` and `isLockTimeout`), `ObjectKeeper` (`keepsObject`) and `ApprovalTargeter` (`approvalTarget`) — with helper functions in `spi` applying the required fallback when an interface is absent. `spi.RenderOptions` carries `ConcurrentIndexes`, `RenamedParents`, `StagedConstraints`, `ApprovedDrops` and `Renames`.
 
 Go has no service-loader facility. Dialects are registered explicitly with `core.RegisterDialect` (both the PostgreSQL and SQLite dialects do so on package import) or supplied directly through `Builder.Dialect`. `core.RegisteredDialects` is the deterministic discovery candidate set; `core.UnregisterDialect` is available for tests. Selection semantics are unchanged: explicit first, otherwise the single candidate whose `Supports` accepts connection metadata.
 

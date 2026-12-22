@@ -1,4 +1,5 @@
 import type { ObjectId } from "../model/ObjectId.ts";
+import type { RenameHint } from "../model/RenameHint.ts";
 
 /**
  * Optional render-time flags passed to {@link Dialect.render} as its
@@ -12,6 +13,14 @@ export interface RenderOptions {
      * runs those changes after the transactional phase commits).
      */
     readonly concurrentIndexes?: boolean;
+
+    /**
+     * When true, a constraint on an existing table is added without checking
+     * the stored rows and validated by a second, non-transactional change,
+     * where the dialect supports it (PostgreSQL: `NOT VALID`, then
+     * `VALIDATE CONSTRAINT`). Never set for a table the run creates.
+     */
+    readonly stagedConstraints?: boolean;
 
     /**
      * Parent names rewritten by an active rename hint, old name to new —
@@ -28,4 +37,11 @@ export interface RenderOptions {
      * unexpected dependent that must block planning.
      */
     readonly approvedDrops?: Iterable<ObjectId>;
+
+    /**
+     * The rename hints that run before every other change. The actual
+     * snapshot still carries the old names; a render that copies rows or
+     * inspects the renamed object must look it up under the new one.
+     */
+    readonly renames?: readonly RenameHint[];
 }

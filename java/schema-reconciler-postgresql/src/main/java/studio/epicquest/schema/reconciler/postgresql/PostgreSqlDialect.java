@@ -47,6 +47,10 @@ public final class PostgreSqlDialect implements Dialect {
     private static final Map<Connection, Long> NAMESPACE_LOCKS =
             Collections.synchronizedMap(new IdentityHashMap<>());
 
+    /** The search_path a session had before {@link #bindDeferredNamespace}. */
+    private static final Map<Connection, String> SESSION_PATHS =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+
     /** Creates the dialect — stateless, safe to share. */
     public PostgreSqlDialect() {
     }
@@ -128,10 +132,66 @@ public final class PostgreSqlDialect implements Dialect {
         }
     }
 
+    @Override
+    public void bindDeferredNamespace(Connection connection, String namespace)
+            throws SQLException {
+        try (Statement s = connection.createStatement();
+                ResultSet rs = s.executeQuery("SELECT current_setting('search_path')")) {
+            rs.next();
+            SESSION_PATHS.put(connection, rs.getString(1));
+        }
+        setSearchPath(connection, PgIdentifiers.quote(namespace));
+    }
+
+    @Override
+    public void unbindDeferredNamespace(Connection connection) throws SQLException {
+        final var path = SESSION_PATHS.remove(connection);
+        if (path != null) {
+            setSearchPath(connection, path);
+        }
+    }
+
+    private static void setSearchPath(Connection connection, String path) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT set_config('search_path', ?, false)")) {
+            ps.setString(1, path);
+            ps.execute();
+        }
+    }
+
     /** An enum label another change uses must be committed first (A.6). */
     @Override
     public boolean commitsFirst(PlannedChange change, List<PlannedChange> applying) {
         return PgRender.addsUsedLabel(change, applying);
+    }
+
+    /** A column's type cannot change under what uses it (A.6). */
+    @Override
+    public boolean mustRebuildAround(PlannedChange change, ObjectId dependent) {
+        return PgRender.mustRebuildAround(change, dependent);
+    }
+
+    /** Detaching a partition keeps its rows, indexes and grants (A.6). */
+    @Override
+    public boolean keepsObject(PlannedChange change) {
+        return PgRender.detaches(change);
+    }
+
+    @Override
+    public boolean supportsDdlLockTimeout() {
+        return true;
+    }
+
+    @Override
+    public void ddlLockTimeout(Connection connection, Duration timeout) throws SQLException {
+        try (Statement s = connection.createStatement()) {
+            s.execute("SET LOCAL lock_timeout = '" + millisBounded(timeout) + "ms'");
+        }
+    }
+
+    @Override
+    public boolean isLockTimeout(SQLException error) {
+        return "55P03".equals(error.getSQLState());
     }
 
     @Override
@@ -282,8 +342,12 @@ public final class PostgreSqlDialect implements Dialect {
     public void executeScript(Connection connection, String script, String scratchNamespace)
             throws SQLException {
         PgScriptCheck.check(script, scratchNamespace);
+        // one at a time: pgjdbc mis-splits a script that goes on after a
+        // BEGIN ATOMIC body
         try (Statement s = connection.createStatement()) {
-            s.execute(script);
+            for (final var statement : PgSql.statements(script)) {
+                s.execute(statement.text());
+            }
         }
         anchorScriptExtensions(connection, script, scratchNamespace);
     }

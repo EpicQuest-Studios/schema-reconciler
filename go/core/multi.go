@@ -130,6 +130,9 @@ type MultiNamespaceBuilder struct {
 	listener           ReconcileListener
 	filter             ObjectFilter
 	concurrentIndexes  bool
+	ddlLockTimeout     *time.Duration
+	ddlLockRetries     *int
+	stagedConstraints  bool
 	externalPartitions []externalPartitionMatcher
 	pruneFilter        ObjectFilter
 	hookStore          HookStore
@@ -196,6 +199,26 @@ func (b *MultiNamespaceBuilder) Filter(include ObjectFilter) *MultiNamespaceBuil
 // supports it; default false.
 func (b *MultiNamespaceBuilder) ConcurrentIndexes(enabled bool) *MultiNamespaceBuilder {
 	b.concurrentIndexes = enabled
+	return b
+}
+
+// DDLLockTimeout bounds how long an applied statement may wait for a lock; see
+// Builder.DDLLockTimeout.
+func (b *MultiNamespaceBuilder) DDLLockTimeout(timeout time.Duration) *MultiNamespaceBuilder {
+	b.ddlLockTimeout = &timeout
+	return b
+}
+
+// DDLLockRetries sets how often a run restarts after DDLLockTimeout. Default 3.
+func (b *MultiNamespaceBuilder) DDLLockRetries(retries int) *MultiNamespaceBuilder {
+	b.ddlLockRetries = &retries
+	return b
+}
+
+// StagedConstraints validates constraints added to existing tables in a second
+// step; see Builder.StagedConstraints. Default false.
+func (b *MultiNamespaceBuilder) StagedConstraints(enabled bool) *MultiNamespaceBuilder {
+	b.stagedConstraints = enabled
 	return b
 }
 
@@ -292,7 +315,8 @@ func (b *MultiNamespaceBuilder) Build() (*MultiNamespaceReconciler, error) {
 			LockTimeout(b.lockTimeout).
 			Listener(b.listener).
 			Filter(b.filter).
-			ConcurrentIndexes(b.concurrentIndexes)
+			ConcurrentIndexes(b.concurrentIndexes).
+			StagedConstraints(b.stagedConstraints)
 		if b.pruneFilter != nil {
 			child.PruneFilter(b.pruneFilter)
 		}
@@ -310,6 +334,12 @@ func (b *MultiNamespaceBuilder) Build() (*MultiNamespaceReconciler, error) {
 		}
 		if b.statementTimeout != nil {
 			child.StatementTimeout(*b.statementTimeout)
+		}
+		if b.ddlLockTimeout != nil {
+			child.DDLLockTimeout(*b.ddlLockTimeout)
+		}
+		if b.ddlLockRetries != nil {
+			child.DDLLockRetries(*b.ddlLockRetries)
 		}
 		if reg.desired != nil {
 			child.DesiredState(*reg.desired)

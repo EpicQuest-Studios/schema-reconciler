@@ -330,7 +330,7 @@ func TestMissingColumnVariants(t *testing.T) {
 	if c[0].Safety != model.SafetyAdditive {
 		t.Errorf("constant: %v", c[0].Safety)
 	}
-	// NOT NULL + volatile default → manual DESTRUCTIVE
+	// NOT NULL + volatile default → DESTRUCTIVE, fills the rows
 	volatile := snap(obj(col, "c", map[string]string{
 		AttrColumnSQL: `"c" bigint DEFAULT nextval('s') NOT NULL`,
 		AttrNotnull:   "true", AttrDefault: "nextval('s')"}))
@@ -338,18 +338,34 @@ func TestMissingColumnVariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v[0].Safety != model.SafetyDestructive || !v[0].IsManual() {
-		t.Errorf("volatile: %v manual=%v", v[0].Safety, v[0].IsManual())
+	if v[0].Safety != model.SafetyDestructive || v[0].IsManual() || !v[0].Hazard.RewritesTable {
+		t.Errorf("volatile: %+v", v[0])
 	}
-	// NOT NULL + no default → manual DESTRUCTIVE
+	// NOT NULL + no default → DESTRUCTIVE, the engine refuses a filled table
 	noDefault := snap(obj(col, "c", map[string]string{
 		AttrColumnSQL: `"c" bigint NOT NULL`, AttrNotnull: "true"}))
 	m, err := Render(missingDiff(col), noDefault, "core", spi.RenderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m[0].Safety != model.SafetyDestructive || !m[0].IsManual() {
+	if m[0].Safety != model.SafetyDestructive || m[0].IsManual() {
 		t.Errorf("noDefault: %v manual=%v", m[0].Safety, m[0].IsManual())
+	}
+	// NOT NULL + transaction-time default → ADDITIVE, bare calls only
+	for dflt, want := range map[string]model.ChangeSafety{
+		"now()":                       model.SafetyAdditive,
+		"CURRENT_TIMESTAMP(3)":        model.SafetyAdditive,
+		"CURRENT_DATE":                model.SafetyAdditive,
+		"(now() + '1 day'::interval)": model.SafetyDestructive,
+		"clock_timestamp()":           model.SafetyDestructive,
+		"${namespace}.now()":          model.SafetyDestructive,
+	} {
+		timed := snap(obj(col, "c", map[string]string{
+			AttrColumnSQL: `"c" x`, AttrNotnull: "true", AttrDefault: dflt}))
+		c, err := Render(missingDiff(col), timed, "core", spi.RenderOptions{})
+		if err != nil || c[0].Safety != want {
+			t.Errorf("%s: %v, err = %v", dflt, c, err)
+		}
 	}
 }
 

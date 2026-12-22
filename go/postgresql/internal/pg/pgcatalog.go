@@ -26,6 +26,10 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 	if _, err := conn.ExecContext(ctx, "SET LOCAL search_path = "+qNs); err != nil {
 		return model.SchemaSnapshot{}, err
 	}
+	settings, err := queryRows(ctx, conn, "pin_settings")
+	if err != nil {
+		return model.SchemaSnapshot{}, err
+	}
 	d := newData(namespace, qNs)
 	if meta, err := conn.Metadata(ctx); err == nil {
 		d.serverMajor = meta.DatabaseMajorVersion
@@ -42,6 +46,13 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 	for _, load := range loaders {
 		if err := load(ctx, conn); err != nil {
 			return model.SchemaSnapshot{}, err
+		}
+	}
+	for _, s := range settings {
+		if before := str(s["before"]); before != str(s["pinned"]) {
+			if _, err := queryRows(ctx, conn, "restore_setting", str(s["name"]), before); err != nil {
+				return model.SchemaSnapshot{}, err
+			}
 		}
 	}
 	d.depInvalidPartitionedIndexesOnPartitions()
@@ -754,13 +765,14 @@ func (d *catalogData) loadRelations(ctx context.Context, conn spi.Conn) error {
 			}
 			canonical := "bound=" + bound
 			create := "CREATE TABLE " + qName + " PARTITION OF " + qParent + " " + bound
+			attrs := map[string]string{AttrDropSQL: "DROP TABLE " + qName}
 			if hasPartkey {
 				canonical += ";partkey=" + partkey
 				create += " PARTITION BY " + partkey
+				attrs[AttrPartkey] = partkey
 			}
-			d.define(*id, canonical, map[string]string{
-				AttrCreateSQL: create,
-				AttrDropSQL:   "DROP TABLE " + qName})
+			attrs[AttrCreateSQL] = create
+			d.define(*id, canonical, attrs)
 		case model.KindForeignTable:
 			// the server name is a cluster object reference
 			// (4.1): it lives inside the canonical so drift on

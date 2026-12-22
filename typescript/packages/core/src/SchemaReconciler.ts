@@ -94,6 +94,9 @@ export class Builder {
     private listener_: ReconcileListener = {};
     private objectFilter_: (id: ObjectId) => boolean = () => true;
     private concurrentIndexes_ = false;
+    private ddlLockTimeout_: Duration | undefined;
+    private ddlLockRetries_: number | undefined;
+    private stagedConstraints_ = false;
     private renameHints_: RenameHint[] = [];
     private retireTargets_: ObjectId[] = [];
     private externalPartitionMatchers_: ExternalPartitionMatcher[] = [];
@@ -218,6 +221,36 @@ export class Builder {
     }
 
     /**
+     * Bounds how long an applied statement may wait for a lock, so a blocked
+     * change does not make every later query on its table queue behind it. On a
+     * timeout the run rolls back, waits and starts again, up to
+     * {@link ddlLockRetries} times (spec 5.1). Unset by default.
+     */
+    ddlLockTimeout(timeout: Duration): this {
+        if (timeout == null) {
+            throw new TypeError("timeout is required");
+        }
+        this.ddlLockTimeout_ = timeout;
+        return this;
+    }
+
+    /** How often a run restarts after {@link ddlLockTimeout}. Default 3. */
+    ddlLockRetries(retries: number): this {
+        this.ddlLockRetries_ = retries;
+        return this;
+    }
+
+    /**
+     * Adds constraints to existing tables without checking the stored rows,
+     * commits, then validates them under a weaker lock, where the dialect
+     * supports it (spec 6.4). Default `false`.
+     */
+    stagedConstraints(enabled: boolean): this {
+        this.stagedConstraints_ = enabled;
+        return this;
+    }
+
+    /**
      * Declares that {@code from} was renamed to {@code to} — the same
      * hint the `-- @reconciler rename` script directive gives. An active
      * hint turns the UNEXPECTED(from)/MISSING(to) pair into an
@@ -319,6 +352,18 @@ export class Builder {
                 && (this.statementTimeout_.isNegative || this.statementTimeout_.isZero)) {
             throw new ConfigurationException("statementTimeout must be positive");
         }
+        if (this.ddlLockTimeout_ !== undefined
+                && (this.ddlLockTimeout_.isNegative || this.ddlLockTimeout_.isZero)) {
+            throw new ConfigurationException("ddlLockTimeout must be positive");
+        }
+        if (this.ddlLockRetries_ !== undefined) {
+            if (!Number.isInteger(this.ddlLockRetries_) || this.ddlLockRetries_ < 0) {
+                throw new ConfigurationException("ddlLockRetries must not be negative");
+            }
+            if (this.ddlLockTimeout_ === undefined) {
+                throw new ConfigurationException("ddlLockRetries requires ddlLockTimeout");
+            }
+        }
         if (this.dialect_ === undefined && registeredDialects().length === 0) {
             throw new ConfigurationException(
                     "no Dialect provider registered for namespace "
@@ -331,7 +376,8 @@ export class Builder {
                 this.statementTimeout_, this.listener_, this.objectFilter_,
                 this.concurrentIndexes_, this.renameHints_, this.retireTargets_,
                 this.externalPartitionMatchers_, this.pruneFilter_, this.hooks_,
-                this.hookStore_));
+                this.hookStore_, this.ddlLockTimeout_, this.ddlLockRetries_ ?? 3,
+                this.stagedConstraints_));
     }
 }
 

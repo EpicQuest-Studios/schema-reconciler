@@ -37,19 +37,35 @@ import { DumpRenderer } from "./DumpRenderer.ts";
 import { ObjectFilter } from "./ObjectFilter.ts";
 import { suppressExternalPartitions, type ExternalPartitionMatcher } from "./ExternalPartitions.ts";
 import { PlanBuilder, type Built } from "./PlanBuilder.ts";
+import type { Coverage } from "./PlanBuilder.ts";
 import { PolicyEvaluator, type Evaluation } from "./PolicyEvaluator.ts";
 import { ScriptProcessor } from "./ScriptProcessor.ts";
 
 /** Metadata retained per issued plan for {@code apply()}. */
 interface PlanMeta {
     readonly desired: SchemaSnapshot;
-    readonly coveredByParent: ObjectMap<ObjectMap<Definition>>;
+    readonly coveredByParent: Coverage;
+}
+
+/** How one attempt of a run ended, for the caller that may start another. */
+interface Attempt {
+    lockTimedOut: boolean;
 }
 
 interface RunOutcome {
     readonly outcome: ReconcileOutcome;
     readonly applied: readonly PlannedChange[];
     readonly reported: readonly PlannedChange[];
+}
+
+/** Whether a lock timeout is anywhere in the error's cause chain. */
+function isLockTimeout(dialect: Dialect, error: unknown): boolean {
+    for (let e = error; e != null; e = (e as { cause?: unknown }).cause) {
+        if (dialect.isLockTimeout?.(e) === true) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function warn(message: string): void {
@@ -86,6 +102,9 @@ export class Engine {
     private readonly pruneFilter: (id: ObjectId) => boolean;
     private readonly hooks: readonly SchemaHook[];
     private readonly hookStore: HookStore | undefined;
+    private readonly ddlLockTimeout: Duration | undefined;
+    private readonly ddlLockRetries: number;
+    private readonly stagedConstraints: boolean;
     private scriptHints: readonly RenameHint[] = [];
     private scriptRetireTargets: readonly ObjectId[] = [];
 
@@ -105,7 +124,10 @@ export class Engine {
                 externalPartitionMatchers: readonly ExternalPartitionMatcher[] = [],
                 pruneFilter: (id: ObjectId) => boolean = () => true,
                 hooks: readonly SchemaHook[] = [],
-                hookStore: HookStore | undefined = undefined) {
+                hookStore: HookStore | undefined = undefined,
+                ddlLockTimeout: Duration | undefined = undefined,
+                ddlLockRetries = 0,
+                stagedConstraints = false) {
         this.dataSource = dataSource;
         this.scratchDataSource = scratchDataSource;
         this.namespace = namespace;
@@ -123,6 +145,9 @@ export class Engine {
         this.externalPartitionMatchers = externalPartitionMatchers;
         this.pruneFilter = pruneFilter;
         this.hookStore = hookStore;
+        this.ddlLockTimeout = ddlLockTimeout;
+        this.ddlLockRetries = ddlLockRetries;
+        this.stagedConstraints = stagedConstraints;
         this.hooks = hooks.slice().sort((a, b) =>
                 (hookPhaseOrdinal(a.phase) - hookPhaseOrdinal(b.phase))
                 || ((a.order ?? 0) - (b.order ?? 0)) || a.id.localeCompare(b.id));
@@ -190,6 +215,10 @@ export class Engine {
     /** Spec 5.1 reconcile(): the full sequence. */
     async reconcile(): Promise<ReconcileReport> {
         this.requireDesiredState("reconcile");
+        return this.retryingLockTimeouts(attempt => this.reconcileOnce(attempt));
+    }
+
+    private async reconcileOnce(attempt: Attempt): Promise<ReconcileReport> {
         const start = performance.now();
         const clock = new PhaseClock();
         const session = await this.open();
@@ -225,9 +254,9 @@ export class Engine {
             await this.notifyPlanned(built.plan, []);
             const evaluation =
                     new PolicyEvaluator(session.dialect, this.policy)
-                            .evaluate(built.plan, effectiveActual, desired);
+                            .evaluate(built.plan, effectiveActual, desired, built.coveredByParent);
             const outcome = await this.applyAndVerify(session, built.plan, evaluation,
-                    built.coveredByParent, clock, desired);
+                    built.coveredByParent, clock, desired, attempt);
             await session.commit();
             const unexpected = this.unexpected(built.plan);
             const unsupported = this.unsupported(built.plan);
@@ -248,6 +277,34 @@ export class Engine {
     /** Spec 5.1 apply(): the same sequence, driven by a previously issued plan. */
     async apply(plan: ReconcilePlan): Promise<ReconcileReport> {
         this.requireDesiredState("apply");
+        return this.retryingLockTimeouts(attempt => this.applyOnce(plan, attempt));
+    }
+
+    /**
+     * Runs again, from the connection on, when a change could not get its lock
+     * in time and nothing was committed: the rollback in between lets the
+     * queries that queued behind the change proceed (5.1).
+     */
+    private async retryingLockTimeouts(
+            run: (attempt: Attempt) => Promise<ReconcileReport>): Promise<ReconcileReport> {
+        for (let retry = 0; ; retry++) {
+            const attempt: Attempt = { lockTimedOut: false };
+            try {
+                return await run(attempt);
+            } catch (e) {
+                if (!attempt.lockTimedOut || retry >= this.ddlLockRetries) {
+                    throw e;
+                }
+                const delay = Math.min(200 * 2 ** retry, 5000);
+                warn("namespace '" + this.namespace + "': a change could not get its lock within "
+                        + this.ddlLockTimeout + ", retrying in " + delay + "ms ("
+                        + (retry + 1) + " of " + this.ddlLockRetries + ")");
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }
+        }
+    }
+
+    private async applyOnce(plan: ReconcilePlan, attempt: Attempt): Promise<ReconcileReport> {
         const start = performance.now();
         const clock = new PhaseClock();
         // reject a foreign plan before touching the database: a namespace or
@@ -290,17 +347,18 @@ export class Engine {
                 this.verifyPlan(plan, session.dialect, effectiveActual);
             }
             await this.notifyPlanned(plan, []);
-            const evaluation =
-                    new PolicyEvaluator(session.dialect, this.policy)
-                            .evaluate(plan, effectiveActual, desired);
             const meta = this.planMeta.get(plan);
             const covered = meta !== undefined
                     ? meta.coveredByParent
                     : PlanBuilder.coverageOf(
                             session.dialect, this.namespace, plan.differences, desired,
-                            plan.changes, effectiveActual);
+                            plan.changes, effectiveActual,
+                            [...this.renameHints, ...this.scriptHints]);
+            const evaluation =
+                    new PolicyEvaluator(session.dialect, this.policy)
+                            .evaluate(plan, effectiveActual, desired, covered);
             const outcome = await this.applyAndVerify(session, plan, evaluation,
-                    covered, clock, desired);
+                    covered, clock, desired, attempt);
             await session.commit();
             const unexpected = this.unexpected(plan);
             const unsupported = this.unsupported(plan);
@@ -344,12 +402,27 @@ export class Engine {
 
     private async applyAndVerify(session: Session, plan: ReconcilePlan,
                                  evaluation: Evaluation,
-                                 coveredByParent: ObjectMap<ObjectMap<Definition>>,
-                                 clock: PhaseClock, desired: SchemaSnapshot): Promise<RunOutcome> {
+                                 coveredByParent: Coverage,
+                                 clock: PhaseClock, desired: SchemaSnapshot,
+                                 attempt: Attempt): Promise<RunOutcome> {
+        try {
+            return await this.applyPhases(session, plan, evaluation, coveredByParent, clock, desired);
+        } catch (e) {
+            attempt.lockTimedOut = this.ddlLockTimeout !== undefined && !session.committed
+                    && isLockTimeout(session.dialect, e);
+            throw e;
+        }
+    }
+
+    private async applyPhases(session: Session, plan: ReconcilePlan,
+                              evaluation: Evaluation,
+                              coveredByParent: Coverage,
+                              clock: PhaseClock, desired: SchemaSnapshot): Promise<RunOutcome> {
         const applied: PlannedChange[] = [];
         const reported: PlannedChange[] = [];
         const deferred: PlannedChange[] = [];
         await session.bindNamespace();
+        await session.boundLockWaits();
         const anyApply = plan.changes.some(change =>
                 evaluation.decisions.get(change) === Decision.APPLY);
         const hooksEligible = plan.changes.length === 0 || anyApply;
@@ -384,6 +457,7 @@ export class Engine {
                     await this.notifyReported(change, applied);
                 }
             }
+            await this.validateApplied(session, applied);
             if (hooksEligible) {
                 await this.runHooks(session, "POST_APPLY", plan, applied);
             }
@@ -402,14 +476,20 @@ export class Engine {
             await session.autoCommit(true);
             const phase1Count = applied.length;
             try {
-                for (const change of deferred) {
-                    await this.executeChange(session, change, applied);
-                }
                 if (deferred.length > 0) {
+                    await session.inDeferredNamespace(async () => {
+                        for (const change of deferred) {
+                            await this.executeChange(session, change, applied);
+                        }
+                    });
                     const deferredVerifyStart = clock.now();
+                    // a dialect may read its snapshot under transaction-scoped settings
+                    await session.autoCommit(false);
                     try {
                         await this.verify(session, applied.slice(phase1Count),
                                 coveredByParent, desired);
+                        await session.commit();
+                        await session.autoCommit(true);
                     } finally {
                         clock.verify = Duration.ofMillis(
                                 clock.verify.toMillis() + clock.since(deferredVerifyStart).toMillis());
@@ -510,8 +590,22 @@ export class Engine {
                 Duration.ofMillis(performance.now() - t0), applied);
     }
 
+    private async validateApplied(session: Session,
+                                  applied: readonly PlannedChange[]): Promise<void> {
+        if (applied.length === 0) {
+            return;
+        }
+        try {
+            await session.dialect.validateApplied?.(session.conn, applied, this.namespace);
+        } catch (e) {
+            throw new ApplyException("namespace '" + this.namespace
+                    + "': the applied changes are not valid together: " + messageOf(e),
+                    [...applied], undefined, e);
+        }
+    }
+
     private async verify(session: Session, applied: readonly PlannedChange[],
-                         coveredByParent: ObjectMap<ObjectMap<Definition>>,
+                         coveredByParent: Coverage,
                          desired: SchemaSnapshot): Promise<void> {
         const expectations = new ObjectMap<Definition>();
         const droppedTargets: ObjectId[] = [];
@@ -526,7 +620,11 @@ export class Engine {
             const covered = coveredByParent.get(change.target);
             if (covered !== undefined) {
                 for (const [id, def] of covered) {
-                    expectations.set(id, def);
+                    if (def === undefined) {
+                        droppedTargets.push(id);
+                    } else {
+                        expectations.set(id, def);
+                    }
                 }
             }
         }
@@ -624,7 +722,8 @@ export class Engine {
         const differences = Differ.diff(actual, desired, session.dialect);
         return new PlanBuilder(session.dialect, this.namespace, actual, desired,
                 this.policy.prune, [...this.renameHints, ...this.scriptHints],
-                { concurrentIndexes: this.concurrentIndexes },
+                { concurrentIndexes: this.concurrentIndexes,
+                        stagedConstraints: this.stagedConstraints },
                 [...this.retireTargets, ...this.scriptRetireTargets],
                 this.pruneFilter).build(differences);
     }
@@ -818,6 +917,7 @@ export class Engine {
             namespace: this.namespace,
             lockTimeout: this.lockTimeout,
             statementTimeout: this.statementTimeout,
+            ddlLockTimeout: this.ddlLockTimeout,
             objectFilter: this.objectFilter,
             resolver: this.resolver,
         };
@@ -830,6 +930,7 @@ interface SessionConfig {
     readonly namespace: string;
     readonly lockTimeout: Duration;
     readonly statementTimeout: Duration | undefined;
+    readonly ddlLockTimeout: Duration | undefined;
     readonly objectFilter: (id: ObjectId) => boolean;
     readonly resolver: DialectResolver;
 }
@@ -863,6 +964,8 @@ class Session {
     readonly dialect: Dialect;
     readonly conn: SqlConnection;
     private readonly config: SessionConfig;
+    /** Whether this run has committed anything; it can then no longer start over. */
+    committed = false;
     private restoreAutoCommit = false;
     private closed = false;
 
@@ -886,6 +989,11 @@ class Session {
             const dialect = await config.resolver.resolve(conn);
             const session = new Session(dialect, conn, config);
             DialectResolver.quoteOf(dialect, namespace);
+            if (config.ddlLockTimeout !== undefined && (dialect.ddlLockTimeout === undefined
+                    || dialect.isLockTimeout === undefined)) {
+                throw new ConfigurationException("dialect '" + dialect.id()
+                        + "' does not support ddlLockTimeout");
+            }
             await dialect.checkAccess?.(conn, namespace,
                     needsScratch && config.scratchDataSource === undefined);
             if (dialect.capabilities().transactionalDdl && conn.getAutoCommit()) {
@@ -959,11 +1067,43 @@ class Session {
         }
     }
 
+    /** Runs non-transactional work with unqualified names bound to the namespace. */
+    async inDeferredNamespace(work: () => Promise<void>): Promise<void> {
+        const dialect = this.dialect;
+        if (!dialect.capabilities().sessionDefaultNamespace
+                || dialect.bindDeferredNamespace === undefined) {
+            return work();
+        }
+        const failure = (e: unknown) => new SchemaReconcilerException("namespace '"
+                + this.config.namespace + "': could not bind or restore the session namespace"
+                + " of the non-transactional phase", e);
+        try {
+            await dialect.bindDeferredNamespace(this.conn, this.config.namespace);
+        } catch (e) {
+            throw failure(e);
+        }
+        let done = false;
+        try {
+            await work();
+            done = true;
+        } finally {
+            try {
+                await dialect.unbindDeferredNamespace!(this.conn);
+            } catch (e) {
+                if (done) {
+                    throw failure(e);
+                }
+                warn("restoring the session namespace failed: " + messageOf(e));
+            }
+        }
+    }
+
     async execute(sql: string): Promise<void> {
         await this.conn.execute(sql);
     }
 
     async commit(): Promise<void> {
+        this.committed = true;
         try {
             await this.conn.commit();
         } catch (e) {
@@ -987,6 +1127,19 @@ class Session {
                     + "': could not bound the statement time", e);
         }
         await this.bindNamespace();
+        await this.boundLockWaits();
+    }
+
+    async boundLockWaits(): Promise<void> {
+        if (this.config.ddlLockTimeout === undefined) {
+            return;
+        }
+        try {
+            await this.dialect.ddlLockTimeout!(this.conn, this.config.ddlLockTimeout);
+        } catch (e) {
+            throw new SchemaReconcilerException("namespace '" + this.config.namespace
+                    + "': could not bound the lock waits", e);
+        }
     }
 
     /** Switches the connection's auto-commit mode for the non-transactional phase. */

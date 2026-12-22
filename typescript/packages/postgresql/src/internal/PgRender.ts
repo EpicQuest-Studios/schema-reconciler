@@ -2,7 +2,7 @@ import { PlanningException } from "@epicquest-studios/schema-reconciler-core";
 import { ChangeAction, ChangeSafety, Definition } from "@epicquest-studios/schema-reconciler-core";
 import { ChangeHazard, LockLevel } from "@epicquest-studios/schema-reconciler-core";
 import type { Difference, ObjectId, RenderOptions } from "@epicquest-studios/schema-reconciler-core";
-import { ObjectIds, ObjectKind, PlannedChange } from "@epicquest-studios/schema-reconciler-core";
+import { ObjectIds, ObjectKind, ObjectSet, PlannedChange } from "@epicquest-studios/schema-reconciler-core";
 import type { SchemaObject, SchemaSnapshot } from "@epicquest-studios/schema-reconciler-core";
 import * as PgCatalog from "./PgCatalog.ts";
 import * as PgIdentifiers from "./PgIdentifiers.ts";
@@ -20,6 +20,8 @@ const VALIDATES_EXCLUSIVE = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, 
 const INDEX_BUILD = new ChangeHazard(LockLevel.SHARE, false, false);
 /** `CREATE/DROP INDEX CONCURRENTLY` — SHARE UPDATE EXCLUSIVE, off-transaction. */
 const INDEX_CONCURRENT = new ChangeHazard(LockLevel.SHARE_UPDATE_EXCLUSIVE, false, false);
+/** `VALIDATE CONSTRAINT` scans the rows while reads and writes go on. */
+const VALIDATES_ONLINE = new ChangeHazard(LockLevel.SHARE_UPDATE_EXCLUSIVE, false, true);
 /** An `ALTER COLUMN TYPE` whose cast is not binary-compatible rewrites the table. */
 const REWRITES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
 
@@ -66,6 +68,9 @@ function missing(id: ObjectId, want: SchemaObject,
         case ObjectKind.FOREIGN_KEY:
         case ObjectKind.CHECK:
         case ObjectKind.EXCLUSION:
+            if (stageable(id, want, desired, options)) {
+                return stagedCreate(id, want, ns, ChangeSafety.ADDITIVE, "missing " + id);
+            }
             return [additive(id, want, ns, "missing " + id, false,
                     id.kind === ObjectKind.FOREIGN_KEY
                             ? VALIDATES : VALIDATES_EXCLUSIVE)];
@@ -104,7 +109,7 @@ function missing(id: ObjectId, want: SchemaObject,
                     want.definition, "missing ownership on " + id)];
         case ObjectKind.PRIVILEGES:
         case ObjectKind.DEFAULT_PRIVILEGES:
-            return privilegesChanges(id, want, [], ns, "missing privileges on " + id);
+            return missingPrivileges(id, want, ns);
         case ObjectKind.SEQUENCE: {
             const statements: string[] = [];
             statements.push(bindObj(want, PgCatalog.CREATE_SQL, ns));
@@ -250,24 +255,132 @@ function missingColumn(id: ObjectId, want: SchemaObject,
             + PgIdentifiers.quote(routed ?? parent)
             + " ADD COLUMN IF NOT EXISTS "
             + want.attributes.get(PgCatalog.COLUMN_SQL);
+    const statements = [bind(alter, ns)];
+    // a sequence the column owns has to exist before it and be tied to it after
+    for (const seq of ownedSequences(id, desired)) {
+        statements.unshift(bindObj(seq, PgCatalog.CREATE_SQL, ns));
+        statements.push(bindObj(seq, PgCatalog.OWNED_SQL, ns));
+    }
     const notnull = want.attributes.get(PgCatalog.NOTNULL) === "true";
     if (!notnull) {
         return [new PlannedChange(0, id, ChangeAction.CREATE,
-                ChangeSafety.ADDITIVE, [bind(alter, ns)],
+                ChangeSafety.ADDITIVE, statements,
                 want.definition, "missing nullable column " + id.name,
                 false, LOCK_EXCLUSIVE)];
     }
     const defexpr = want.attributes.get(PgCatalog.DEFAULT);
     if (defexpr !== undefined && PgIdentifiers.isConstantDefault(defexpr)) {
         return [new PlannedChange(0, id, ChangeAction.CREATE,
-                ChangeSafety.ADDITIVE, [bind(alter, ns)],
+                ChangeSafety.ADDITIVE, statements,
                 want.definition,
                 "missing NOT NULL column " + id.name + " with a constant default",
                 false, LOCK_EXCLUSIVE)];
     }
-    return [new PlannedChange(0, id, ChangeAction.ALTER,
-            ChangeSafety.DESTRUCTIVE, [], undefined,
-            "missing NOT NULL column " + id.name + " requires a manual change")];
+    if (defexpr !== undefined && PgIdentifiers.isTransactionTimeDefault(defexpr)) {
+        return [new PlannedChange(0, id, ChangeAction.CREATE,
+                ChangeSafety.ADDITIVE, statements, want.definition,
+                "missing NOT NULL column " + id.name + " with a transaction-time default",
+                false, LOCK_EXCLUSIVE)];
+    }
+    // PostgreSQL fills the rows or, with nothing to fill them with, refuses a
+    // table that has any; either way the stored data survives
+    return [new PlannedChange(0, id, ChangeAction.CREATE,
+            ChangeSafety.DESTRUCTIVE, statements, want.definition,
+            "missing NOT NULL column " + id.name + " (fills or fails on existing rows)",
+            false, new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true))];
+}
+
+/** The desired sequences `OWNED BY` this column. */
+function ownedSequences(column: ObjectId, desired: SchemaSnapshot): SchemaObject[] {
+    const tail = "." + PgIdentifiers.quote(column.parent ?? "") + "."
+            + PgIdentifiers.quote(column.name);
+    return [...desired.objects.values()].filter(o => o.id.kind === ObjectKind.SEQUENCE
+            && o.attributes.get(PgCatalog.OWNED_SQL)?.endsWith(tail) === true);
+}
+
+/** Whether to add the constraint `NOT VALID` first (6.4). */
+function stageable(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
+        options?: RenderOptions): boolean {
+    return options?.stagedConstraints === true
+            && (id.kind === ObjectKind.CHECK
+                    || (id.kind === ObjectKind.FOREIGN_KEY && !parentPartitioned(id, desired)))
+            && !/ NOT (VALID|ENFORCED)$/.test(want.definition.canonical);
+}
+
+function validateSql(id: ObjectId, ns: string): string {
+    return bind("ALTER TABLE " + TOKEN + "." + PgIdentifiers.quote(id.parent!)
+            + " VALIDATE CONSTRAINT " + PgIdentifiers.quote(id.name), ns);
+}
+
+/** `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` after the commit. */
+function stagedCreate(id: ObjectId, want: SchemaObject, ns: string,
+        safety: ChangeSafety, reason: string): PlannedChange[] {
+    return [
+        new PlannedChange(0, id, ChangeAction.CREATE, safety,
+                [bindObj(want, PgCatalog.CREATE_SQL, ns) + " NOT VALID"],
+                new Definition(want.definition.canonical + " NOT VALID"), reason, false,
+                new ChangeHazard(id.kind === ObjectKind.FOREIGN_KEY
+                        ? LockLevel.SHARE_ROW_EXCLUSIVE : LockLevel.ACCESS_EXCLUSIVE, false, false)),
+        new PlannedChange(0, id, ChangeAction.ALTER, safety, [validateSql(id, ns)],
+                want.definition, reason + " (validation)", true, VALIDATES_ONLINE)];
+}
+
+/** Whether this is the `DETACH` half of a partition that keeps its rows. */
+export function detaches(change: PlannedChange): boolean {
+    return change.action === ChangeAction.DROP
+            && change.target.kind === ObjectKind.PARTITION
+            && change.statements.some(s => s.startsWith("ALTER TABLE "));
+}
+
+/** A.6: a partition whose bound alone moved is detached and reattached with its rows. */
+function driftedPartition(id: ObjectId, want: SchemaObject,
+        difference: Difference, ns: string): PlannedChange[] {
+    const have = difference.actual?.canonical ?? "";
+    const canonical = want.definition.canonical;
+    const split = canonical.lastIndexOf(";partkey=");
+    const partkey = split < 0 ? "" : canonical.substring(split);
+    const samePartkey = split < 0 ? !have.includes(";partkey=") : have.endsWith(partkey);
+    if (have === canonical || !samePartkey) {
+        return [
+            new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
+                    [bindObj(want, PgCatalog.DROP_SQL, ns)],
+                    undefined, "drifted " + id, false, LOCK_EXCLUSIVE),
+            new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
+                    [bindObj(want, PgCatalog.CREATE_SQL, ns)],
+                    want.definition, "drifted " + id, false, LOCK_EXCLUSIVE)];
+    }
+    const alter = "ALTER TABLE " + TOKEN + "." + PgIdentifiers.quote(id.parent!);
+    const child = TOKEN + "." + PgIdentifiers.quote(id.name);
+    const bound = canonical.substring("bound=".length, canonical.length - partkey.length);
+    const reason = "drifted " + id + " (bound moved, rows kept)";
+    return [
+        new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
+                [bind(alter + " DETACH PARTITION " + child, ns)],
+                undefined, reason, false, LOCK_EXCLUSIVE),
+        new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
+                [bind(alter + " ATTACH PARTITION " + child + " " + bound, ns)],
+                want.definition, reason, false, VALIDATES_EXCLUSIVE)];
+}
+
+/**
+ * Privileges on an object that carries only its built-in defaults: routines
+ * and types start out usable by PUBLIC, which the script may have revoked.
+ */
+function missingPrivileges(id: ObjectId, want: SchemaObject, ns: string): PlannedChange[] {
+    const reason = "missing privileges on " + id;
+    const target = bindObj(want, PgCatalog.GRANT_TARGET, ns);
+    const plain = !want.attributes.has(PgCatalog.GRANT_COLUMN)
+            && !want.attributes.has(PgCatalog.GRANT_PREFIX);
+    const changes = privilegesChanges(id, want, builtInGrants(want, target), ns, reason);
+    if (changes.length > 0) {
+        return changes;
+    }
+    // the defaults are what is wanted, but spelled out: any statement does that
+    const granted = privilegesChanges(id, want, [], ns, reason);
+    return granted.length > 0 || !plain ? granted
+            : [new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
+                    ["REVOKE ALL PRIVILEGES ON " + target + " FROM PUBLIC"],
+                    want.definition, reason)];
 }
 
 // ---- DRIFTED ----------------------------------------------------------
@@ -294,8 +407,8 @@ function driftedMatview(id: ObjectId, want: SchemaObject, ns: string): PlannedCh
 }
 
 /**
- * A.6: an enum's labels append in place — a pure in-order suffix
- * addition renders one `ALTER TYPE ... ADD VALUE` per new label
+ * A.6: an enum gains labels in place — when the existing ones keep
+ * their order, each new label renders one `ALTER TYPE ... ADD VALUE`
  * (`ADDITIVE`); a removed or reordered label cannot be altered
  * in place and stays a manual change (`DESTRUCTIVE`).
  */
@@ -304,21 +417,26 @@ function driftedEnum(id: ObjectId, want: SchemaObject,
     const have = enumLabels(difference.actual?.canonical ?? "");
     const wantLabels = enumLabels(want.definition.canonical);
     if (wantLabels.length > have.length
-            && arrayEquals(have, wantLabels.slice(0, have.length))) {
+            && arrayEquals(have, wantLabels.filter(l => have.includes(l)))) {
         const qName = TOKEN + "." + PgIdentifiers.quote(id.name);
-        const statements = wantLabels.slice(have.length)
-                .map(l => "ALTER TYPE " + qName + " ADD VALUE " + literal(l))
-                .map(s => bind(s, ns));
+        const statements: string[] = [];
+        for (const [i, label] of wantLabels.entries()) {
+            if (!have.includes(label)) {
+                const next = wantLabels.slice(i).find(l => have.includes(l));
+                statements.push(bind("ALTER TYPE " + qName + " ADD VALUE " + literal(label)
+                        + (next === undefined ? "" : " BEFORE " + literal(next)), ns));
+            }
+        }
         return [new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.ADDITIVE,
                 statements, want.definition,
-                "drifted " + id + " (labels appended in order)")];
+                "drifted " + id + " (labels added)")];
     }
     return [new PlannedChange(0, id, ChangeAction.ALTER,
             ChangeSafety.DESTRUCTIVE, [], undefined,
             "drifted " + id + " (removed or reordered labels) requires a manual change")];
 }
 
-const ADD_VALUE = /^ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')$/s;
+const ADD_VALUE = /^ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')(?: BEFORE '(?:[^']|'')*')?$/s;
 
 /**
  * Whether `change` appends an enum label whose literal another applied change
@@ -496,6 +614,16 @@ function drifted(id: ObjectId, want: SchemaObject,
         case ObjectKind.FOREIGN_KEY:
         case ObjectKind.CHECK:
         case ObjectKind.EXCLUSION:
+            if (difference.actual?.canonical === want.definition.canonical + " NOT VALID") {
+                return [new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
+                        [validateSql(id, ns)], want.definition,
+                        "drifted " + id + " (not validated yet)",
+                        options?.stagedConstraints === true, VALIDATES_ONLINE)];
+            }
+            if (stageable(id, want, desired, options)) {
+                return [constraintRecreate(id, want, ns, "drifted " + id)[0]!,
+                        ...stagedCreate(id, want, ns, ChangeSafety.REBUILD, "drifted " + id)];
+            }
             return constraintRecreate(id, want, ns, "drifted " + id);
         case ObjectKind.VIEW:
         case ObjectKind.TRIGGER:
@@ -510,13 +638,7 @@ function drifted(id: ObjectId, want: SchemaObject,
             return recreate(id, want, ns, "drifted " + id);
         // a bound change re-homes rows — DESTRUCTIVE, not REBUILD
         case ObjectKind.PARTITION:
-            return [
-                new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
-                        [bindObj(want, PgCatalog.DROP_SQL, ns)],
-                        undefined, "drifted " + id, false, LOCK_EXCLUSIVE),
-                new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
-                        [bindObj(want, PgCatalog.CREATE_SQL, ns)],
-                        want.definition, "drifted " + id, false, LOCK_EXCLUSIVE)];
+            return driftedPartition(id, want, difference, ns);
         // no local data — a server/options change is a plain drop+create
         case ObjectKind.FOREIGN_TABLE:
             return [
@@ -553,7 +675,8 @@ function drifted(id: ObjectId, want: SchemaObject,
         case ObjectKind.DEFAULT_PRIVILEGES:
             return privilegesChanges(id, want,
                     aclTokens(difference.actual?.canonical ?? ""),
-                    ns, "drifted privileges on " + id);
+                    ns, "drifted privileges on " + id,
+                    columnGrantsBeside(id, desired));
         case ObjectKind.SEQUENCE: {
             const statements: string[] = [];
             const options = want.attributes.get(PgCatalog.OPTIONS_SQL);
@@ -578,10 +701,16 @@ function drifted(id: ObjectId, want: SchemaObject,
         }
         case ObjectKind.ROUTINE: {
             const haveDef = difference.actual?.canonical ?? "";
+            if (haveDef === want.definition.canonical) {
+                return recreate(id, want, ns, "drifted " + id); // rebuilt for a dependency
+            }
             const wantProcedure =
                     (want.attributes.get(PgCatalog.PROKIND) ?? "f") === "p";
             const haveProcedure = haveDef.startsWith(
                     "CREATE OR REPLACE PROCEDURE");
+            if (!replaceableArguments(haveDef, want.definition.canonical)) {
+                return recreate(id, want, ns, "drifted " + id + " (parameters changed)");
+            }
             // a procedure has no RETURNS clause to compare; a function
             // alters in place only while its return type is unchanged
             const inPlace = wantProcedure
@@ -617,6 +746,21 @@ function drifted(id: ObjectId, want: SchemaObject,
 }
 
 /**
+ * What the core must recreate around a column's type change: PostgreSQL
+ * refuses it while one of these uses the column. A generated column cannot be
+ * recreated, so it makes the change a manual one.
+ */
+const TYPE_CHANGE_BLOCKERS: ReadonlySet<ObjectKind> = new Set([
+    ObjectKind.VIEW, ObjectKind.MATERIALIZED_VIEW, ObjectKind.RULE,
+    ObjectKind.POLICY, ObjectKind.TRIGGER, ObjectKind.COLUMN]);
+
+export function mustRebuildAround(change: PlannedChange, dependent: ObjectId): boolean {
+    return change.target.kind === ObjectKind.COLUMN && TYPE_CHANGE_BLOCKERS.has(dependent.kind)
+            && change.statements.some(s =>
+                    /^ALTER TABLE \S.* ALTER COLUMN "(?:[^"]|"")*" TYPE /.test(s));
+}
+
+/**
  * The GRANT/REVOKE statement list converging a PRIVILEGES object's acl
  * token set onto the desired one (`grantee:PRIVILEGE[*]`, A.5).
  * Implicit owner rights (`<owner>` grantees) are skipped — they
@@ -624,17 +768,31 @@ function drifted(id: ObjectId, want: SchemaObject,
  * renders `REVOKE GRANT OPTION FOR` so the base privilege stays.
  */
 function privilegesChanges(id: ObjectId, want: SchemaObject,
-        actual: readonly string[], ns: string, reason: string): PlannedChange[] {
-    const target = bindObj(want, PgCatalog.GRANT_TARGET, ns);
+        actual: readonly string[], ns: string, reason: string,
+        columnGrants: readonly SchemaObject[] = []): PlannedChange[] {
+    const stmts = privilegeStatements(want, aclTokens(want.definition.canonical),
+            actual, ns, columnGrants);
+    return stmts.length === 0 ? [] : [new PlannedChange(0, id, ChangeAction.ALTER,
+            ChangeSafety.REBUILD, stmts, want.definition, reason)];
+}
+
+/**
+ * The statements taking `target`'s grants from `actual` to `desired`. Revoking
+ * a table privilege also revokes it on every column, so the `columnGrants`
+ * that hold it are granted again.
+ */
+function privilegeStatements(object: SchemaObject, desired: readonly string[],
+        actual: readonly string[], ns: string,
+        columnGrants: readonly SchemaObject[]): string[] {
+    const target = bindObj(object, PgCatalog.GRANT_TARGET, ns);
     // a column-level grant parenthesizes its column after the privilege
     // word: GRANT SELECT ("c") ON TABLE t — absent on object-level grants
-    const column = want.attributes.get(PgCatalog.GRANT_COLUMN);
+    const column = object.attributes.get(PgCatalog.GRANT_COLUMN);
     const colClause = column === undefined ? "" : " (" + bind(column, ns) + ")";
     // a scoped default-privileges object prefixes every statement with
     // ALTER DEFAULT PRIVILEGES FOR ROLE "r" IN SCHEMA "ns"
-    const prefix = want.attributes.get(PgCatalog.GRANT_PREFIX);
+    const prefix = object.attributes.get(PgCatalog.GRANT_PREFIX);
     const pfx = prefix === undefined ? "" : bind(prefix, ns) + " ";
-    const desired = aclTokens(want.definition.canonical);
     const stmts: string[] = [];
     for (const tok of desired) {
         const g = grantee(tok);
@@ -672,11 +830,37 @@ function privilegesChanges(id: ObjectId, want: SchemaObject,
         }
         // else: held bare, wanted grantable — the GRANT above upgrades it
     }
-    if (stmts.length === 0) {
+    for (const column of columnGrants) {
+        const lost = aclTokens(column.definition.canonical).filter(tok =>
+                actual.some(t => tokenSansOption(t) === tokenSansOption(tok)
+                        && !desired.includes(t)));
+        stmts.push(...privilegeStatements(column, lost, [], ns, []));
+    }
+    return stmts;
+}
+
+/** The column grants beside a relation's own grant, other than those being pruned. */
+function columnGrantsBeside(id: ObjectId, snapshot: SchemaSnapshot,
+        options?: RenderOptions): SchemaObject[] {
+    const object = snapshot.objects.get(id);
+    if (object === undefined || object.attributes.has(PgCatalog.GRANT_COLUMN)) {
         return [];
     }
-    return [new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
-            [...stmts], want.definition, reason)];
+    const pruned = new ObjectSet(options?.approvedDrops ?? []);
+    return [...snapshot.objects.values()]
+            .filter(o => o.id.kind === ObjectKind.PRIVILEGES && !pruned.has(o.id)
+                    && o.attributes.has(PgCatalog.GRANT_COLUMN)
+                    && o.attributes.get(PgCatalog.GRANT_TARGET)
+                            === object.attributes.get(PgCatalog.GRANT_TARGET))
+            .sort((a, b) => ObjectIds.ORDER(a.id, b.id));
+}
+
+/** The grants an object has before any `GRANT` or `REVOKE` (A.5). */
+function builtInGrants(object: SchemaObject, target: string): string[] {
+    return object.attributes.has(PgCatalog.GRANT_COLUMN)
+                    || object.attributes.has(PgCatalog.GRANT_PREFIX) ? []
+            : /^(FUNCTION|PROCEDURE|ROUTINE) /.test(target) ? ["PUBLIC:EXECUTE"]
+            : /^(TYPE|DOMAIN) /.test(target) ? ["PUBLIC:USAGE"] : [];
 }
 
 /** The `grantee:PRIVILEGE[*]` token list of a `privileges=` canonical. */
@@ -1013,6 +1197,29 @@ function bind(sql: string, ns: string): string {
     return sql.replaceAll(TOKEN, PgIdentifiers.quote(ns));
 }
 
+/**
+ * Whether `CREATE OR REPLACE` accepts the change in the argument list: it may
+ * name an unnamed parameter and add or change defaults, nothing else.
+ */
+function replaceableArguments(have: string, want: string): boolean {
+    const before = routineArguments(have);
+    const after = routineArguments(want);
+    return before.length === after.length && before.every((b, i) => {
+        const a = after[i]!;
+        return (a.declaration === b.declaration || a.declaration.endsWith(" " + b.declaration))
+                && (a.hasDefault || !b.hasDefault);
+    });
+}
+
+/** The parameters of a `pg_get_functiondef` text. */
+function routineArguments(functionDef: string)
+        : { declaration: string; hasDefault: boolean }[] {
+    return PgSql.argumentList(functionDef).map(arg => {
+        const at = arg.indexOf(" DEFAULT ");
+        return { declaration: (at < 0 ? arg : arg.substring(0, at)).trim(), hasDefault: at >= 0 };
+    });
+}
+
 /** Extracts the `RETURNS <type>` clause from a normalised function definition. */
 function returnTypeOf(functionDef: string): string | null {
     const m = /\bRETURNS (.+?) LANGUAGE\b/.exec(functionDef);
@@ -1052,10 +1259,12 @@ function unexpected(id: ObjectId, have: SchemaObject,
             // name — the old one no longer exists once the rename ran
             const parent = options?.renamedParents?.get(id.parent ?? "")
                     ?? id.parent ?? "";
-            const routed = partitionParent(parent, actual);
+            if (partitionParent(parent, actual) !== null) {
+                return []; // goes with the partitioned table's column
+            }
             return [new PlannedChange(0, id, ChangeAction.DROP, safety,
                     [bind("ALTER TABLE " + TOKEN + "."
-                            + PgIdentifiers.quote(routed ?? parent)
+                            + PgIdentifiers.quote(parent)
                             + " DROP COLUMN " + PgIdentifiers.quote(id.name), ns)],
                     undefined, reason, false, LOCK_EXCLUSIVE)];
         }
@@ -1091,18 +1300,10 @@ function unexpected(id: ObjectId, have: SchemaObject,
         }
         case ObjectKind.PRIVILEGES:
         case ObjectKind.DEFAULT_PRIVILEGES: {
-            const target = bindObj(have, PgCatalog.GRANT_TARGET, ns);
-            const prefix = have.attributes.get(PgCatalog.GRANT_PREFIX);
-            const pfx = prefix === undefined ? "" : bind(prefix, ns) + " ";
-            const stmts: string[] = [];
-            for (const tok of aclTokens(have.definition.canonical)) {
-                const g = grantee(tok);
-                if (g === "<owner>") {
-                    continue;
-                }
-                stmts.push(pfx + "REVOKE ALL PRIVILEGES ON " + target
-                        + " FROM " + granteeSql(g));
-            }
+            const stmts = privilegeStatements(have,
+                    builtInGrants(have, bindObj(have, PgCatalog.GRANT_TARGET, ns)),
+                    aclTokens(have.definition.canonical), ns,
+                    columnGrantsBeside(id, actual, options));
             if (stmts.length === 0) {
                 return [];
             }
@@ -1193,7 +1394,7 @@ function indexDrop(id: ObjectId, have: SchemaObject,
                 false, LOCK_EXCLUSIVE);
     }
     return new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.REBUILD,
-            [drop.replace(/^DROP\s+INDEX\s/, "DROP INDEX CONCURRENTLY ")],
+            [drop.replace(/^DROP\s+INDEX\s/, "DROP INDEX CONCURRENTLY IF EXISTS ")],
             undefined, reason, true, INDEX_CONCURRENT);
 }
 
@@ -1220,7 +1421,7 @@ function renameSql(from: ObjectId, to: ObjectId): string | null {
     const qFrom = TOKEN + "." + PgIdentifiers.quote(from.name);
     const qNew = PgIdentifiers.quote(to.name);
     const qParent = from.parent === undefined ? null
-            : TOKEN + "." + PgIdentifiers.quote(from.parent);
+            : TOKEN + "." + PgIdentifiers.quote(to.parent ?? from.parent); // renamed first
     switch (from.kind) {
         case ObjectKind.TABLE:
         case ObjectKind.PARTITION:
@@ -1314,6 +1515,9 @@ export function renderRename(from: ObjectId, to: ObjectId,
 
 export function coveredChildren(created: Difference,
         desired: SchemaSnapshot): Iterable<ObjectId> {
+    if (created.id.kind === ObjectKind.COLUMN) {
+        return ownedSequences(created.id, desired).map(o => o.id);
+    }
     if (created.id.kind !== ObjectKind.TABLE
             && created.id.kind !== ObjectKind.PARTITION
             && created.id.kind !== ObjectKind.FOREIGN_TABLE) {

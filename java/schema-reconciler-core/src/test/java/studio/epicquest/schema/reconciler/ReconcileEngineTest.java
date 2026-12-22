@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -274,6 +275,67 @@ class ReconcileEngineTest {
         assertTrue(report.reported().stream().anyMatch(c -> c.target().equals(v)),
                 "view depending on an unsupported routine must be demoted");
         assertFalse(db.objectsIn(NS).containsKey(v));
+    }
+
+    /** Every change approved, but AGGREGATE objects neither supported nor fatal. */
+    private ReconcileReport withUnsupportedAggregate(String actual, String desired) {
+        db.executeDirect(NS, actual);
+        final var kinds = EnumSet.allOf(ObjectKind.class);
+        kinds.remove(ObjectKind.AGGREGATE);
+        final var narrow = new FakeDialect(db, kinds) {
+            @Override
+            public boolean mustRebuildAround(PlannedChange change, ObjectId dependent) {
+                return change.target().kind() == ObjectKind.SEQUENCE
+                        && dependent.kind() == ObjectKind.VIEW;
+            }
+        };
+        return SchemaReconciler.builder()
+                .dataSource(db.dataSource()).namespace(NS)
+                .desiredState(DesiredState.ofScript(desired)).dialect(narrow)
+                .policy(ReconcilePolicy.defaults().withDestructive(Decision.APPLY)
+                        .withUnsupported(Decision.REPORT)).build().reconcile();
+    }
+
+    @Test
+    void aRecreateIsDemotedWhileADependentItTakesAlongIsBlocked() {
+        final var report = withUnsupportedAggregate(
+                "CREATE ROUTINE f DEF f_v1; CREATE VIEW v REQUIRES ROUTINE:f DEF v_v1",
+                "CREATE AGGREGATE z DEF z_v1; CREATE ROUTINE f DEF f_v2;"
+                        + " CREATE VIEW v REQUIRES ROUTINE:f,AGGREGATE:z DEF v_v2");
+        assertEquals(List.of(), report.applied());
+        assertEquals(4, report.reported().size(), "both recreate pairs are reported");
+    }
+
+    @Test
+    void anAlterationIsDemotedWhileADependentItRebuildsIsBlocked() {
+        final var report = withUnsupportedAggregate(
+                "CREATE SEQUENCE s DEF s_v1; CREATE VIEW v REQUIRES SEQUENCE:s DEF v_v1",
+                "CREATE AGGREGATE z DEF z_v1; CREATE SEQUENCE s DEF s_v2;"
+                        + " CREATE VIEW v REQUIRES SEQUENCE:s,AGGREGATE:z DEF v_v2");
+        assertEquals(List.of(), report.applied());
+    }
+
+    @Test
+    void aPrunedObjectIsDemotedWhileAReportedDropStillUsesIt() {
+        db.executeDirect(NS, "CREATE TYPE e DEF e_v1; CREATE TABLE t DEF t_v1;"
+                + " CREATE COLUMN t.c REQUIRES TYPE:e DEF c_v1");
+        final var report = reconciler("CREATE TABLE t DEF t_v1", ReconcilePolicy.defaults()
+                .withPrune(true).withDestructive(Decision.REPORT)).reconcile();
+        assertEquals(List.of("COLUMN t.c", "TYPE e"), report.reported().stream()
+                .map(c -> c.target().toString()).sorted().toList());
+        assertEquals(List.of(), report.applied());
+    }
+
+    @Test
+    void pruningLeavesTheContentsOfAnUnsupportedObjectAlone() {
+        db.executeDirect(NS, "CREATE OTHER inherited:ch DEF ch_v1;"
+                + " CREATE COLUMN ch.k REQUIRES OTHER:inherited:ch DEF k_v1");
+        final var report = reconciler("CREATE TABLE t DEF t_v1", ReconcilePolicy.defaults()
+                .withPrune(true).withDestructive(Decision.APPLY)
+                .withUnsupported(Decision.REPORT)).reconcile();
+        assertEquals(List.of("TABLE t"),
+                report.applied().stream().map(c -> c.target().toString()).toList());
+        assertTrue(db.objectsIn(NS).containsKey(new ObjectId(ObjectKind.COLUMN, "k", "ch")));
     }
 
     @Test

@@ -40,6 +40,18 @@ public final class PgIdentifiers {
         return '"' + identifier.replace("\"", "\"\"") + '"';
     }
 
+    private static final Pattern TRANSACTION_TIME = Pattern.compile(
+            "(?:now|transaction_timestamp|statement_timestamp)\\(\\)"
+                    + "|(?:CURRENT_(?:DATE|TIME|TIMESTAMP)|LOCALTIME(?:STAMP)?)(?:\\(\\d\\))?");
+
+    /**
+     * A default PostgreSQL evaluates once per statement and that cannot fail
+     * (A.6): one of the transaction-time functions, with nothing around it.
+     */
+    public static boolean isTransactionTimeDefault(String expression) {
+        return expression != null && TRANSACTION_TIME.matcher(expression.strip()).matches();
+    }
+
     /**
      * The conservative lexical rule of spec A.6: a default is constant only if
      * it is a numeric literal, a boolean literal, {@code NULL}, or a quoted

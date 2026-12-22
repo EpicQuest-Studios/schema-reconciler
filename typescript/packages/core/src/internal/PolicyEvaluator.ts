@@ -1,9 +1,12 @@
 import { Decision } from "../Decision.ts";
 import { PolicyViolationException } from "../PolicyViolationException.ts";
-import type { ReconcilePolicy } from "../ReconcilePolicy.ts";
+import type { DestructiveAction, ReconcilePolicy } from "../ReconcilePolicy.ts";
+import { ChangeAction } from "../model/ChangeAction.ts";
+import { ChangeSafety } from "../model/ChangeSafety.ts";
 import type { Difference } from "../model/Difference.ts";
 import { DifferenceType } from "../model/DifferenceType.ts";
 import type { ObjectId } from "../model/ObjectId.ts";
+import { ObjectKind } from "../model/ObjectKind.ts";
 import type { PlannedChange } from "../model/PlannedChange.ts";
 import type { ReconcilePlan } from "../model/ReconcilePlan.ts";
 import type { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
@@ -11,6 +14,7 @@ import { ObjectMap } from "../model/ObjectMap.ts";
 import { ObjectSet } from "../model/ObjectSet.ts";
 import type { Dialect } from "../spi/Dialect.ts";
 import { Dependencies } from "./Dependencies.ts";
+import type { Coverage } from "./PlanBuilder.ts";
 
 /** Decisions per change, and which object blocked each demoted change. */
 export interface Evaluation {
@@ -32,11 +36,29 @@ export class PolicyEvaluator {
         this.policy = policy;
     }
 
-    evaluate(plan: ReconcilePlan, actual: SchemaSnapshot, desired: SchemaSnapshot): Evaluation {
+    evaluate(plan: ReconcilePlan, actual: SchemaSnapshot, desired: SchemaSnapshot,
+             covered: Coverage = new ObjectMap()): Evaluation {
+        const byTarget = new ObjectMap<PlannedChange[]>();
+        for (const c of plan.changes) {
+            let list = byTarget.get(c.target);
+            if (list === undefined) {
+                list = [];
+                byTarget.set(c.target, list);
+            }
+            list.push(c);
+        }
+
         const decisions = new Map<PlannedChange, Decision>();
         let fail = false;
         for (const change of plan.changes) {
-            let decision = this.policy.decisionFor(change.safety);
+            let decision = this.decisionFor(change, byTarget.get(change.target)!);
+            // a compound change that also drops columns needs their approval too
+            for (const [id, expected] of covered.get(change.target) ?? []) {
+                if (id.kind === ObjectKind.COLUMN && expected === undefined
+                        && !id.equals(change.target)) {
+                    decision = stricter(decision, this.policy.destructiveDecision(id, "drop"));
+                }
+            }
             if (change.isManual && decision === Decision.APPLY) {
                 decision = Decision.FAIL;
             }
@@ -54,16 +76,6 @@ export class PolicyEvaluator {
                     plan);
         }
 
-        const byTarget = new ObjectMap<PlannedChange[]>();
-        for (const c of plan.changes) {
-            let list = byTarget.get(c.target);
-            if (list === undefined) {
-                list = [];
-                byTarget.set(c.target, list);
-            }
-            list.push(c);
-        }
-
         const blocked = new ObjectSet();
         for (const [c, d] of decisions) {
             if (d !== Decision.APPLY) {
@@ -77,7 +89,10 @@ export class PolicyEvaluator {
         }
 
         const demotedBy = new Map<PlannedChange, ObjectId>();
-        const desiredDeps = Dependencies.prerequisitesOf(this.dialect, desired);
+        const actualDeps = Dependencies.prerequisitesOf(this.dialect, actual);
+        const actualDependents = Dependencies.reverse(actualDeps);
+        const desiredDeps = Dependencies.withPreserved(plan.changes,
+                Dependencies.prerequisitesOf(this.dialect, desired), actualDeps);
         let changed = true;
         while (changed) {
             changed = false;
@@ -85,7 +100,17 @@ export class PolicyEvaluator {
                 if (decisions.get(change) !== Decision.APPLY) {
                     continue;
                 }
-                const blocker = blockedPrerequisite(change.target, desiredDeps, blocked);
+                const users = [...actualDependents.get(change.target) ?? []]
+                        .filter(id => blocked.has(id));
+                const standalone = change.action === ChangeAction.DROP
+                        && !desired.objects.has(change.target);
+                // a drop needs every change that ends a use of its target, and an
+                // alteration those of the dependents that are rebuilt around it
+                const blocker = (standalone ? undefined
+                                : blockedPrerequisite(change.target, desiredDeps, blocked))
+                        ?? users.find(id => change.action === ChangeAction.DROP
+                                ? this.dialect.keepsObject?.(change) !== true
+                                : this.dialect.mustRebuildAround?.(change, id) === true);
                 if (blocker === undefined) {
                     continue;
                 }
@@ -103,6 +128,34 @@ export class PolicyEvaluator {
         }
         return { decisions, demotedBy };
     }
+
+    /**
+     * A {@code DESTRUCTIVE} change answers to the object it really affects:
+     * both halves of a recreate share one action, a pair that keeps the object
+     * alters it, and a compound change is approved through its owner.
+     */
+    private decisionFor(change: PlannedChange, siblings: readonly PlannedChange[]): Decision {
+        if (change.safety !== ChangeSafety.DESTRUCTIVE) {
+            return this.policy.decisionFor(change.safety);
+        }
+        const target = this.dialect.approvalTarget?.(change) ?? change.target;
+        const drop = siblings.find(c => c.action === ChangeAction.DROP);
+        let action = change.action.toLowerCase() as DestructiveAction;
+        if (!target.equals(change.target)
+                || (drop !== undefined && this.dialect.keepsObject?.(drop) === true)) {
+            action = "alter";
+        } else if (change.action !== ChangeAction.ALTER && drop !== undefined
+                && siblings.some(c => c.action === ChangeAction.CREATE)) {
+            action = "recreate";
+        }
+        return this.policy.destructiveDecision(target, action);
+    }
+}
+
+const STRICTNESS = [Decision.APPLY, Decision.REPORT, Decision.FAIL];
+
+function stricter(a: Decision, b: Decision): Decision {
+    return STRICTNESS.indexOf(b) > STRICTNESS.indexOf(a) ? b : a;
 }
 
 function equalInActual(difference: Difference, actual: SchemaSnapshot): boolean {

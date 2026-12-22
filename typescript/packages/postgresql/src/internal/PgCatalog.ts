@@ -57,6 +57,7 @@ export const DUMP_SQL = "dumpSql";
 
 export async function read(conn: SqlConnection, namespace: string): Promise<SchemaSnapshot> {
     await conn.execute("SET LOCAL search_path = " + PgIdentifiers.quote(namespace));
+    const settings = await conn.query<Row>(PgQueries.get("pin_settings"), []);
 
     const data = new Data(namespace);
     data.serverMajor = (await conn.metadata()).databaseMajorVersion;
@@ -89,6 +90,11 @@ export async function read(conn: SqlConnection, namespace: string): Promise<Sche
     data.depInvalidPartitionedIndexesOnPartitions();
     await data.loadExternalDependents(conn);
     data.computeDumpSql();
+    for (const { name, before, pinned } of settings) {
+        if (before !== pinned) {
+            await conn.query(PgQueries.get("restore_setting"), [name, before]);
+        }
+    }
     return data.snapshot();
 }
 
@@ -653,6 +659,7 @@ class Data {
                                 + (partkey !== null
                                         ? ";partkey=" + partkey : ""),
                         new Map([
+                                ...(partkey !== null ? [[PARTKEY, partkey] as const] : []),
                                 [CREATE_SQL, "CREATE TABLE " + qName
                                         + " PARTITION OF "
                                         + this.tableRef(id.parent!)
@@ -2680,6 +2687,18 @@ class Data {
             }
             this.depTableForCoveredChild(table, ref);
         }
+        // everything that uses a single column -> that column
+        for (const row of await conn.query<Row>(
+                PgQueries.get("dep_column"), [this.ns])) {
+            const table = this.relByOid.get(num(row.tbl));
+            if (table === undefined || table.kind === ObjectKind.OTHER) {
+                continue;
+            }
+            const column = new ObjectId(ObjectKind.COLUMN, str(row.col), table.name);
+            if (this.objects.has(column)) {
+                this.dep(this.columnUser(row, table), column);
+            }
+        }
         // partition children (tables and indexes) -> their parents
         for (const row of await conn.query<Row>(
                 PgQueries.get("dep_partition"), [this.ns])) {
@@ -2707,6 +2726,28 @@ class Data {
                     : refcls === "pg_ts_template" ? this.tmplByOid.get(ref)
                     : this.byOid(ref);
             this.dep(from, to);
+        }
+    }
+
+    /** The object a `dep_column` row is about, if it is one of ours. */
+    private columnUser(row: Row, table: ObjectId): ObjectId | undefined {
+        const oid = num(row.objid);
+        switch (str(row.cls)) {
+            case "pg_constraint": return this.conByOid.get(oid);
+            case "pg_statistic_ext": return this.stxByOid.get(oid);
+            case "pg_trigger": return this.tgByOid.get(oid);
+            case "pg_policy": return this.polByOid.get(oid);
+            case "pg_proc": return this.procByOid.get(oid);
+            case "pg_rewrite": return row.viewer == null
+                    ? this.ruleByOid.get(oid) : this.relByOid.get(num(row.viewer));
+            case "pg_attrdef": {
+                const generated = new ObjectId(ObjectKind.COLUMN, str(row.gencol), table.name);
+                return this.objects.has(generated) ? generated : undefined;
+            }
+            default: {
+                const index = this.relByOid.get(oid);
+                return index?.kind === ObjectKind.INDEX ? index : undefined;
+            }
         }
     }
 

@@ -2,6 +2,7 @@ package pg
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,9 @@ var indexBuild = model.ChangeHazard{LockLevel: model.LockShare}
 
 // `CREATE/DROP INDEX CONCURRENTLY` — SHARE UPDATE EXCLUSIVE, off-transaction.
 var indexConcurrent = model.ChangeHazard{LockLevel: model.LockShareUpdateExclusive}
+
+// `VALIDATE CONSTRAINT` scans the rows while reads and writes go on.
+var validatesOnline = model.ChangeHazard{LockLevel: model.LockShareUpdateExclusive, ValidatesRows: true}
 
 // An `ALTER COLUMN TYPE` whose cast is not binary-compatible rewrites the table.
 var rewrites = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true}
@@ -96,6 +100,9 @@ func missing(id model.ObjectId, want model.SchemaObject,
 		return []model.PlannedChange{ch}, nil
 	case model.KindPrimaryKey, model.KindUnique, model.KindForeignKey,
 		model.KindCheck, model.KindExclusion:
+		if stageable(id, want, desired, options) {
+			return stagedCreate(id, want, qns, model.SafetyAdditive, "missing "+id.String())
+		}
 		stmts, err := createStatements(want, qns)
 		if err != nil {
 			return nil, err
@@ -156,7 +163,7 @@ func missing(id model.ObjectId, want model.SchemaObject,
 			model.SafetyRebuild, []string{s}, defOf(want),
 			"missing ownership on "+id.String(), false, model.HazardNone)}, nil
 	case model.KindPrivileges, model.KindDefaultPrivileges:
-		return privilegesChanges(id, want, nil, qns, "missing privileges on "+id.String())
+		return missingPrivileges(id, want, qns)
 	case model.KindSequence:
 		var statements []string
 		s, err := bindObj(want, AttrCreateSQL, qns)
@@ -341,8 +348,8 @@ func tablePersistence(desired model.SchemaSnapshot, table model.ObjectId) string
 	return def[idx+15 : idx+16]
 }
 
-// missingColumn — A.6: ADD COLUMN — additive for nullable or
-// constant-default columns, manual otherwise.
+// missingColumn — A.6: ADD COLUMN — additive for nullable columns and
+// constant or transaction-time defaults, destructive otherwise.
 func missingColumn(id model.ObjectId, want model.SchemaObject,
 	desired model.SchemaSnapshot, qns string) ([]model.PlannedChange, error) {
 	parent := id.Parent
@@ -359,22 +366,195 @@ func missingColumn(id model.ObjectId, want model.SchemaObject,
 	}
 	alter := "ALTER TABLE " + qns + "." + qParent +
 		" ADD COLUMN IF NOT EXISTS " + want.Attributes[AttrColumnSQL]
+	// a sequence the column owns has to exist before it and be tied to it after
+	var before, after []string
+	for _, seq := range ownedSequences(id, desired) {
+		create, err := bindObj(seq, AttrCreateSQL, qns)
+		if err != nil {
+			return nil, err
+		}
+		before = append(before, create)
+		after = append(after, bind(seq.Attributes[AttrOwnedSQL], qns))
+	}
+	statements := append(append(before, bind(alter, qns)), after...)
+	add := func(safety model.ChangeSafety, reason string, hazard model.ChangeHazard) []model.PlannedChange {
+		return []model.PlannedChange{pc(0, id, model.ChangeCreate, safety, statements,
+			defOf(want), reason, false, hazard)}
+	}
 	if want.Attributes[AttrNotnull] != "true" {
-		return []model.PlannedChange{pc(0, id, model.ChangeCreate,
-			model.SafetyAdditive, []string{bind(alter, qns)},
-			defOf(want), "missing nullable column "+id.Name,
-			false, lockExclusive)}, nil
+		return add(model.SafetyAdditive, "missing nullable column "+id.Name, lockExclusive), nil
 	}
-	if defexpr, ok := want.Attributes[AttrDefault]; ok && IsConstantDefault(defexpr) {
-		return []model.PlannedChange{pc(0, id, model.ChangeCreate,
-			model.SafetyAdditive, []string{bind(alter, qns)},
-			defOf(want), "missing NOT NULL column "+id.Name+" with a constant default",
-			false, lockExclusive)}, nil
+	defexpr, hasDefault := want.Attributes[AttrDefault]
+	if hasDefault && IsConstantDefault(defexpr) {
+		return add(model.SafetyAdditive, "missing NOT NULL column "+id.Name+
+			" with a constant default", lockExclusive), nil
 	}
-	return []model.PlannedChange{pc(0, id, model.ChangeAlter,
-		model.SafetyDestructive, nil, nil,
-		"missing NOT NULL column "+id.Name+" requires a manual change",
-		false, model.HazardNone)}, nil
+	if hasDefault && IsTransactionTimeDefault(defexpr) {
+		return add(model.SafetyAdditive, "missing NOT NULL column "+id.Name+
+			" with a transaction-time default", lockExclusive), nil
+	}
+	// PostgreSQL fills the rows or, with nothing to fill them with, refuses a
+	// table that has any; either way the stored data survives
+	return add(model.SafetyDestructive, "missing NOT NULL column "+id.Name+
+		" (fills or fails on existing rows)", model.ChangeHazard{
+		LockLevel: model.LockAccessExclusive, RewritesTable: true, ValidatesRows: true}), nil
+}
+
+// ownedSequences are the desired sequences `OWNED BY` this column, by name.
+func ownedSequences(column model.ObjectId, desired model.SchemaSnapshot) []model.SchemaObject {
+	qTable, tableErr := Quote(column.Parent)
+	qColumn, columnErr := Quote(column.Name)
+	if tableErr != nil || columnErr != nil {
+		return nil
+	}
+	tail := "." + qTable + "." + qColumn
+	var out []model.SchemaObject
+	for _, o := range desired.Objects {
+		if o.ID.Kind == model.KindSequence && strings.HasSuffix(o.Attributes[AttrOwnedSQL], tail) {
+			out = append(out, o)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID.Compare(out[j].ID) < 0 })
+	return out
+}
+
+const notValid = " NOT VALID"
+
+// stageable reports whether to add the constraint `NOT VALID` first (6.4).
+func stageable(id model.ObjectId, want model.SchemaObject, desired model.SchemaSnapshot,
+	options spi.RenderOptions) bool {
+	def := string(want.Definition)
+	return options.StagedConstraints &&
+		(id.Kind == model.KindCheck ||
+			(id.Kind == model.KindForeignKey && !parentPartitioned(id, desired))) &&
+		!strings.HasSuffix(def, notValid) && !strings.HasSuffix(def, " NOT ENFORCED")
+}
+
+func validateSQL(id model.ObjectId, qns string) (string, error) {
+	qTable, err := Quote(id.Parent)
+	if err != nil {
+		return "", err
+	}
+	qName, err := Quote(id.Name)
+	if err != nil {
+		return "", err
+	}
+	return "ALTER TABLE " + qns + "." + qTable + " VALIDATE CONSTRAINT " + qName, nil
+}
+
+// stagedCreate — `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`
+// after the commit.
+func stagedCreate(id model.ObjectId, want model.SchemaObject, qns string,
+	safety model.ChangeSafety, reason string) ([]model.PlannedChange, error) {
+	create, err := bindObj(want, AttrCreateSQL, qns)
+	if err != nil {
+		return nil, err
+	}
+	validate, err := validateSQL(id, qns)
+	if err != nil {
+		return nil, err
+	}
+	hazard := lockExclusive
+	if id.Kind == model.KindForeignKey {
+		hazard = lockRowExclusive
+	}
+	unvalidated := want.Definition + notValid
+	return []model.PlannedChange{
+		pc(0, id, model.ChangeCreate, safety, []string{create + notValid},
+			&unvalidated, reason, false, hazard),
+		pc(0, id, model.ChangeAlter, safety, []string{validate}, defOf(want),
+			reason+" (validation)", true, validatesOnline)}, nil
+}
+
+// Detaches reports whether this is the `DETACH` half of a partition that
+// keeps its rows.
+func Detaches(change model.PlannedChange) bool {
+	if change.Action != model.ChangeDrop || change.Target.Kind != model.KindPartition {
+		return false
+	}
+	for _, s := range change.Statements {
+		if strings.HasPrefix(s, "ALTER TABLE ") {
+			return true
+		}
+	}
+	return false
+}
+
+// driftedPartition — A.6: a partition whose bound alone moved is detached and
+// reattached with its rows; a changed partition key recreates it.
+func driftedPartition(id model.ObjectId, want model.SchemaObject,
+	difference model.Difference, qns string) ([]model.PlannedChange, error) {
+	have := actualCanonical(difference)
+	canonical := string(want.Definition)
+	const partkeyField = ";partkey="
+	bound, partkey := canonical, ""
+	if split := strings.LastIndex(canonical, partkeyField); split >= 0 {
+		bound, partkey = canonical[:split], canonical[split:]
+	}
+	samePartkey := !strings.Contains(have, partkeyField)
+	if partkey != "" {
+		samePartkey = strings.HasSuffix(have, partkey)
+	}
+	reason := "drifted " + id.String()
+	if have == canonical || !samePartkey {
+		drop, err := bindObj(want, AttrDropSQL, qns)
+		if err != nil {
+			return nil, err
+		}
+		create, err := bindObj(want, AttrCreateSQL, qns)
+		if err != nil {
+			return nil, err
+		}
+		return []model.PlannedChange{
+			pc(0, id, model.ChangeDrop, model.SafetyDestructive,
+				[]string{drop}, nil, reason, false, lockExclusive),
+			pc(0, id, model.ChangeCreate, model.SafetyDestructive,
+				[]string{create}, defOf(want), reason, false, lockExclusive)}, nil
+	}
+	qParent, err := Quote(id.Parent)
+	if err != nil {
+		return nil, err
+	}
+	qChild, err := Quote(id.Name)
+	if err != nil {
+		return nil, err
+	}
+	alter := "ALTER TABLE " + qns + "." + qParent
+	child := qns + "." + qChild
+	reason += " (bound moved, rows kept)"
+	return []model.PlannedChange{
+		pc(0, id, model.ChangeDrop, model.SafetyDestructive,
+			[]string{alter + " DETACH PARTITION " + child}, nil, reason, false, lockExclusive),
+		pc(0, id, model.ChangeCreate, model.SafetyDestructive,
+			[]string{alter + " ATTACH PARTITION " + child + " " +
+				bind(strings.TrimPrefix(bound, "bound="), qns)},
+			defOf(want), reason, false, validatesExclusive)}, nil
+}
+
+// missingPrivileges — privileges on an object that carries only its built-in
+// defaults: routines and types start out usable by PUBLIC, which the script
+// may have revoked.
+func missingPrivileges(id model.ObjectId, want model.SchemaObject, qns string) ([]model.PlannedChange, error) {
+	reason := "missing privileges on " + id.String()
+	target, err := bindObj(want, AttrGrantTarget, qns)
+	if err != nil {
+		return nil, err
+	}
+	_, column := want.Attributes[AttrGrantColumn]
+	_, scoped := want.Attributes[AttrGrantPrefix]
+	plain := !column && !scoped
+	changes, err := privilegesChanges(id, want, builtInGrants(want, target), qns, reason, nil)
+	if err != nil || len(changes) > 0 {
+		return changes, err
+	}
+	// the defaults are what is wanted, but spelled out: any statement does that
+	granted, err := privilegesChanges(id, want, nil, qns, reason, nil)
+	if err != nil || len(granted) > 0 || !plain {
+		return granted, err
+	}
+	return []model.PlannedChange{pc(0, id, model.ChangeAlter, model.SafetyRebuild,
+		[]string{"REVOKE ALL PRIVILEGES ON " + target + " FROM PUBLIC"},
+		defOf(want), reason, false, model.HazardNone)}, nil
 }
 
 // ---- DRIFTED ----------------------------------------------------------
@@ -408,7 +588,7 @@ func driftedMatview(id model.ObjectId, want model.SchemaObject,
 			statements, defOf(want), reason, false, lockExclusive)}, nil
 }
 
-var addValue = regexp.MustCompile(`(?s)^ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')$`)
+var addValue = regexp.MustCompile(`(?s)^ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')(?: BEFORE '(?:[^']|'')*')?$`)
 
 // AddsUsedLabel reports whether applying[index] appends an enum label whose
 // literal another applied change mentions. PostgreSQL rejects a new label
@@ -439,27 +619,42 @@ func AddsUsedLabel(index int, applying []model.PlannedChange) bool {
 	return false
 }
 
-// driftedEnum — A.6: an enum's labels append in place — a pure in-order
-// suffix addition renders one `ALTER TYPE ... ADD VALUE` per new label
+// driftedEnum — A.6: an enum gains labels in place — when the existing ones
+// keep their order, each new label renders one `ALTER TYPE ... ADD VALUE`
 // (`ADDITIVE`); a removed or reordered label cannot be altered
 // in place and stays a manual change (`DESTRUCTIVE`).
 func driftedEnum(id model.ObjectId, want model.SchemaObject,
 	difference model.Difference, qns string) ([]model.PlannedChange, error) {
 	have := enumLabels(actualCanonical(difference))
 	wantLabels := enumLabels(string(want.Definition))
-	if len(wantLabels) > len(have) && arrayEquals(have, wantLabels[:len(have)]) {
+	var kept []string
+	for _, l := range wantLabels {
+		if containsStr(have, l) {
+			kept = append(kept, l)
+		}
+	}
+	if len(wantLabels) > len(have) && arrayEquals(have, kept) {
 		qName, err := Quote(id.Name)
 		if err != nil {
 			return nil, err
 		}
 		var statements []string
-		for _, l := range wantLabels[len(have):] {
-			statements = append(statements,
-				bind("ALTER TYPE "+nsToken+"."+qName+" ADD VALUE "+sqlLiteral(l), qns))
+		for i, l := range wantLabels {
+			if containsStr(have, l) {
+				continue
+			}
+			add := "ALTER TYPE " + nsToken + "." + qName + " ADD VALUE " + sqlLiteral(l)
+			for _, next := range wantLabels[i:] {
+				if containsStr(have, next) {
+					add += " BEFORE " + sqlLiteral(next)
+					break
+				}
+			}
+			statements = append(statements, bind(add, qns))
 		}
 		return []model.PlannedChange{pc(0, id, model.ChangeAlter,
 			model.SafetyAdditive, statements, defOf(want),
-			"drifted "+id.String()+" (labels appended in order)",
+			"drifted "+id.String()+" (labels added)",
 			false, model.HazardNone)}, nil
 	}
 	return []model.PlannedChange{pc(0, id, model.ChangeAlter,
@@ -652,7 +847,21 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 		return indexRecreate(id, want, desired, qns, reason, options)
 	case model.KindPrimaryKey, model.KindUnique, model.KindForeignKey,
 		model.KindCheck, model.KindExclusion:
-		return constraintRecreate(id, want, qns, reason)
+		if actualCanonical(difference) == string(want.Definition)+notValid {
+			validate, err := validateSQL(id, qns)
+			if err != nil {
+				return nil, err
+			}
+			return []model.PlannedChange{pc(0, id, model.ChangeAlter, model.SafetyRebuild,
+				[]string{validate}, defOf(want), reason+" (not validated yet)",
+				options.StagedConstraints, validatesOnline)}, nil
+		}
+		recreated, err := constraintRecreate(id, want, qns, reason)
+		if err != nil || !stageable(id, want, desired, options) {
+			return recreated, err
+		}
+		staged, err := stagedCreate(id, want, qns, model.SafetyRebuild, reason)
+		return append(recreated[:1], staged...), err
 	case model.KindView, model.KindTrigger, model.KindPolicy,
 		model.KindStatistics, model.KindRule, model.KindCollation,
 		model.KindConversion, model.KindPublication, model.KindCast,
@@ -660,19 +869,7 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 		return recreate(id, want, qns, reason, false, lockExclusive)
 	// a bound change re-homes rows — DESTRUCTIVE, not REBUILD
 	case model.KindPartition:
-		drop, err := bindObj(want, AttrDropSQL, qns)
-		if err != nil {
-			return nil, err
-		}
-		create, err := bindObj(want, AttrCreateSQL, qns)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{
-			pc(0, id, model.ChangeDrop, model.SafetyDestructive,
-				[]string{drop}, nil, reason, false, lockExclusive),
-			pc(0, id, model.ChangeCreate, model.SafetyDestructive,
-				[]string{create}, defOf(want), reason, false, lockExclusive)}, nil
+		return driftedPartition(id, want, difference, qns)
 	// no local data — a server/options change is a plain drop+create
 	case model.KindForeignTable:
 		drop, err := bindObj(want, AttrDropSQL, qns)
@@ -727,7 +924,8 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 	case model.KindPrivileges, model.KindDefaultPrivileges:
 		return privilegesChanges(id, want,
 			aclTokens(actualCanonical(difference)), qns,
-			"drifted privileges on "+id.String())
+			"drifted privileges on "+id.String(),
+			columnGrantsBeside(id, desired, spi.RenderOptions{}))
 	case model.KindSequence:
 		var statements []string
 		optionsSQL := want.Attributes[AttrOptionsSQL]
@@ -756,6 +954,13 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 			reason, false, lockExclusive)}, nil
 	case model.KindRoutine:
 		haveDef := actualCanonical(difference)
+		if haveDef == string(want.Definition) {
+			// rebuilt for a dependency
+			return recreate(id, want, qns, reason, false, lockExclusive)
+		}
+		if !replaceableArguments(haveDef, string(want.Definition)) {
+			return recreate(id, want, qns, reason+" (parameters changed)", false, lockExclusive)
+		}
 		wantProcedure := orDefault(want.Attributes[AttrProkind], "f") == "p"
 		haveProcedure := strings.HasPrefix(haveDef, "CREATE OR REPLACE PROCEDURE")
 		// a procedure has no RETURNS clause to compare; a function
@@ -788,6 +993,24 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 	}
 }
 
+var typeChange = regexp.MustCompile(`^ALTER TABLE \S.* ALTER COLUMN "(?:[^"]|"")*" TYPE `)
+
+// MustRebuildAround — what the core must recreate around a column's type
+// change: PostgreSQL refuses it while one of these uses the column. A
+// generated column cannot be recreated, so it makes the change a manual one.
+func MustRebuildAround(change model.PlannedChange, dependent model.ObjectId) bool {
+	if change.Target.Kind != model.KindColumn {
+		return false
+	}
+	switch dependent.Kind {
+	case model.KindView, model.KindMaterializedView, model.KindRule,
+		model.KindPolicy, model.KindTrigger, model.KindColumn:
+	default:
+		return false
+	}
+	return slices.ContainsFunc(change.Statements, typeChange.MatchString)
+}
+
 // privilegesChanges — the GRANT/REVOKE statement list converging a
 // PRIVILEGES object's acl token set onto the desired one
 // (`grantee:PRIVILEGE[*]`, A.5). Implicit owner rights (`<owner>`
@@ -795,24 +1018,38 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 // A grant-option-only difference renders `REVOKE GRANT OPTION FOR` so
 // the base privilege stays.
 func privilegesChanges(id model.ObjectId, want model.SchemaObject,
-	actual []string, qns string, reason string) ([]model.PlannedChange, error) {
-	target, err := bindObj(want, AttrGrantTarget, qns)
+	actual []string, qns string, reason string,
+	columnGrants []model.SchemaObject) ([]model.PlannedChange, error) {
+	stmts, err := privilegeStatements(want, aclTokens(string(want.Definition)),
+		actual, qns, columnGrants)
+	if err != nil || len(stmts) == 0 {
+		return nil, err
+	}
+	return []model.PlannedChange{pc(0, id, model.ChangeAlter, model.SafetyRebuild,
+		stmts, defOf(want), reason, false, model.HazardNone)}, nil
+}
+
+// privilegeStatements takes the object's grants from actual to desired.
+// Revoking a table privilege also revokes it on every column, so the
+// columnGrants that hold it are granted again.
+func privilegeStatements(object model.SchemaObject, desired, actual []string,
+	qns string, columnGrants []model.SchemaObject) ([]string, error) {
+	target, err := bindObj(object, AttrGrantTarget, qns)
 	if err != nil {
 		return nil, err
 	}
 	// a column-level grant parenthesizes its column after the privilege
 	// word: GRANT SELECT ("c") ON TABLE t — absent on object-level grants
 	colClause := ""
-	if column, ok := want.Attributes[AttrGrantColumn]; ok {
+	if column, ok := object.Attributes[AttrGrantColumn]; ok {
 		colClause = " (" + bind(column, qns) + ")"
 	}
 	// a scoped default-privileges object prefixes every statement with
 	// ALTER DEFAULT PRIVILEGES FOR ROLE "r" IN SCHEMA "ns"
 	pfx := ""
-	if prefix, ok := want.Attributes[AttrGrantPrefix]; ok {
+	if prefix, ok := object.Attributes[AttrGrantPrefix]; ok {
 		pfx = bind(prefix, qns) + " "
 	}
-	desired := aclTokens(string(want.Definition))
 	var stmts []string
 	for _, tok := range desired {
 		g := grantee(tok)
@@ -861,11 +1098,59 @@ func privilegesChanges(id model.ObjectId, want model.SchemaObject,
 		}
 		// else: held bare, wanted grantable — the GRANT above upgrades it
 	}
-	if len(stmts) == 0 {
-		return nil, nil
+	for _, column := range columnGrants {
+		var lost []string
+		for _, tok := range aclTokens(string(column.Definition)) {
+			if slices.ContainsFunc(actual, func(t string) bool {
+				return tokenSansOption(t) == tokenSansOption(tok) && !containsStr(desired, t)
+			}) {
+				lost = append(lost, tok)
+			}
+		}
+		again, err := privilegeStatements(column, lost, nil, qns, nil)
+		if err != nil {
+			return nil, err
+		}
+		stmts = append(stmts, again...)
 	}
-	return []model.PlannedChange{pc(0, id, model.ChangeAlter, model.SafetyRebuild,
-		stmts, defOf(want), reason, false, model.HazardNone)}, nil
+	return stmts, nil
+}
+
+// columnGrantsBeside are the column grants beside a relation's own grant,
+// other than those being pruned.
+func columnGrantsBeside(id model.ObjectId, snapshot model.SchemaSnapshot,
+	options spi.RenderOptions) []model.SchemaObject {
+	object, ok := snapshot.Objects[id]
+	if _, column := object.Attributes[AttrGrantColumn]; !ok || column {
+		return nil
+	}
+	var out []model.SchemaObject
+	for _, o := range snapshot.Objects {
+		_, column := o.Attributes[AttrGrantColumn]
+		if o.ID.Kind == model.KindPrivileges && column &&
+			!slices.Contains(options.ApprovedDrops, o.ID) &&
+			o.Attributes[AttrGrantTarget] == object.Attributes[AttrGrantTarget] {
+			out = append(out, o)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID.Compare(out[j].ID) < 0 })
+	return out
+}
+
+// builtInGrants are the grants an object has before any GRANT or REVOKE (A.5).
+func builtInGrants(object model.SchemaObject, target string) []string {
+	_, column := object.Attributes[AttrGrantColumn]
+	_, scoped := object.Attributes[AttrGrantPrefix]
+	if column || scoped {
+		return nil
+	}
+	switch kind, _, _ := strings.Cut(target, " "); kind {
+	case "FUNCTION", "PROCEDURE", "ROUTINE":
+		return []string{"PUBLIC:EXECUTE"}
+	case "TYPE", "DOMAIN":
+		return []string{"PUBLIC:USAGE"}
+	}
+	return nil
 }
 
 // aclTokens is the `grantee:PRIVILEGE[*]` token list of a
@@ -1314,6 +1599,25 @@ func bindAll(stmts []string, qns string) []string {
 	return out
 }
 
+// replaceableArguments reports whether CREATE OR REPLACE accepts the change
+// in the argument list: it may name an unnamed parameter and add or change
+// defaults, nothing else.
+func replaceableArguments(have, want string) bool {
+	before, after := argumentList(have), argumentList(want)
+	if len(before) != len(after) {
+		return false
+	}
+	for i := range before {
+		b, _, hadDefault := strings.Cut(before[i], " DEFAULT ")
+		a, _, hasDefault := strings.Cut(after[i], " DEFAULT ")
+		b, a = strings.TrimSpace(b), strings.TrimSpace(a)
+		if (a != b && !strings.HasSuffix(a, " "+b)) || (hadDefault && !hasDefault) {
+			return false
+		}
+	}
+	return true
+}
+
 // returnTypeOf extracts the `RETURNS <type>` clause from a normalised
 // function definition.
 var returnsRe = regexp.MustCompile(`\bRETURNS (.+?) LANGUAGE\b`)
@@ -1360,11 +1664,10 @@ func unexpected(id model.ObjectId, have model.SchemaObject,
 		if renamed, ok := options.RenamedParents[parent]; ok {
 			parent = renamed
 		}
-		routed := partitionParent(parent, actual)
-		if routed == "" {
-			routed = parent
+		if partitionParent(parent, actual) != "" {
+			return nil, nil // goes with the partitioned table's column
 		}
-		qParent, err := Quote(routed)
+		qParent, err := Quote(parent)
 		if err != nil {
 			return nil, err
 		}
@@ -1419,25 +1722,10 @@ func unexpected(id model.ObjectId, have model.SchemaObject,
 		if err != nil {
 			return nil, err
 		}
-		pfx := ""
-		if prefix, ok := have.Attributes[AttrGrantPrefix]; ok {
-			pfx = bind(prefix, qns) + " "
-		}
-		var stmts []string
-		for _, tok := range aclTokens(string(have.Definition)) {
-			g := grantee(tok)
-			if g == "<owner>" {
-				continue
-			}
-			gs, err := granteeSQL(g)
-			if err != nil {
-				return nil, err
-			}
-			stmts = append(stmts, pfx+"REVOKE ALL PRIVILEGES ON "+target+
-				" FROM "+gs)
-		}
-		if len(stmts) == 0 {
-			return nil, nil
+		stmts, err := privilegeStatements(have, builtInGrants(have, target),
+			aclTokens(string(have.Definition)), qns, columnGrantsBeside(id, actual, options))
+		if err != nil || len(stmts) == 0 {
+			return nil, err
 		}
 		return []model.PlannedChange{pc(0, id, model.ChangeAlter, safety,
 			stmts, nil, reason, false, model.HazardNone)}, nil
@@ -1526,7 +1814,7 @@ func indexDrop(id model.ObjectId, have model.SchemaObject,
 			[]string{drop}, nil, reason, false, lockExclusive), nil
 	}
 	return pc(0, id, model.ChangeDrop, model.SafetyRebuild,
-		[]string{dropIndexRe.ReplaceAllString(drop, "DROP INDEX CONCURRENTLY ")},
+		[]string{dropIndexRe.ReplaceAllString(drop, "DROP INDEX CONCURRENTLY IF EXISTS ")},
 		nil, reason, true, indexConcurrent), nil
 }
 
@@ -1567,7 +1855,11 @@ func renameSql(from, to model.ObjectId) (string, error) {
 	}
 	qParent := ""
 	if from.Parent != "" {
-		qp, err := Quote(from.Parent)
+		parent := to.Parent // renamed first
+		if parent == "" {
+			parent = from.Parent
+		}
+		qp, err := Quote(parent)
 		if err != nil {
 			return "", err
 		}
@@ -1682,6 +1974,13 @@ func RenderRename(from, to model.ObjectId,
 // the serial path).
 func CoveredChildren(created model.Difference,
 	desired model.SchemaSnapshot) []model.ObjectId {
+	if created.ID.Kind == model.KindColumn {
+		var owned []model.ObjectId
+		for _, seq := range ownedSequences(created.ID, desired) {
+			owned = append(owned, seq.ID)
+		}
+		return owned
+	}
 	if created.ID.Kind != model.KindTable &&
 		created.ID.Kind != model.KindPartition &&
 		created.ID.Kind != model.KindForeignTable {

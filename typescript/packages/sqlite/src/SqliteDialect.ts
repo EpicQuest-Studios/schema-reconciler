@@ -28,6 +28,9 @@ interface CommitWaiter {
 /** Connections whose adapter cannot restore enforcement itself; see releaseLock. */
 const SUSPENDED = new WeakSet<SqlConnection>();
 
+/** Connections that had legacy_alter_table on before the run. */
+const LEGACY_ALTER = new WeakSet<SqlConnection>();
+
 /** SQLite 3.37+ dialect (SPEC.md Appendix D). Stateless and safe to share. */
 export class SqliteDialect implements Dialect {
     id(): string {
@@ -62,10 +65,12 @@ export class SqliteDialect implements Dialect {
     async acquireLock(connection: SqlConnection, namespace: string,
             timeout: Duration): Promise<void> {
         await suspendForeignKeys(connection, namespace);
+        await suspendLegacyAlter(connection);
         const millis = Math.max(0, Math.ceil(timeout.toMillis()));
         try {
             await executeWhenFree(connection, "BEGIN IMMEDIATE", millis);
         } catch (e) {
+            await restorePragmas(connection);
             if (!isBusy(e)) throw e;
             throw new LockTimeoutException("SQLite database is busy or locked", e);
         }
@@ -74,9 +79,7 @@ export class SqliteDialect implements Dialect {
 
     async releaseLock(connection: SqlConnection, _namespace: string): Promise<void> {
         // SQLite database locks are transaction-scoped; commit/rollback releases them.
-        if (SUSPENDED.delete(connection)) {
-            await connection.execute("PRAGMA foreign_keys = ON");
-        }
+        await restorePragmas(connection);
     }
 
     async checkAccess(_connection: SqlConnection, namespace: string | undefined,
@@ -179,29 +182,29 @@ export class SqliteDialect implements Dialect {
     }
 
     coveredByCompoundChange(change: PlannedChange, desired: SchemaSnapshot,
-            _actual: SchemaSnapshot): Iterable<ObjectId> {
-        return Render.coveredByRebuild(change, desired);
+            actual: SchemaSnapshot): Iterable<ObjectId> {
+        return Render.coveredByRebuild(change, desired, actual);
     }
 
-    async validateChange(connection: SqlConnection, change: PlannedChange,
+    approvalTarget(change: PlannedChange): ObjectId {
+        return Render.approvalTarget(change);
+    }
+
+    /** Checked once: a parent key and the foreign keys onto it may change in separate rebuilds. */
+    async validateApplied(connection: SqlConnection, applied: readonly PlannedChange[],
             targetNamespace: string): Promise<void> {
-        for (const sql of change.statements) {
-            if (!isForeignKeyCheck(sql)) continue;
-            let rows: Record<string, unknown>[];
-            try {
-                rows = await connection.query<Record<string, unknown>>(sql);
-            } catch (e) {
-                throw new Error("PRAGMA foreign_key_check in namespace '"
-                        + targetNamespace + "' failed", { cause: e });
-            }
-            if (rows.length > 0) {
-                const first = rows[0]!;
-                const detail = Object.entries(first)
-                        .map(([k, v]) => k + "=" + String(v)).join(", ");
-                throw new Error("PRAGMA foreign_key_check in namespace '"
-                        + targetNamespace + "' returned " + rows.length
-                        + " violation row(s); first row: " + detail);
-            }
+        if (!applied.some(Render.isRebuild)) return;
+        const pragma = "PRAGMA foreign_key_check in namespace '" + targetNamespace + "'";
+        let rows: Record<string, unknown>[];
+        try {
+            rows = await connection.query<Record<string, unknown>>(
+                    "PRAGMA " + quoteIdentifier(targetNamespace) + ".foreign_key_check");
+        } catch (e) {
+            throw new Error(pragma + " failed: " + (e as Error).message, { cause: e });
+        }
+        if (rows.length > 0) {
+            throw new Error(pragma + " returned " + rows.length + " violation row(s); first row: "
+                    + Object.entries(rows[0]!).map(([k, v]) => k + "=" + String(v)).join(", "));
         }
     }
 
@@ -260,10 +263,26 @@ async function suspendForeignKeys(connection: SqlConnection, namespace: string):
     SUSPENDED.add(connection);
 }
 
-function isDetachLocked(e: unknown): boolean {
-    return /locked|in transaction/i.test((e as Error).message ?? String(e));
+/**
+ * Rename hints must rewrite views and triggers, so the run starts with
+ * legacy_alter_table off; rebuilds switch it on for their own rename.
+ */
+async function suspendLegacyAlter(connection: SqlConnection): Promise<void> {
+    const rows = await connection.query<{ legacy_alter_table: number }>("PRAGMA legacy_alter_table");
+    if (Number(rows[0]?.legacy_alter_table) !== 1) return;
+    await connection.execute("PRAGMA legacy_alter_table = OFF");
+    LEGACY_ALTER.add(connection);
 }
 
-function isForeignKeyCheck(sql: string): boolean {
-    return /^\s*PRAGMA\s+"(?:[^"]|"")+"\.foreign_key_check\b/i.test(sql);
+/** Pragmas survive a rollback, so a rebuild that failed midway is undone here too. */
+async function restorePragmas(connection: SqlConnection): Promise<void> {
+    await connection.execute("PRAGMA legacy_alter_table = "
+            + (LEGACY_ALTER.delete(connection) ? "ON" : "OFF"));
+    if (SUSPENDED.delete(connection)) {
+        await connection.execute("PRAGMA foreign_keys = ON");
+    }
+}
+
+function isDetachLocked(e: unknown): boolean {
+    return /locked|in transaction/i.test((e as Error).message ?? String(e));
 }

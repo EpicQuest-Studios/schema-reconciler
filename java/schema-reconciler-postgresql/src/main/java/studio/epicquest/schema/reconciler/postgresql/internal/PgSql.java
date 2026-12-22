@@ -65,6 +65,41 @@ public final class PgSql {
         return parts;
     }
 
+    /** The comma-separated pieces of the first parenthesized list in {@code text}. */
+    static List<String> argumentList(String text) {
+        final var parts = new ArrayList<String>();
+        var start = 0;
+        var depth = 0;
+        for (var i = 0; i < text.length(); i++) {
+            final var span = nextSpan(text, i);
+            if (span != null) {
+                i = span[1] - 1;
+                continue;
+            }
+            switch (text.charAt(i)) {
+                case '(', '[' -> {
+                    if (depth++ == 0) {
+                        start = i + 1;
+                    }
+                }
+                case ',' -> {
+                    if (depth == 1) {
+                        parts.add(text.substring(start, i));
+                        start = i + 1;
+                    }
+                }
+                case ')', ']' -> {
+                    if (--depth == 0) {
+                        parts.add(text.substring(start, i));
+                        return parts;
+                    }
+                }
+                default -> { }
+            }
+        }
+        return parts;
+    }
+
     /** One trailing {@code ;}, trimmed — deparsed definitions carry one. */
     public static String dropTerminator(String text) {
         final var t = text.stripTrailing();

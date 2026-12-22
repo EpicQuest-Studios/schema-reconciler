@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.sql.DataSource;
 import studio.epicquest.schema.reconciler.ApplyException;
@@ -121,6 +122,9 @@ public final class Engine {
     private final Predicate<ObjectId> pruneFilter;
     private final List<SchemaHook> hooks;
     private final HookStore hookStore;
+    private final Duration ddlLockTimeout;
+    private final int ddlLockRetries;
+    private final boolean stagedConstraints;
     private final DialectResolver resolver;
     private final Map<IdentityKey, PlanMeta> planMeta = new HashMap<>();
     private final ReferenceQueue<ReconcilePlan> collectedPlans = new ReferenceQueue<>();
@@ -133,7 +137,8 @@ public final class Engine {
                   ReconcileListener listener, Predicate<ObjectId> objectFilter) {
         this(dataSource, scratchDataSource, namespace, desiredState, dialect,
                 policy, lockTimeout, statementTimeout, listener, objectFilter,
-                false, List.of(), List.of(), List.of(), id -> true, List.of(), null);
+                false, List.of(), List.of(), List.of(), id -> true, List.of(), null,
+                null, 0, false);
     }
 
     public Engine(DataSource dataSource, DataSource scratchDataSource, String namespace,
@@ -144,7 +149,7 @@ public final class Engine {
         this(dataSource, scratchDataSource, namespace, desiredState, dialect,
                 policy, lockTimeout, statementTimeout, listener, objectFilter,
                 concurrentIndexes, renameHints, List.of(), List.of(), id -> true,
-                List.of(), null);
+                List.of(), null, null, 0, false);
     }
 
     public Engine(DataSource dataSource, DataSource scratchDataSource, String namespace,
@@ -155,7 +160,8 @@ public final class Engine {
                   List<ObjectId> retireTargets,
                   List<BiPredicate<String, String>> externalPartitionMatchers,
                   Predicate<ObjectId> pruneFilter, List<SchemaHook> hooks,
-                  HookStore hookStore) {
+                  HookStore hookStore, Duration ddlLockTimeout, int ddlLockRetries,
+                  boolean stagedConstraints) {
         this.dataSource = dataSource;
         this.scratchDataSource = scratchDataSource;
         this.namespace = namespace;
@@ -170,6 +176,9 @@ public final class Engine {
         this.externalPartitionMatchers = List.copyOf(externalPartitionMatchers);
         this.pruneFilter = pruneFilter;
         this.hookStore = hookStore;
+        this.ddlLockTimeout = ddlLockTimeout;
+        this.ddlLockRetries = ddlLockRetries;
+        this.stagedConstraints = stagedConstraints;
         final var managed = hookStore == null ? java.util.Optional.<ObjectId>empty()
                 : hookStore.managedTable(namespace);
         this.objectFilter = managed.<Predicate<ObjectId>>map(table ->
@@ -237,6 +246,43 @@ public final class Engine {
     /** Spec 5.1 reconcile(): the full sequence. */
     public ReconcileReport reconcile() {
         requireDesiredState("reconcile");
+        return retryingLockTimeouts(this::reconcileOnce);
+    }
+
+    /** How one attempt of a run ended, for the caller that may start another. */
+    private static final class Attempt {
+        private boolean lockTimedOut;
+    }
+
+    /**
+     * Runs again, from the connection on, when a change could not get its lock
+     * in time and nothing was committed: the rollback in between lets the
+     * queries that queued behind the change proceed (5.1).
+     */
+    private ReconcileReport retryingLockTimeouts(Function<Attempt, ReconcileReport> run) {
+        for (var retry = 0; ; retry++) {
+            final var attempt = new Attempt();
+            try {
+                return run.apply(attempt);
+            } catch (SchemaReconcilerException e) {
+                if (!attempt.lockTimedOut || retry >= ddlLockRetries) {
+                    throw e;
+                }
+                final var delay = Math.min(200L << Math.min(retry, 5), 5000L);
+                LOG.log(System.Logger.Level.WARNING, "namespace ''{0}'': a change could not get its"
+                                + " lock within {1}, retrying in {2}ms ({3} of {4})",
+                        namespace, ddlLockTimeout, delay, retry + 1, ddlLockRetries);
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private ReconcileReport reconcileOnce(Attempt attempt) {
         final var start = System.nanoTime();
         final var clock = new PhaseClock();
         try (Session session = open()) {
@@ -273,7 +319,7 @@ public final class Engine {
                     new PolicyEvaluator(session.dialect, policy)
                             .evaluate(built.plan(), effectiveActual, desired);
             final var outcome = applyAndVerify(session, built.plan(), evaluation,
-                    built.coveredByParent(), clock, desired);
+                    built.coveredByParent(), clock, desired, attempt);
             session.commit();
             final var unexpected = unexpected(built.plan());
             final var unsupported = unsupported(built.plan());
@@ -289,6 +335,10 @@ public final class Engine {
     /** Spec 5.1 apply(): the same sequence, driven by a previously issued plan. */
     public ReconcileReport apply(ReconcilePlan plan) {
         requireDesiredState("apply");
+        return retryingLockTimeouts(attempt -> applyOnce(plan, attempt));
+    }
+
+    private ReconcileReport applyOnce(ReconcilePlan plan, Attempt attempt) {
         final var start = System.nanoTime();
         final var clock = new PhaseClock();
         // reject a foreign plan before touching the database: a namespace or
@@ -340,7 +390,7 @@ public final class Engine {
                                     session.dialect, namespace, plan.differences(),
                                     plan.changes(), desired));
             final var outcome = applyAndVerify(session, plan, evaluation, covered, clock,
-                    desired);
+                    desired, attempt);
             session.commit();
             final var unexpected = unexpected(plan);
             final var unsupported = unsupported(plan);
@@ -407,7 +457,31 @@ public final class Engine {
     private RunOutcome applyAndVerify(Session session, ReconcilePlan plan,
                                       PolicyEvaluator.Evaluation evaluation,
                                       Map<ObjectId, Map<ObjectId, Definition>> coveredByParent,
-                                      PhaseClock clock, SchemaSnapshot desired) {
+                                      PhaseClock clock, SchemaSnapshot desired,
+                                      Attempt attempt) {
+        try {
+            return applyPhases(session, plan, evaluation, coveredByParent, clock, desired);
+        } catch (SchemaReconcilerException e) {
+            attempt.lockTimedOut = ddlLockTimeout != null && !session.committed
+                    && isLockTimeout(session.dialect, e);
+            throw e;
+        }
+    }
+
+    /** Whether a lock timeout is anywhere in the error's cause chain. */
+    private static boolean isLockTimeout(Dialect dialect, Throwable error) {
+        for (var e = error; e != null; e = e.getCause()) {
+            if (e instanceof SQLException sql && dialect.isLockTimeout(sql)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private RunOutcome applyPhases(Session session, ReconcilePlan plan,
+                                   PolicyEvaluator.Evaluation evaluation,
+                                   Map<ObjectId, Map<ObjectId, Definition>> coveredByParent,
+                                   PhaseClock clock, SchemaSnapshot desired) {
         final var applied = new ArrayList<PlannedChange>();
         final var reported = new ArrayList<PlannedChange>();
         // non-transactional APPLY changes (CREATE INDEX CONCURRENTLY and
@@ -415,6 +489,7 @@ public final class Engine {
         // verifies and commits
         final var deferred = new ArrayList<PlannedChange>();
         session.bindNamespace();
+        session.boundLockWaits();
         final var anyApply = plan.changes().stream()
                 .anyMatch(change -> evaluation.decisions().get(change) == Decision.APPLY);
         // an up-to-date plan still runs hooks so run-once convergence work can
@@ -473,14 +548,17 @@ public final class Engine {
             session.autoCommit(true);
             final var phase1Count = applied.size();
             try {
-                for (final var change : deferred) {
-                    executeChange(session, change, applied);
-                }
                 if (!deferred.isEmpty()) {
+                    session.inDeferredNamespace(() ->
+                            deferred.forEach(change -> executeChange(session, change, applied)));
                     final var deferredVerifyStart = clock.now();
+                    // a dialect may read its snapshot under transaction-scoped settings
+                    session.autoCommit(false);
                     try {
                         verify(session, applied.subList(phase1Count, applied.size()),
                                 coveredByParent, desired);
+                        session.commit();
+                        session.autoCommit(true);
                     } finally {
                         clock.verify = clock.verify.plus(clock.since(deferredVerifyStart));
                     }
@@ -700,7 +778,7 @@ public final class Engine {
         retired.addAll(scriptRetireTargets);
         return new PlanBuilder(session.dialect, namespace, actual, desired,
                 policy.prune(), hints, retired, pruneFilter,
-                new RenderOptions(concurrentIndexes, Map.of()))
+                new RenderOptions(concurrentIndexes, Map.of(), stagedConstraints))
                 .build(differences);
     }
 
@@ -878,6 +956,8 @@ public final class Engine {
         private final Connection conn;
         private boolean restoreAutoCommit;
         private boolean closed;
+        /** Whether this run has committed anything; it can then no longer start over. */
+        private boolean committed;
 
         Session(boolean needsScratch) {
             try {
@@ -889,6 +969,10 @@ public final class Engine {
             try {
                 this.dialect = resolver.resolve(conn);
                 DialectResolver.quoteOf(dialect, namespace);
+                if (ddlLockTimeout != null && !dialect.supportsDdlLockTimeout()) {
+                    throw new ConfigurationException("dialect '" + dialect.id()
+                            + "' does not support ddlLockTimeout");
+                }
                 dialect.checkAccess(conn, namespace,
                         needsScratch && scratchDataSource == null);
                 if (dialect.capabilities().transactionalDdl() && conn.getAutoCommit()) {
@@ -947,6 +1031,40 @@ public final class Engine {
             }
         }
 
+        /** Runs non-transactional work with unqualified names bound to the namespace. */
+        void inDeferredNamespace(Runnable work) {
+            if (!dialect.capabilities().sessionDefaultNamespace()) {
+                work.run();
+                return;
+            }
+            try {
+                dialect.bindDeferredNamespace(conn, namespace);
+            } catch (SQLException e) {
+                throw deferredNamespaceFailure(e);
+            }
+            try {
+                work.run();
+            } catch (RuntimeException | Error e) {
+                try {
+                    dialect.unbindDeferredNamespace(conn);
+                } catch (SQLException restore) {
+                    e.addSuppressed(restore);
+                }
+                throw e;
+            }
+            try {
+                dialect.unbindDeferredNamespace(conn);
+            } catch (SQLException e) {
+                throw deferredNamespaceFailure(e);
+            }
+        }
+
+        private SchemaReconcilerException deferredNamespaceFailure(SQLException e) {
+            return new SchemaReconcilerException("namespace '" + namespace
+                    + "': could not bind or restore the session namespace"
+                    + " of the non-transactional phase", e);
+        }
+
         void execute(String sql) throws SQLException {
             try (Statement statement = conn.createStatement()) {
                 statement.execute(sql);
@@ -954,6 +1072,7 @@ public final class Engine {
         }
 
         void commit() {
+            committed = true;
             try {
                 conn.commit();
             } catch (SQLException e) {
@@ -977,6 +1096,19 @@ public final class Engine {
                         "namespace '" + namespace + "': could not bound the statement time", e);
             }
             bindNamespace();
+            boundLockWaits();
+        }
+
+        void boundLockWaits() {
+            if (ddlLockTimeout == null) {
+                return;
+            }
+            try {
+                dialect.ddlLockTimeout(conn, ddlLockTimeout);
+            } catch (SQLException e) {
+                throw new SchemaReconcilerException(
+                        "namespace '" + namespace + "': could not bound the lock waits", e);
+            }
         }
 
         /** Switches the connection's auto-commit mode for the non-transactional phase. */

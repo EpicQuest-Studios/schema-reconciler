@@ -109,6 +109,15 @@ type SessionNamespaceBinder interface {
 	BindSessionNamespace(ctx context.Context, conn Conn, namespace string) error
 }
 
+// DeferredNamespaceBinder binds unqualified names for the non-transactional
+// phase (spec 6.4), which runs in auto-commit mode, where a transaction-scoped
+// setting has no effect. UnbindDeferredNamespace restores the session's own
+// setting; the core calls it on every exit path. Default: no-op.
+type DeferredNamespaceBinder interface {
+	BindDeferredNamespace(ctx context.Context, conn Conn, namespace string) error
+	UnbindDeferredNamespace(ctx context.Context, conn Conn) error
+}
+
 // StatementTimeoutSetter bounds how long any single statement may run during
 // a run (spec 6.1 — e.g. SET LOCAL statement_timeout). Called once after the
 // namespace lock is acquired, so it never bounds the lock wait itself.
@@ -172,11 +181,28 @@ type NameScoper interface {
 }
 
 // CompoundCoverer reports objects recreated as an atomic side effect of one
-// compound change, such as dependents inside a SQLite table rebuild. The core
-// suppresses their separate changes and verifies them through the compound
-// change. Default: empty.
+// compound change, such as dependents inside a SQLite table rebuild, and the
+// objects outside the desired state that it removes. The core suppresses their
+// separate changes and verifies them through the compound change. Default:
+// empty.
 type CompoundCoverer interface {
 	CoveredByCompoundChange(change model.PlannedChange, desired, actual model.SchemaSnapshot) []model.ObjectId
+}
+
+// AppliedValidator validates the run once its last transactional change has
+// executed, before POST_APPLY hooks and verification: for rules that several
+// changes satisfy only together (SQLite's PRAGMA foreign_key_check). Returning
+// an error aborts the apply transaction. Default: no-op.
+type AppliedValidator interface {
+	ValidateApplied(ctx context.Context, conn Conn, applied []model.PlannedChange, targetNamespace string) error
+}
+
+// AroundRebuilder reports whether the engine refuses change, an alteration in
+// place, while the existing dependent refers to its target (for example a
+// policy on a column whose type changes). The core then drops the dependent
+// before the change and creates it again afterwards (5.8.2). Default: never.
+type AroundRebuilder interface {
+	MustRebuildAround(change model.PlannedChange, dependent model.ObjectId) bool
 }
 
 // ChangeValidator validates one change after its statements and before
@@ -195,6 +221,32 @@ type ChangeValidator interface {
 // may return true. Default: false.
 type FirstCommitter interface {
 	CommitsFirst(index int, applying []model.PlannedChange) bool
+}
+
+// DDLLockBounder bounds how long a statement of the current transaction may
+// wait for a lock (for example SET LOCAL lock_timeout) and recognises the
+// driver error of an expired bound. SetDDLLockTimeout is called before the
+// first change and again in every later transaction of the run. A dialect
+// without it cannot be used with DDLLockTimeout.
+type DDLLockBounder interface {
+	SetDDLLockTimeout(ctx context.Context, conn Conn, timeout time.Duration) error
+	IsLockTimeout(err error) bool
+}
+
+// ObjectKeeper reports whether a DROP change only takes its object out of
+// service: the paired CREATE puts the same object back with its data, so
+// nothing that depends on it has to be recreated (for example detaching and
+// reattaching a PostgreSQL partition). The core runs such a pair back to back,
+// between all other drops and all other creates. Default: false.
+type ObjectKeeper interface {
+	KeepsObject(change model.PlannedChange) bool
+}
+
+// ApprovalTargeter names the object whose approval governs a DESTRUCTIVE
+// change (spec 3.3) when the change affects more than its target (for example
+// the table a SQLite column change rebuilds). Default: the change's target.
+type ApprovalTargeter interface {
+	ApprovalTarget(change model.PlannedChange) model.ObjectId
 }
 
 // --- Optional-capability helpers (the spec's default methods) --------------
@@ -268,6 +320,27 @@ func CoveredByCompoundChange(d Dialect, change model.PlannedChange,
 		return c.CoveredByCompoundChange(change, desired, actual)
 	}
 	return nil
+}
+
+// KeepsObject reports whether the DROP keeps its object, or false.
+func KeepsObject(d Dialect, change model.PlannedChange) bool {
+	k, ok := d.(ObjectKeeper)
+	return ok && k.KeepsObject(change)
+}
+
+// MustRebuildAround reports whether the dependent must be rebuilt around the
+// change, or false.
+func MustRebuildAround(d Dialect, change model.PlannedChange, dependent model.ObjectId) bool {
+	r, ok := d.(AroundRebuilder)
+	return ok && r.MustRebuildAround(change, dependent)
+}
+
+// ApprovalTarget returns the object whose approval governs the change.
+func ApprovalTarget(d Dialect, change model.PlannedChange) model.ObjectId {
+	if a, ok := d.(ApprovalTargeter); ok {
+		return a.ApprovalTarget(change)
+	}
+	return change.Target
 }
 
 // ValidateChange invokes the optional post-statement change validator.

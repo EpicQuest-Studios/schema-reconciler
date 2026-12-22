@@ -84,6 +84,7 @@ public final class PgCatalog {
             s.execute("SET LOCAL search_path = " + PgIdentifiers.quote(namespace));
         }
 
+        final var settings = pinSettings(conn);
         final var data = new Data(namespace);
         data.serverMajor = conn.getMetaData().getDatabaseMajorVersion();
         data.loadExtensionOwned(conn);
@@ -115,7 +116,33 @@ public final class PgCatalog {
         data.depInvalidPartitionedIndexesOnPartitions();
         data.loadExternalDependents(conn);
         data.computeDumpSql();
+        restoreSettings(conn, settings);
         return data.snapshot();
+    }
+
+    /** Pins what changes the text of a definition; returns the values it replaced. */
+    private static Map<String, String> pinSettings(Connection conn) throws SQLException {
+        final var before = new LinkedHashMap<String, String>();
+        try (PreparedStatement ps = conn.prepareStatement(PgQueries.get("pin_settings"));
+                ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                if (!rs.getString("before").equals(rs.getString("pinned"))) {
+                    before.put(rs.getString("name"), rs.getString("before"));
+                }
+            }
+        }
+        return before;
+    }
+
+    private static void restoreSettings(Connection conn, Map<String, String> settings)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(PgQueries.get("restore_setting"))) {
+            for (final var setting : settings.entrySet()) {
+                ps.setString(1, setting.getKey());
+                ps.setString(2, setting.getValue());
+                ps.execute();
+            }
+        }
     }
 
     /** Rows accumulated while reading, then assembled into SchemaObjects. */
@@ -400,19 +427,18 @@ public final class PgCatalog {
                             final var bound = rs.getString("partbound");
                             final var partkey = rs.getString("partkey");
                             final var qName = tableRef(name);
-                            define(id, "bound=" + bound
+                            final var attrs = new HashMap<>(Map.of(
+                                    CREATE_SQL, "CREATE TABLE " + qName
+                                            + " PARTITION OF " + tableRef(id.parent().get())
+                                            + " " + bound
                                             + (partkey != null
-                                                    ? ";partkey=" + partkey : ""),
-                                    Map.of(
-                                            CREATE_SQL, "CREATE TABLE " + qName
-                                                    + " PARTITION OF "
-                                                    + tableRef(id.parent().get())
-                                                    + " " + bound
-                                                    + (partkey != null
-                                                            ? " PARTITION BY "
-                                                                    + partkey
-                                                            : ""),
-                                            DROP_SQL, "DROP TABLE " + qName));
+                                                    ? " PARTITION BY " + partkey : ""),
+                                    DROP_SQL, "DROP TABLE " + qName));
+                            if (partkey != null) {
+                                attrs.put(PARTKEY, partkey);
+                            }
+                            define(id, "bound=" + bound
+                                    + (partkey != null ? ";partkey=" + partkey : ""), attrs);
                         } else if (id.kind() == ObjectKind.FOREIGN_TABLE) {
                             // the server name is a cluster object reference
                             // (4.1): it lives inside the canonical so drift on
@@ -2676,6 +2702,31 @@ public final class PgCatalog {
                     + PgIdentifiers.quote(fname) + "(" + sigargs + ")";
         }
 
+        /** The object a {@code dep_column} row is about, or null when it is none of ours. */
+        private ObjectId columnUser(ResultSet rs, ObjectId table) throws SQLException {
+            final var oid = rs.getLong("objid");
+            return switch (rs.getString("cls")) {
+                case "pg_constraint" -> conByOid.get(oid);
+                case "pg_statistic_ext" -> stxByOid.get(oid);
+                case "pg_trigger" -> tgByOid.get(oid);
+                case "pg_policy" -> polByOid.get(oid);
+                case "pg_proc" -> procByOid.get(oid);
+                case "pg_rewrite" -> {
+                    final var view = rs.getLong("viewer");
+                    yield rs.wasNull() ? ruleByOid.get(oid) : relByOid.get(view);
+                }
+                case "pg_attrdef" -> {
+                    final var generated = new ObjectId(
+                            ObjectKind.COLUMN, rs.getString("gencol"), table.name());
+                    yield objects.containsKey(generated) ? generated : null;
+                }
+                default -> {
+                    final var index = relByOid.get(oid);
+                    yield index != null && index.kind() == ObjectKind.INDEX ? index : null;
+                }
+            };
+        }
+
         void loadDependencies(Connection conn) throws SQLException {
             // view dependencies via the _RETURN rewrite rule
             try (PreparedStatement ps = conn.prepareStatement(PgQueries.get("dep_view_class"))) {
@@ -2806,6 +2857,23 @@ public final class PgCatalog {
                             dep(new ObjectId(ObjectKind.COLUMN, col, table.name()), ref);
                         }
                         depTableForCoveredChild(table, ref);
+                    }
+                }
+            }
+            // everything that uses a single column -> that column
+            try (PreparedStatement ps = conn.prepareStatement(PgQueries.get("dep_column"))) {
+                ps.setString(1, ns);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        final var table = relByOid.get(rs.getLong("tbl"));
+                        if (table == null || table.kind() == ObjectKind.OTHER) {
+                            continue;
+                        }
+                        final var column = new ObjectId(
+                                ObjectKind.COLUMN, rs.getString("col"), table.name());
+                        if (objects.containsKey(column)) {
+                            dep(columnUser(rs, table), column);
+                        }
                     }
                 }
             }

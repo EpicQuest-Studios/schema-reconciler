@@ -1,6 +1,8 @@
 package sl
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 
 	core "github.com/EpicQuest-Studios/schema-reconciler/go/core"
@@ -10,7 +12,8 @@ import (
 
 var rebuildLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true}
 var tableRebuildHazard = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true,
-	Notes: []string{"run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions"}}
+	Notes: []string{"run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
+		"run PRAGMA foreign_key_check before COMMIT"}}
 var validatesLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true, ValidatesRows: true}
 
 func mkchange(target model.ObjectId, action model.ChangeAction, safety model.ChangeSafety,
@@ -107,55 +110,258 @@ func fieldsOf(canonical string) map[string]string {
 	return out
 }
 
+// state is what a render works from: the actual snapshot already carries the
+// names the rename hints lead to.
+type state struct {
+	desired, actual model.SchemaSnapshot
+	// approved are the unexpected objects prune or retire removes in this run.
+	approved model.ObjectSet
+	ns       string
+}
+
 // Render implements SPEC D.6.
 func Render(d model.Difference, desired, actual model.SchemaSnapshot,
 	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
 	id := d.ID
+	unexpected := d.Type == model.DifferenceUnexpected
 	snap := desired
-	if d.Type == model.DifferenceUnexpected {
+	if unexpected {
 		snap = actual
 	}
 	obj, ok := snap.Objects[id]
 	if !ok {
 		return nil, core.NewPlanningErrorf("difference %s is not renderable", id)
 	}
+	now := spi.RenamedID(id, options.Renames)
+	st := &state{desired: desired, actual: spi.RenamedSnapshot(actual, options.Renames),
+		approved: model.NewObjectSet(), ns: targetNamespace}
+	for _, drop := range options.ApprovedDrops {
+		st.approved.Add(spi.RenamedID(drop, options.Renames))
+	}
+	if unexpected {
+		st.approved.Add(now)
+	}
+	table := ""
+	if now.Kind == model.KindTable {
+		table = now.Name
+	} else if now.Kind == model.KindColumn || tableConstraintKind(now.Kind) {
+		table = now.Parent
+	}
+	if table != "" && st.needsRebuild(table) {
+		stmts, err := st.rebuildStatements(table)
+		if err != nil {
+			return nil, err
+		}
+		reason := strings.ToLower(d.Type.String()) + " " + id.String() + st.rebuildNote(table)
+		if unexpected {
+			return mkchange(id, model.ChangeDrop, model.SafetyDestructive, stmts, nil, reason, tableRebuildHazard)
+		}
+		return mkchange(id, model.ChangeAlter, model.SafetyDestructive, stmts, &obj.Definition, reason, tableRebuildHazard)
+	}
 	switch d.Type {
 	case model.DifferenceMissing:
-		return renderMissing(id, obj, desired, actual, targetNamespace, options)
+		return st.missing(id, obj)
 	case model.DifferenceDrifted:
-		return renderDrifted(id, obj, d, desired, actual, targetNamespace, options)
+		return st.drifted(id, obj)
 	case model.DifferenceUnexpected:
-		return renderUnexpected(id, obj, desired, actual, targetNamespace, options)
+		return st.unexpected(id, now, obj)
 	default:
 		return nil, core.NewPlanningErrorf("difference %s of type %s is not renderable", id, d.Type)
 	}
 }
 
-func renderMissing(id model.ObjectId, want model.SchemaObject, desired, actual model.SchemaSnapshot,
-	ns string, options spi.RenderOptions) ([]model.PlannedChange, error) {
-	expected := want.Definition
+func (st *state) rebuildNote(table string) string {
+	var gone []string
+	for _, o := range st.differences(table).gone {
+		if o.ID.Kind == model.KindColumn {
+			gone = append(gone, o.ID.Name)
+		}
+	}
+	if len(gone) == 0 {
+		return " (atomic table rebuild)"
+	}
+	return " (atomic table rebuild, drops column " + strings.Join(gone, ", ") + ")"
+}
+
+// inOrder lists the objects a filter selects, in object-id order.
+func inOrder(snapshot model.SchemaSnapshot, keep func(model.SchemaObject) bool) []model.SchemaObject {
+	var out []model.SchemaObject
+	for _, o := range snapshot.Objects {
+		if keep(o) {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b model.SchemaObject) int { return a.ID.Compare(b.ID) })
+	return out
+}
+
+type tableDifferences struct{ missing, drifted, gone []model.SchemaObject }
+
+// differences is what changes inside a table: its columns and constraints.
+func (st *state) differences(table string) tableDifferences {
+	inside := func(o model.SchemaObject) bool {
+		return o.ID.Parent == table && (o.ID.Kind == model.KindColumn || tableConstraintKind(o.ID.Kind))
+	}
+	return tableDifferences{
+		missing: inOrder(st.desired, func(o model.SchemaObject) bool {
+			_, have := st.actual.Objects[o.ID]
+			return inside(o) && !have
+		}),
+		drifted: inOrder(st.desired, func(o model.SchemaObject) bool {
+			have, ok := st.actual.Objects[o.ID]
+			return inside(o) && ok && have.Definition != o.Definition
+		}),
+		gone: inOrder(st.actual, func(o model.SchemaObject) bool {
+			_, wanted := st.desired.Objects[o.ID]
+			return inside(o) && !wanted && st.approved.Has(o.ID)
+		}),
+	}
+}
+
+// needsRebuild reports whether the changes inside a table need the generalized
+// rebuild. One change that does takes all others along: the direct forms before
+// or after it would meet a table that lacks what they alter, or already has it.
+func (st *state) needsRebuild(table string) bool {
+	want, wanted := st.desired.Objects[tableOID(table)]
+	have, exists := st.actual.Objects[tableOID(table)]
+	if !wanted || !exists {
+		return false
+	}
+	if want.Definition != have.Definition {
+		return true
+	}
+	diff := st.differences(table)
+	isColumn := func(o model.SchemaObject) bool { return o.ID.Kind == model.KindColumn }
+	var added []string
+	for _, o := range diff.missing {
+		if isColumn(o) {
+			added = append(added, o.ID.Name)
+		}
+	}
+	for _, o := range diff.missing {
+		if !isColumn(o) {
+			if !st.comesWithColumn(o, added) && !nativeCheck(o) {
+				return true
+			}
+			continue
+		}
+		if !canAddColumnDirectly(o.ID, o, fieldsOf(o.Definition.Canonical())) ||
+			slices.ContainsFunc(added, func(c string) bool {
+				return c != o.ID.Name && mentions(o.Attributes[ColumnSQL], c)
+			}) {
+			return true
+		}
+	}
+	for _, o := range diff.drifted {
+		before := st.actual.Objects[o.ID]
+		if isColumn(o) && !onlyNullabilityChanges(o, before) ||
+			!isColumn(o) && !(nativeCheck(o) && nativeCheck(before)) {
+			return true
+		}
+	}
+	dropsColumn := false
+	for _, o := range diff.gone {
+		if !isColumn(o) {
+			if !nativeCheck(o) {
+				return true
+			}
+			continue
+		}
+		dropsColumn = true
+		if rowidAlias(o.ID.Name) || isMentioned(o.ID, st.actual) {
+			return true
+		}
+	}
+	// SQLite refuses to drop the last column that holds data
+	return dropsColumn && len(st.commonColumns(table)) == 0
+}
+
+func nativeCheck(o model.SchemaObject) bool {
+	return o.ID.Kind == model.KindCheck && Alter353Runtime() && namedConstraint(o)
+}
+
+// comesWithColumn reports whether ADD COLUMN creates this constraint: it is a
+// reference or check in an added column's own definition, and appending it leads
+// to the desired name.
+func (st *state) comesWithColumn(o model.SchemaObject, added []string) bool {
+	column := o.Attributes[InlineColumn]
+	if column == "" || !slices.Contains(added, column) ||
+		(o.ID.Kind != model.KindForeignKey && o.ID.Kind != model.KindCheck) {
+		return false
+	}
+	before := 0
+	for id := range st.actual.Objects {
+		if id.Kind == o.ID.Kind && id.Parent == o.ID.Parent {
+			before++
+		}
+	}
+	return namedConstraint(o) || o.ID.Name == syntheticName(o.ID.Kind, before+1, []string{column})
+}
+
+func onlyNullabilityChanges(want, have model.SchemaObject) bool {
+	wf, af := fieldsOf(want.Definition.Canonical()), fieldsOf(have.Definition.Canonical())
+	for _, fields := range []map[string]string{wf, af} {
+		for k := range fields {
+			if k != "notnull" && wf[k] != af[k] {
+				return false
+			}
+		}
+	}
+	// DROP NOT NULL removes one constraint; there may be several, or none
+	// because the primary key of a STRICT or WITHOUT ROWID table implies it
+	before := topLevelNotNullConstraints(have.Attributes[ColumnSQL])
+	return Alter353Runtime() && (before == 1 || before == 0 && wf["notnull"] == "true")
+}
+
+func mentions(sqlText, name string) bool {
+	return slices.ContainsFunc(Tokens(sqlText), func(t Token) bool {
+		return (t.Kind == 'w' || t.Kind == 'q') && key(UnquoteIdentifier(t.Text)) == key(name)
+	})
+}
+
+// isMentioned reports whether anything but the column itself names it, as far
+// as a lexical search can tell.
+func isMentioned(column model.ObjectId, snapshot model.SchemaSnapshot) bool {
+	for id, o := range snapshot.Objects {
+		sibling := id.Parent == column.Parent
+		sqlText := ""
+		switch {
+		case id.Kind == model.KindColumn:
+			if sibling && id != column {
+				sqlText = o.Attributes[ColumnSQL]
+			}
+		case tableConstraintKind(id.Kind):
+			if sibling && o.Attributes[InlineColumn] == column.Name {
+				return true
+			}
+			sqlText = o.Attributes[ConstraintSQL]
+		case id.Kind == model.KindTable, id.Kind == model.KindIndex && !sibling:
+		default:
+			sqlText = o.Attributes[CreateSQL]
+		}
+		if sqlText != "" && mentions(sqlText, column.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *state) missing(id model.ObjectId, want model.SchemaObject) ([]model.PlannedChange, error) {
 	switch id.Kind {
 	case model.KindTable, model.KindIndex, model.KindView, model.KindTrigger:
 		return mkchange(id, model.ChangeCreate, model.SafetyAdditive,
-			[]string{bindObj(want, CreateSQL, ns)}, &expected, "missing "+id.String(), model.HazardNone)
+			[]string{bindObj(want, CreateSQL, st.ns)}, &want.Definition, "missing "+id.String(), model.HazardNone)
 	case model.KindColumn:
-		return missingColumn(id, want, desired, actual, ns, options)
-	case model.KindCheck:
-		if Alter353Runtime() && namedConstraint(want) {
-			return mkchange(id, model.ChangeCreate, model.SafetyAdditive,
-				[]string{bindSQL(addConstraint(id, want), ns)}, &expected, "missing "+id.String(), validatesLock)
+		return st.missingColumn(id, id, want)
+	case model.KindForeignKey, model.KindCheck:
+		if column := want.Attributes[InlineColumn]; column != "" {
+			columnID := oid(model.KindColumn, column, id.Parent)
+			if _, exists := st.actual.Objects[columnID]; !exists {
+				return st.missingColumn(id, columnID, st.desired.Objects[columnID])
+			}
 		}
-		c, err := rebuild(id, want, desired, actual, ns, "missing "+id.String(), options)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{c}, nil
-	case model.KindPrimaryKey, model.KindUnique, model.KindForeignKey:
-		c, err := rebuild(id, want, desired, actual, ns, "missing "+id.String(), options)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{c}, nil
+		return mkchange(id, model.ChangeCreate, model.SafetyAdditive,
+			[]string{bindSQL(addConstraint(id, want), st.ns)}, &want.Definition, "missing "+id.String(), validatesLock)
 	default:
 		return manual(id, "missing "+id.String()+" requires a manual change")
 	}
@@ -173,217 +379,87 @@ func canAddColumnDirectly(id model.ObjectId, want model.SchemaObject, fields map
 	return dflt == "" || IsConstantDefault(dflt)
 }
 
-func missingColumn(id model.ObjectId, want model.SchemaObject, desired, actual model.SchemaSnapshot,
-	ns string, options spi.RenderOptions) ([]model.PlannedChange, error) {
+// missingColumn renders ADD COLUMN; target is the column or a constraint its
+// definition declares.
+func (st *state) missingColumn(target, id model.ObjectId, want model.SchemaObject) ([]model.PlannedChange, error) {
 	fields := fieldsOf(want.Definition.Canonical())
-	fragment := want.Attributes[ColumnSQL]
-	alter := "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(id.Parent) +
-		" ADD COLUMN " + fragment
-	expected := want.Definition
-	notnull := fields["notnull"] == "true"
-	dflt := fields["default"]
-	if !canAddColumnDirectly(id, want, fields) {
-		if notnull && dflt == "" {
-			return manual(id, "missing NOT NULL column "+id.Name+" requires a manual change")
-		}
-		c, err := rebuild(id, want, desired, actual, ns, "missing "+id.String(), options)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{c}, nil
-	}
-	if !notnull {
-		return mkchange(id, model.ChangeCreate, model.SafetyAdditive, []string{bindSQL(alter, ns)}, &expected,
+	alter := bindSQL("ALTER TABLE "+NamespaceToken+"."+QuoteIdentifier(id.Parent)+
+		" ADD COLUMN "+want.Attributes[ColumnSQL], st.ns)
+	expected := st.desired.Objects[target].Definition
+	if fields["notnull"] != "true" {
+		return mkchange(target, model.ChangeCreate, model.SafetyAdditive, []string{alter}, &expected,
 			"missing nullable column "+id.Name, rebuildLock)
 	}
-	if dflt != "" && IsConstantDefault(dflt) && !strings.EqualFold(dflt, "NULL") {
-		return mkchange(id, model.ChangeCreate, model.SafetyAdditive, []string{bindSQL(alter, ns)}, &expected,
+	if dflt := fields["default"]; dflt != "" && IsConstantDefault(dflt) && !strings.EqualFold(dflt, "NULL") {
+		return mkchange(target, model.ChangeCreate, model.SafetyAdditive, []string{alter}, &expected,
 			"missing NOT NULL column "+id.Name+" with a constant default", validatesLock)
 	}
-	return manual(id, "missing NOT NULL column "+id.Name+" requires a manual change")
+	// SQLite accepts this on an empty table and refuses it on any other
+	return mkchange(target, model.ChangeCreate, model.SafetyDestructive, []string{alter}, &expected,
+		"missing NOT NULL column "+id.Name+" (fails on existing rows)", validatesLock)
 }
 
-func renderDrifted(id model.ObjectId, want model.SchemaObject, d model.Difference,
-	desired, actual model.SchemaSnapshot, ns string, options spi.RenderOptions) ([]model.PlannedChange, error) {
-	expected := want.Definition
+func (st *state) drifted(id model.ObjectId, want model.SchemaObject) ([]model.PlannedChange, error) {
+	reason := "drifted " + id.String()
 	switch id.Kind {
 	case model.KindIndex, model.KindView, model.KindTrigger:
-		dropSQL := bindObj(want, DropSQL, ns)
-		createSQL := bindObj(want, CreateSQL, ns)
-		drop := onechange(id, model.ChangeDrop, model.SafetyRebuild, []string{dropSQL}, nil,
-			"drifted "+id.String(), rebuildLock)
-		create := onechange(id, model.ChangeCreate, model.SafetyRebuild, []string{createSQL}, &expected,
-			"drifted "+id.String(), rebuildLock)
-		return []model.PlannedChange{drop, create}, nil
-	case model.KindTable:
-		c, err := rebuild(id, want, desired, actual, ns, "drifted "+id.String(), options)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{c}, nil
+		return []model.PlannedChange{
+			onechange(id, model.ChangeDrop, model.SafetyRebuild, []string{bindObj(want, DropSQL, st.ns)},
+				nil, reason, rebuildLock),
+			onechange(id, model.ChangeCreate, model.SafetyRebuild, []string{bindObj(want, CreateSQL, st.ns)},
+				&want.Definition, reason, rebuildLock)}, nil
 	case model.KindColumn:
-		return driftedColumn(id, want, d, desired, actual, ns, options)
-	case model.KindCheck:
-		if Alter353Runtime() && namedConstraint(want) && namedConstraint(actual.Objects[id]) {
-			drop := onechange(id, model.ChangeDrop, model.SafetyRebuild,
-				[]string{bindSQL(dropConstraint(id), ns)}, nil, "drifted "+id.String(), rebuildLock)
-			create := onechange(id, model.ChangeCreate, model.SafetyRebuild,
-				[]string{bindSQL(addConstraint(id, want), ns)}, &expected, "drifted "+id.String(), validatesLock)
-			return []model.PlannedChange{drop, create}, nil
-		}
-		c, err := rebuild(id, want, desired, actual, ns, "drifted "+id.String(), options)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{c}, nil
-	case model.KindPrimaryKey, model.KindUnique, model.KindForeignKey:
-		c, err := rebuild(id, want, desired, actual, ns, "drifted "+id.String(), options)
-		if err != nil {
-			return nil, err
-		}
-		return []model.PlannedChange{c}, nil
-	default:
-		return manual(id, "drifted "+id.String()+" requires a manual change")
-	}
-}
-
-func driftedColumn(id model.ObjectId, want model.SchemaObject, d model.Difference,
-	desired, actual model.SchemaSnapshot, ns string, options spi.RenderOptions) ([]model.PlannedChange, error) {
-	wf := fieldsOf(want.Definition.Canonical())
-	af := map[string]string{}
-	if d.Actual != nil {
-		af = fieldsOf(d.Actual.Canonical())
-	}
-	keys := map[string]bool{}
-	for k := range wf {
-		keys[k] = true
-	}
-	for k := range af {
-		keys[k] = true
-	}
-	var changed []string
-	for k := range keys {
-		if wf[k] != af[k] {
-			changed = append(changed, k)
-		}
-	}
-	onlyNotnull := len(changed) > 0
-	for _, k := range changed {
-		if k != "notnull" {
-			onlyNotnull = false
-		}
-	}
-	expected := want.Definition
-	redundantNotNull := topLevelNotNullConstraints(actual.Objects[id].Attributes[ColumnSQL]) > 1
-	if Alter353Runtime() && !redundantNotNull && onlyNotnull {
-		set := wf["notnull"] == "true"
-		op := "DROP"
-		safety := model.SafetyRebuild
-		hazard := rebuildLock
-		reason := "drifted " + id.String()
-		if set {
-			op = "SET"
-			safety = model.SafetyDestructive
-			hazard = validatesLock
+		op, safety, hazard := "DROP", model.SafetyRebuild, rebuildLock
+		if fieldsOf(want.Definition.Canonical())["notnull"] == "true" {
+			op, safety, hazard = "SET", model.SafetyDestructive, validatesLock
 			reason += " (SET NOT NULL validates existing rows)"
 		}
-		stmt := "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(id.Parent) +
-			" ALTER COLUMN " + QuoteIdentifier(id.Name) + " " + op + " NOT NULL"
-		return mkchange(id, model.ChangeAlter, safety, []string{bindSQL(stmt, ns)}, &expected, reason, hazard)
+		return mkchange(id, model.ChangeAlter, safety, []string{bindSQL("ALTER TABLE "+NamespaceToken+"."+
+			QuoteIdentifier(id.Parent)+" ALTER COLUMN "+QuoteIdentifier(id.Name)+" "+op+" NOT NULL", st.ns)},
+			&want.Definition, reason, hazard)
+	case model.KindCheck:
+		return []model.PlannedChange{
+			onechange(id, model.ChangeDrop, model.SafetyRebuild,
+				[]string{bindSQL(dropConstraint(id), st.ns)}, nil, reason, rebuildLock),
+			onechange(id, model.ChangeCreate, model.SafetyRebuild,
+				[]string{bindSQL(addConstraint(id, want), st.ns)}, &want.Definition, reason, validatesLock)}, nil
+	default:
+		return manual(id, reason+" requires a manual change")
 	}
-	c, err := rebuild(id, want, desired, actual, ns, "drifted "+id.String(), options)
-	if err != nil {
-		return nil, err
-	}
-	return []model.PlannedChange{c}, nil
 }
 
-func renderUnexpected(id model.ObjectId, have model.SchemaObject, desired, actual model.SchemaSnapshot,
-	ns string, options spi.RenderOptions) ([]model.PlannedChange, error) {
-	parent := id.Parent
-	if options.RenamedParents != nil && options.RenamedParents[parent] != "" {
-		parent = options.RenamedParents[parent]
+// unexpected renders a drop; now is the id once the rename hints have run.
+func (st *state) unexpected(id, now model.ObjectId, have model.SchemaObject) ([]model.PlannedChange, error) {
+	if now.Parent != "" && st.approved.Has(tableOID(now.Parent)) {
+		return nil, nil // goes with its table
 	}
 	safety := model.SafetyRebuild
-	if id.Kind == model.KindTable || id.Kind == model.KindColumn {
-		safety = model.SafetyDestructive
-	}
-	reason := "unexpected " + id.String()
-	if id.Kind == model.KindColumn {
-		if !rowidAlias(id.Name) {
-			stmt := "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(parent) +
-				" DROP COLUMN " + QuoteIdentifier(id.Name)
-			return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(stmt, ns)}, nil, reason, rebuildLock)
-		}
-		if _, ok := desired.Objects[tableOID(parent)]; ok {
-			stmts, err := TableRebuildStatements(parent, desired, actual, ns, options)
-			if err != nil {
-				return nil, err
-			}
-			return mkchange(id, model.ChangeDrop, safety, stmts, nil,
-				reason+" (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", tableRebuildHazard)
-		}
-	}
-	if id.Kind == model.KindCheck && Alter353Runtime() && namedConstraint(have) {
-		dropID := model.ObjectId{Kind: id.Kind, Name: id.Name, Parent: parent}
-		return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(dropConstraint(dropID), ns)}, nil, reason, rebuildLock)
-	}
-	if id.Kind == model.KindPrimaryKey || id.Kind == model.KindUnique || id.Kind == model.KindForeignKey || id.Kind == model.KindCheck {
-		tableID := tableOID(parent)
-		if _, ok := desired.Objects[tableID]; ok {
-			renamed := parent != id.Parent && id.Parent != ""
-			rebuildActual := actual
-			rebuildOptions := options
-			if renamed {
-				rebuildActual = snapshotWithRenamedTable(actual, id.Parent, parent)
-				rebuildOptions = optionsForRenamedTable(options, id.Parent, parent, id)
-			}
-			stmts, err := TableRebuildStatements(parent, desired, rebuildActual, ns, rebuildOptions)
-			if err != nil {
-				return nil, err
-			}
-			return mkchange(id, model.ChangeDrop, model.SafetyDestructive, stmts, nil, reason, tableRebuildHazard)
-		}
-	}
 	drop := have.Attributes[DropSQL]
+	switch id.Kind {
+	case model.KindTable:
+		safety = model.SafetyDestructive
+	case model.KindColumn:
+		safety = model.SafetyDestructive
+		drop = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(now.Parent) +
+			" DROP COLUMN " + QuoteIdentifier(now.Name)
+	case model.KindCheck:
+		drop = dropConstraint(now)
+	}
 	if drop == "" {
 		return nil, core.NewPlanningErrorf("unexpected %s has no drop statement", id)
 	}
-	return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(drop, ns)}, nil, reason, rebuildLock)
+	return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(drop, st.ns)}, nil,
+		"unexpected "+id.String(), rebuildLock)
 }
 
-func rebuild(id model.ObjectId, want model.SchemaObject, desired, actual model.SchemaSnapshot,
-	ns, reason string, options spi.RenderOptions) (model.PlannedChange, error) {
-	table := id.Name
-	if id.Kind != model.KindTable {
-		table = id.Parent
-	}
-	stmts, err := TableRebuildStatements(table, desired, actual, ns, options)
-	if err != nil {
-		return model.PlannedChange{}, err
-	}
-	expected := want.Definition
-	return onechange(id, model.ChangeAlter, model.SafetyDestructive, stmts, &expected,
-		reason+" (atomic table rebuild)", tableRebuildHazard), nil
-}
-
-// TableRebuildStatements implements SQLite's documented replacement-table ordering,
-// including protection and atomic recreation of dependents.
-func TableRebuildStatements(table string, desired, actual model.SchemaSnapshot,
-	namespace string, options spi.RenderOptions) ([]string, error) {
-	tableID := tableOID(table)
-	desiredTable, ok := desired.Objects[tableID]
-	if !ok {
-		return nil, core.NewPlanningErrorf("table %s cannot be rebuilt: desired definition is missing", table)
-	}
-	if _, ok := actual.Objects[tableID]; !ok {
-		return nil, core.NewPlanningErrorf("table %s cannot be rebuilt: actual definition is missing", table)
-	}
-	if err := enforceUnexpectedDependents(table, desired, actual, options); err != nil {
+// rebuildStatements is SQLite's documented safe ordering: create the
+// replacement, copy, drop the old table, rename the replacement.
+func (st *state) rebuildStatements(table string) ([]string, error) {
+	if err := st.enforceUnexpectedDependents(table); err != nil {
 		return nil, err
 	}
 	temp := "__rcl_new_" + table
-	desiredSQL := desiredTable.Attributes[TableSQL]
+	desiredSQL := st.desired.Objects[tableOID(table)].Attributes[TableSQL]
 	ts := Tokens(desiredSQL)
 	objectIndex := 1
 	if len(ts) > 1 && ts[1].Upper != "TABLE" {
@@ -393,20 +469,23 @@ func TableRebuildStatements(table string, desired, actual model.SchemaSnapshot,
 	if !ok {
 		return nil, core.NewPlanningErrorf("table %s has an unparseable CREATE TABLE", table)
 	}
-	createNew := ReplaceToken(desiredSQL, nameToken,
-		NamespaceToken+"."+QuoteIdentifier(temp))
-	common := commonColumns(table, desired, actual)
-	stmts := []string{"PRAGMA defer_foreign_keys = ON", createNew}
-	if len(common) > 0 {
-		cols := make([]string, len(common))
-		for i, c := range common {
-			cols[i] = QuoteIdentifier(c)
-		}
-		list := strings.Join(cols, ", ")
-		stmts = append(stmts, "INSERT INTO "+NamespaceToken+"."+QuoteIdentifier(temp)+
-			" ("+list+") SELECT "+list+" FROM "+NamespaceToken+"."+QuoteIdentifier(table))
+	newTable, oldTable := NamespaceToken+"."+QuoteIdentifier(temp), NamespaceToken+"."+QuoteIdentifier(table)
+	stmts := []string{"PRAGMA defer_foreign_keys = ON", ReplaceToken(desiredSQL, nameToken, newTable)}
+	var into, from []string
+	for _, c := range st.commonColumns(table) {
+		into = append(into, QuoteIdentifier(c))
 	}
-	if isAutoincrement(table, desired) && isAutoincrement(table, actual) {
+	from = into
+	if len(into) == 0 {
+		// with no column in common, each row is kept as a row of defaults
+		into, from = defaultRow(table, st.desired)
+	}
+	if len(into) > 0 {
+		// OR ABORT: a conflict clause of the new table must not discard rows
+		stmts = append(stmts, "INSERT OR ABORT INTO "+newTable+" ("+strings.Join(into, ", ")+
+			") SELECT "+strings.Join(from, ", ")+" FROM "+oldTable)
+	}
+	if isAutoincrement(table, st.desired) && isAutoincrement(table, st.actual) {
 		// the copy only knows the surviving rows; keep the old high-water mark
 		// so that ids of deleted rows are never handed out again
 		sequence := NamespaceToken + ".sqlite_sequence"
@@ -415,31 +494,37 @@ func TableRebuildStatements(table string, desired, actual model.SchemaSnapshot,
 			"INSERT INTO "+sequence+" (name, seq) SELECT "+StringLiteral(temp)+
 				", seq FROM "+sequence+" WHERE name = "+StringLiteral(table))
 	}
-	recreation, err := recreationDependents(table, desired)
-	if err != nil {
-		return nil, err
+	// otherwise RENAME rejects every view and trigger whose tables are in flux
+	stmts = append(stmts, "DROP TABLE "+oldTable,
+		"PRAGMA legacy_alter_table = ON",
+		"ALTER TABLE "+newTable+" RENAME TO "+QuoteIdentifier(table),
+		"PRAGMA legacy_alter_table = OFF")
+	// what DROP TABLE removes besides the table; views are only text and stay
+	for _, dependent := range inOrder(st.desired, func(o model.SchemaObject) bool {
+		return o.ID.Parent == table && (o.ID.Kind == model.KindIndex || o.ID.Kind == model.KindTrigger)
+	}) {
+		stmts = append(stmts, dependent.Attributes[CreateSQL])
 	}
-	for i := len(recreation) - 1; i >= 0; i-- {
-		if recreation[i].Kind == model.KindView {
-			stmts = append(stmts, "DROP VIEW IF EXISTS "+NamespaceToken+"."+QuoteIdentifier(recreation[i].Name))
-		}
-	}
-	stmts = append(stmts,
-		"DROP TABLE "+NamespaceToken+"."+QuoteIdentifier(table),
-		"ALTER TABLE "+NamespaceToken+"."+QuoteIdentifier(temp)+" RENAME TO "+QuoteIdentifier(table))
-	for _, dep := range recreation {
-		obj := desired.Objects[dep]
-		create := obj.Attributes[CreateSQL]
-		if create == "" {
-			return nil, core.NewPlanningErrorf("dependent %s of table %s has no create statement", dep, table)
-		}
-		stmts = append(stmts, create)
-	}
-	stmts = append(stmts, "PRAGMA "+NamespaceToken+".foreign_key_check")
 	for i := range stmts {
-		stmts[i] = bindSQL(stmts[i], namespace)
+		stmts[i] = bindSQL(stmts[i], st.ns)
 	}
 	return stmts, nil
+}
+
+// defaultRow is one insertable column and its default, for a copy without
+// common columns.
+func defaultRow(table string, desired model.SchemaSnapshot) (into, from []string) {
+	columns := inOrder(desired, func(o model.SchemaObject) bool {
+		return o.ID.Kind == model.KindColumn && o.ID.Parent == table && o.Attributes[Generated] == ""
+	})
+	if len(columns) == 0 {
+		return nil, nil
+	}
+	dflt, ok := columns[0].Attributes[ColumnDefault]
+	if !ok {
+		dflt = "NULL"
+	}
+	return []string{QuoteIdentifier(columns[0].ID.Name)}, []string{"(" + dflt + ")"}
 }
 
 func isAutoincrement(table string, snapshot model.SchemaSnapshot) bool {
@@ -451,29 +536,26 @@ func isAutoincrement(table string, snapshot model.SchemaSnapshot) bool {
 	return false
 }
 
-func commonColumns(table string, desired, actual model.SchemaSnapshot) []string {
+// commonColumns are the columns a copy fills: in both states, and stored rather
+// than generated in the new one.
+func (st *state) commonColumns(table string) []string {
 	have := map[string]bool{}
-	for id := range actual.Objects {
+	for id := range st.actual.Objects {
 		if id.Kind == model.KindColumn && id.Parent == table {
 			have[key(id.Name)] = true
 		}
 	}
-	var out []string
-	for id, obj := range desired.Objects {
+	common := model.NewObjectSet()
+	for id, obj := range st.desired.Objects {
 		if id.Kind == model.KindColumn && id.Parent == table && obj.Attributes[Generated] == "" && have[key(id.Name)] {
-			out = append(out, id.Name)
+			common.Add(id)
 		}
 	}
-	sortStrings(out)
+	var out []string
+	for _, id := range common.Sorted() {
+		out = append(out, id.Name)
+	}
 	return out
-}
-
-func sortStrings(v []string) {
-	for i := 1; i < len(v); i++ {
-		for j := i; j > 0 && v[j] < v[j-1]; j-- {
-			v[j], v[j-1] = v[j-1], v[j]
-		}
-	}
 }
 
 func tableConstraintKind(kind model.ObjectKind) bool {
@@ -495,31 +577,15 @@ func actualRebuildDependents(table string, actual model.SchemaSnapshot) []model.
 	return out.Sorted()
 }
 
-func enforceUnexpectedDependents(table string, desired, actual model.SchemaSnapshot, options spi.RenderOptions) error {
-	approved := model.NewObjectSet(options.ApprovedDrops...)
-	tableID := tableOID(table)
-	for _, dep := range actualRebuildDependents(table, actual) {
-		if _, wanted := desired.Objects[dep]; wanted || approved.Has(dep) {
+func (st *state) enforceUnexpectedDependents(table string) error {
+	for _, dep := range actualRebuildDependents(table, st.actual) {
+		if _, wanted := st.desired.Objects[dep]; wanted || st.approved.Has(dep) {
 			continue
 		}
-		return core.NewPlanningErrorf("unexpected dependent %s depends on %s but is not part of the desired state", dep, tableID)
+		return core.NewPlanningErrorf("unexpected dependent %s depends on %s but is not part of the desired state",
+			dep, tableOID(table))
 	}
 	return nil
-}
-
-func recreationDependents(table string, desired model.SchemaSnapshot) ([]model.ObjectId, error) {
-	ids := model.NewObjectSet()
-	for id := range desired.Objects {
-		if id.Parent == table && (id.Kind == model.KindIndex || id.Kind == model.KindTrigger) {
-			ids.Add(id)
-		}
-	}
-	for id := range desired.Objects {
-		if id.Kind == model.KindView && viewDependsOnTable(id, table, desired, map[model.ObjectId]bool{}, model.NewObjectSet()) {
-			ids.Add(id)
-		}
-	}
-	return dependencyOrder(ids.Sorted(), desired)
 }
 
 func viewDependsOnTable(view model.ObjectId, table string, snapshot model.SchemaSnapshot,
@@ -551,103 +617,72 @@ func viewDependsOnTable(view model.ObjectId, table string, snapshot model.Schema
 	return result
 }
 
-func dependencyOrder(ids []model.ObjectId, snapshot model.SchemaSnapshot) ([]model.ObjectId, error) {
-	members := model.NewObjectSet(ids...)
-	emitted := model.NewObjectSet()
-	var out []model.ObjectId
-	remaining := append([]model.ObjectId(nil), ids...)
-	for len(remaining) > 0 {
-		progress := false
-		for i, id := range remaining {
-			obj := snapshot.Objects[id]
-			blocked := false
-			for dep := range obj.DependsOn {
-				if members.Has(dep) && !emitted.Has(dep) {
-					blocked = true
-					break
-				}
-			}
-			if !blocked {
-				out = append(out, id)
-				emitted.Add(id)
-				remaining = append(remaining[:i], remaining[i+1:]...)
-				progress = true
-				break
-			}
-		}
-		if !progress {
-			return nil, core.NewPlanningErrorf("dependency cycle involving dependents of a table rebuild")
-		}
-	}
-	return out, nil
+var rebuildRE = regexp.MustCompile(`(?i)^\s*PRAGMA\s+defer_foreign_keys\s*=\s*ON\b`)
+
+// IsRebuild reports a change that replaces its table.
+func IsRebuild(change model.PlannedChange) bool {
+	return slices.ContainsFunc(change.Statements, rebuildRE.MatchString)
 }
 
-func CoveredByCompoundChange(change model.PlannedChange, desired model.SchemaSnapshot) []model.ObjectId {
-	if change.Action != model.ChangeAlter {
-		return nil
+// ApprovalTarget: a rebuild applies everything that differs in its table, so
+// the table is what gets approved.
+func ApprovalTarget(change model.PlannedChange) model.ObjectId {
+	if change.Target.Parent == "" || !IsRebuild(change) {
+		return change.Target
 	}
-	found := false
-	for _, st := range change.Statements {
-		if strings.Contains(strings.ToUpper(st), "DEFER_FOREIGN_KEYS") {
-			found = true
-			break
+	if table := rebuiltTable(change); table != "" {
+		return tableOID(table)
+	}
+	return tableOID(change.Target.Parent)
+}
+
+// rebuiltTable is the table a rebuild ends in; the change may name a child
+// under its parent's old name.
+func rebuiltTable(change model.PlannedChange) string {
+	for _, stmt := range change.Statements {
+		ts := Tokens(stmt)
+		to := slices.IndexFunc(ts, func(t Token) bool { return t.Upper == "RENAME" })
+		if len(ts) > 0 && ts[0].Upper == "ALTER" && to > 0 && to+2 < len(ts) {
+			return UnquoteIdentifier(ts[to+2].Text)
 		}
 	}
-	if !found {
-		return nil
-	}
-	table := change.Target.Name
-	if change.Target.Kind != model.KindTable {
-		table = change.Target.Parent
-	}
-	if table == "" {
-		return nil
-	}
+	return ""
+}
+
+// CoveredByCompoundChange lists everything inside a rebuilt table, and its
+// indexes and triggers, in either state; or the constraints ADD COLUMN creates
+// from the column's own definition.
+func CoveredByCompoundChange(change model.PlannedChange, desired, actual model.SchemaSnapshot) []model.ObjectId {
 	out := model.NewObjectSet()
-	for id := range desired.Objects {
-		if id.Parent == table && (id.Kind == model.KindColumn || tableConstraintKind(id.Kind)) {
-			out.Add(id)
+	if IsRebuild(change) {
+		table := change.Target.Name
+		if change.Target.Kind != model.KindTable {
+			table = change.Target.Parent
+			if _, ok := desired.Objects[tableOID(table)]; !ok {
+				table = rebuiltTable(change)
+			}
 		}
-	}
-	if recreation, err := recreationDependents(table, desired); err == nil {
-		for _, id := range recreation {
-			out.Add(id)
+		for _, snapshot := range []model.SchemaSnapshot{desired, actual} {
+			for id := range snapshot.Objects {
+				if id.Parent == table && (id.Kind == model.KindColumn || id.Kind == model.KindIndex ||
+					id.Kind == model.KindTrigger || tableConstraintKind(id.Kind)) {
+					out.Add(id)
+				}
+			}
+		}
+	} else if change.Action == model.ChangeCreate && change.Target.Parent != "" &&
+		slices.ContainsFunc(change.Statements, func(s string) bool { return strings.Contains(s, " ADD COLUMN ") }) {
+		column := change.Target.Name
+		if change.Target.Kind != model.KindColumn {
+			column = desired.Objects[change.Target].Attributes[InlineColumn]
+		}
+		for id, o := range desired.Objects {
+			if id.Parent == change.Target.Parent && tableConstraintKind(id.Kind) && o.Attributes[InlineColumn] == column {
+				out.Add(id)
+			}
 		}
 	}
 	return out.Sorted()
-}
-
-func renameObjectID(id model.ObjectId, from, to string) model.ObjectId {
-	if id.Kind == model.KindTable && id.Name == from {
-		return tableOID(to)
-	}
-	if id.Parent == from {
-		return model.ObjectId{Kind: id.Kind, Name: id.Name, Parent: to}
-	}
-	return id
-}
-
-func snapshotWithRenamedTable(actual model.SchemaSnapshot, from, to string) model.SchemaSnapshot {
-	objects := map[model.ObjectId]model.SchemaObject{}
-	for _, obj := range actual.Objects {
-		id := renameObjectID(obj.ID, from, to)
-		deps := model.NewObjectSet()
-		for dep := range obj.DependsOn {
-			deps.Add(renameObjectID(dep, from, to))
-		}
-		objects[id] = model.SchemaObject{ID: id, Definition: obj.Definition, DependsOn: deps, Attributes: obj.Attributes}
-	}
-	return model.NewSchemaSnapshot(objects)
-}
-
-func optionsForRenamedTable(options spi.RenderOptions, from, to string, self model.ObjectId) spi.RenderOptions {
-	mapped := model.NewObjectSet()
-	for _, id := range options.ApprovedDrops {
-		mapped.Add(renameObjectID(id, from, to))
-	}
-	mapped.Add(renameObjectID(self, from, to))
-	options.ApprovedDrops = mapped.Sorted()
-	return options
 }
 
 func addConstraint(id model.ObjectId, want model.SchemaObject) string {
@@ -676,7 +711,8 @@ func RenderRename(from, to model.ObjectId, actual model.SchemaSnapshot, targetNa
 				"renamed "+from.String()+" to "+to.String()+" requires a manual table rebuild: SQLite 3.54 prohibits RENAME COLUMN for rowid aliases",
 				model.HazardNone)
 		}
-		sqlText = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(from.Parent) +
+		// a renamed table goes first
+		sqlText = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(to.Parent) +
 			" RENAME COLUMN " + QuoteIdentifier(from.Name) + " TO " + QuoteIdentifier(to.Name)
 	} else {
 		return nil, core.NewPlanningErrorf("rename of %s is not supported by SQLite", from)

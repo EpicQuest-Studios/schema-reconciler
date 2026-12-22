@@ -1463,6 +1463,21 @@ func (d *catalogData) loadDependencies(ctx context.Context, conn spi.Conn) error
 		}
 		d.depTableForCoveredChild(*table, ref)
 	}
+	// everything that uses a single column -> that column
+	rows, err = queryRows(ctx, conn, "dep_column", d.ns)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		table := oidLookup(d.relByOid, num(r["tbl"]))
+		if table == nil || table.Kind == model.KindOther {
+			continue
+		}
+		column := model.ObjectId{Kind: model.KindColumn, Name: str(r["col"]), Parent: table.Name}
+		if _, ok := d.objects[column]; ok {
+			d.dep(d.columnUser(r, *table), &column)
+		}
+	}
 	// partition children (tables and indexes) -> their parents
 	rows, err = queryRows(ctx, conn, "dep_partition", d.ns)
 	if err != nil {
@@ -1511,6 +1526,40 @@ func (d *catalogData) loadDependencies(ctx context.Context, conn spi.Conn) error
 		d.dep(from, to)
 	}
 	return nil
+}
+
+// columnUser is the object a `dep_column` row is about, if it is one of ours.
+func (d *catalogData) columnUser(r map[string]any, table model.ObjectId) *model.ObjectId {
+	oid := num(r["objid"])
+	switch str(r["cls"]) {
+	case "pg_constraint":
+		return oidLookup(d.conByOid, oid)
+	case "pg_statistic_ext":
+		return oidLookup(d.stxByOid, oid)
+	case "pg_trigger":
+		return oidLookup(d.tgByOid, oid)
+	case "pg_policy":
+		return oidLookup(d.polByOid, oid)
+	case "pg_proc":
+		return oidLookup(d.procByOid, oid)
+	case "pg_rewrite":
+		if r["viewer"] == nil {
+			return oidLookup(d.ruleByOid, oid)
+		}
+		return oidLookup(d.relByOid, num(r["viewer"]))
+	case "pg_attrdef":
+		generated := model.ObjectId{Kind: model.KindColumn, Name: str(r["gencol"]), Parent: table.Name}
+		if _, ok := d.objects[generated]; ok {
+			return &generated
+		}
+		return nil
+	default:
+		index := oidLookup(d.relByOid, oid)
+		if index != nil && index.Kind == model.KindIndex {
+			return index
+		}
+		return nil
+	}
 }
 
 func (d *catalogData) loadExternalDependents(ctx context.Context, conn spi.Conn) error {

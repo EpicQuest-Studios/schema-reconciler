@@ -576,3 +576,174 @@ func TestCommitGivesUpAfterTheLockTimeout(t *testing.T) {
 		t.Fatalf("busy_timeout = %d, want the caller's 7", n)
 	}
 }
+
+// ---- 0.12: approvals ----------------------------------------------------
+
+func mustExec(t *testing.T, db *sql.DB, statements ...string) {
+	t.Helper()
+	for _, s := range statements {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+}
+
+func approvingRun(t *testing.T, db *sql.DB, script string, policy core.ReconcilePolicy) (core.ReconcileReport, error) {
+	t.Helper()
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+		Policy(policy).DesiredState(core.DesiredStateOfScript(script)).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.Reconcile(context.Background())
+}
+
+func category(t *testing.T, p core.ReconcilePolicy, name string) core.ReconcilePolicy {
+	t.Helper()
+	out, err := p.WithDestructiveCategory(name, core.DecisionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func object(t *testing.T, p core.ReconcilePolicy, id model.ObjectId) core.ReconcilePolicy {
+	t.Helper()
+	out, err := p.WithDestructiveObject(id, core.DecisionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestNotNullColumnWithoutDefaultIsAddedToAnEmptyTableOnceApproved(t *testing.T) {
+	db := openFileDB(t)
+	script := "CREATE TABLE t(a INTEGER, must TEXT NOT NULL)"
+	mustExec(t, db, "CREATE TABLE t(a INTEGER)", "INSERT INTO t VALUES (1)")
+	approved := category(t, core.DefaultPolicy(), "column:create")
+	if _, err := approvingRun(t, db, script, core.DefaultPolicy()); !errors.Is(err, core.ErrPolicyViolation) {
+		t.Fatalf("err = %v, want ErrPolicyViolation", err)
+	}
+	if _, err := approvingRun(t, db, script, approved); !errors.Is(err, core.ErrApply) {
+		t.Fatalf("err = %v, want ErrApply", err)
+	}
+	mustExec(t, db, "DELETE FROM t")
+	for _, want := range []core.ReconcileOutcome{core.OutcomeReconciled, core.OutcomeUpToDate} {
+		if report, err := approvingRun(t, db, script, approved); err != nil || report.Outcome != want {
+			t.Fatalf("outcome = %s, want %s, err = %v", report.Outcome, want, err)
+		}
+	}
+}
+
+func TestTableRebuildIsApprovedThroughItsTable(t *testing.T) {
+	db := openFileDB(t)
+	script := "CREATE TABLE t(a TEXT, b INTEGER)"
+	mustExec(t, db, "CREATE TABLE t(a INTEGER, b INTEGER)")
+	column := object(t, category(t, core.DefaultPolicy(), "column"),
+		model.MustObjectId(model.KindColumn, "a", "t"))
+	if _, err := approvingRun(t, db, script, column); !errors.Is(err, core.ErrPolicyViolation) {
+		t.Fatalf("err = %v, want ErrPolicyViolation", err)
+	}
+	table := object(t, core.DefaultPolicy(), model.MustObjectId(model.KindTable, "t", ""))
+	if report, err := approvingRun(t, db, script, table); err != nil || report.Outcome != core.OutcomeReconciled {
+		t.Fatalf("outcome = %s, err = %v", report.Outcome, err)
+	}
+}
+
+func TestConstraintDroppedByARebuildIsApprovedThroughItsTable(t *testing.T) {
+	db := openFileDB(t)
+	script := "CREATE TABLE t(a INTEGER, b INTEGER)"
+	mustExec(t, db, "CREATE TABLE t(a INTEGER, b INTEGER, UNIQUE (a))")
+	prune := core.DefaultPolicy().WithPrune(true)
+	if _, err := approvingRun(t, db, script, category(t, prune, "unique")); !errors.Is(err, core.ErrPolicyViolation) {
+		t.Fatalf("err = %v, want ErrPolicyViolation", err)
+	}
+	if report, err := approvingRun(t, db, script, category(t, prune, "table:alter")); err != nil ||
+		report.Outcome != core.OutcomeReconciled {
+		t.Fatalf("outcome = %s, err = %v", report.Outcome, err)
+	}
+}
+
+func TestConflictClauseOfANewConstraintNeverDiscardsRows(t *testing.T) {
+	for _, clause := range []string{"IGNORE", "REPLACE"} {
+		t.Run(clause, func(t *testing.T) {
+			db := openFileDB(t)
+			mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)",
+				"INSERT INTO t VALUES (1,'x'),(2,'x')")
+			_, err := approvingRun(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, UNIQUE(a) ON CONFLICT "+
+				clause+")", applyAll())
+			if !errors.Is(err, core.ErrApply) {
+				t.Errorf("err = %v, want an apply error", err)
+			}
+			if n := queryInt(t, db, "SELECT count(*) FROM t WHERE a = 'x'"); n != 2 {
+				t.Fatalf("%d rows left, want 2", n)
+			}
+		})
+	}
+}
+
+func TestTableRenameAloneNeedsNoRebuild(t *testing.T) {
+	db := openFileDB(t)
+	mustExec(t, db, "CREATE TABLE a(id INTEGER PRIMARY KEY, x TEXT UNIQUE)")
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+		DesiredState(core.DesiredStateOfScript("CREATE TABLE b(id INTEGER PRIMARY KEY, x TEXT UNIQUE)")).
+		Rename(model.ObjectId{Kind: model.KindTable, Name: "a"}, model.ObjectId{Kind: model.KindTable, Name: "b"}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := r.Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) != 1 || strings.Join(plan.Changes[0].Statements, ";") != `ALTER TABLE "main"."a" RENAME TO "b"` {
+		t.Fatalf("changes = %v", plan.Changes)
+	}
+}
+
+func TestRebuildThatDropsAColumnNeedsApprovalForThatDropToo(t *testing.T) {
+	db := openFileDB(t)
+	mustExec(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT UNIQUE)")
+	want := "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER)"
+	alterOnly := category(t, core.DefaultPolicy().WithPrune(true), "table:alter")
+	if _, err := approvingRun(t, db, want, alterOnly); !errors.Is(err, core.ErrPolicyViolation) {
+		t.Fatalf("err = %v, want a policy violation", err)
+	}
+	report, err := approvingRun(t, db, want, category(t, alterOnly, "column:drop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.Applied[0].Reason, "drops column b") {
+		t.Fatalf("reason = %s", report.Applied[0].Reason)
+	}
+}
+
+func TestNullableColumnWithAReferenceIsAdditive(t *testing.T) {
+	db := openFileDB(t)
+	mustExec(t, db, "CREATE TABLE u(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	report, err := approvingRun(t, db, "CREATE TABLE u(id INTEGER PRIMARY KEY);"+
+		"CREATE TABLE t(id INTEGER PRIMARY KEY, uid INTEGER REFERENCES u(id))", core.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Applied) != 1 || strings.Join(report.Applied[0].Statements, ";") !=
+		`ALTER TABLE "main"."t" ADD COLUMN uid INTEGER REFERENCES u(id)` {
+		t.Fatalf("applied = %v", report.Applied)
+	}
+}
+
+func TestLegacyAlterTableIsRestored(t *testing.T) {
+	for _, setting := range []int{0, 1} {
+		for _, row := range []string{"(1, 'x')", "(1, NULL)"} {
+			db := openPooledDB(t, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)")
+			mustExec(t, db, "INSERT INTO t VALUES "+row, "PRAGMA legacy_alter_table = "+string(rune('0'+setting)))
+			_, err := approvingRun(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a BLOB NOT NULL)", applyAll())
+			if (err != nil) != strings.Contains(row, "NULL") {
+				t.Errorf("row %s: err = %v", row, err)
+			}
+			if got := queryInt(t, db, "PRAGMA legacy_alter_table"); got != setting {
+				t.Errorf("legacy_alter_table = %d, want %d", got, setting)
+			}
+		}
+	}
+}

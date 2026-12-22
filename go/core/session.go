@@ -50,6 +50,7 @@ type sessionConfig struct {
 	namespace         string
 	lockTimeout       time.Duration
 	statementTimeout  *time.Duration
+	ddlLockTimeout    *time.Duration
 	objectFilter      ObjectFilter
 	resolver          *dialectResolver
 }
@@ -62,6 +63,8 @@ type engineSession struct {
 	cfg               sessionConfig
 	restoreAutoCommit bool
 	closed            bool
+	// committed: this run has committed something and can no longer start over
+	committed bool
 }
 
 // openSession pins a connection, resolves the dialect, validates the
@@ -82,6 +85,9 @@ func openSession(ctx context.Context, cfg sessionConfig, needsScratch bool) (*en
 		}
 		if err := quoteOf(d, namespace); err != nil {
 			return nil, err
+		}
+		if _, ok := d.(spi.DDLLockBounder); cfg.ddlLockTimeout != nil && !ok {
+			return nil, NewConfigurationErrorf("dialect '%s' does not support DDLLockTimeout", d.ID())
 		}
 		if err := spi.CheckAccess(ctx, d, conn, namespace,
 			needsScratch && cfg.scratchDataSource == nil); err != nil {
@@ -173,6 +179,32 @@ func (s *engineSession) bindNamespace(ctx context.Context) error {
 	return nil
 }
 
+// inDeferredNamespace runs non-transactional work with unqualified names bound
+// to the namespace.
+func (s *engineSession) inDeferredNamespace(ctx context.Context, work func() error) error {
+	binder, ok := s.dialect.(spi.DeferredNamespaceBinder)
+	if !ok || !s.dialect.Capabilities().SessionDefaultNamespace {
+		return work()
+	}
+	failure := func(err error) error {
+		return NewSchemaReconcilerError("namespace '%s': could not bind or restore the session namespace"+
+			" of the non-transactional phase", s.cfg.namespace).WithCause(err)
+	}
+	if err := binder.BindDeferredNamespace(ctx, s.conn, s.cfg.namespace); err != nil {
+		return failure(err)
+	}
+	workErr := work()
+	// a cancelled run must not hand its search path back to the pool
+	restoreErr := binder.UnbindDeferredNamespace(context.WithoutCancel(ctx), s.conn)
+	if restoreErr != nil && workErr == nil {
+		return failure(restoreErr)
+	}
+	if restoreErr != nil {
+		warnf("restoring the session namespace failed: %s", restoreErr)
+	}
+	return workErr
+}
+
 // execute runs one applied statement, unwrapped — the caller classifies.
 func (s *engineSession) execute(ctx context.Context, sql string) error {
 	_, err := s.conn.ExecContext(ctx, sql)
@@ -181,6 +213,7 @@ func (s *engineSession) execute(ctx context.Context, sql string) error {
 
 // commit commits the session's transaction.
 func (s *engineSession) commit(ctx context.Context) error {
+	s.committed = true
 	if err := s.conn.Commit(ctx); err != nil {
 		return NewSchemaReconcilerError("namespace '%s': commit failed",
 			s.cfg.namespace).WithCause(err)
@@ -205,7 +238,29 @@ func (s *engineSession) commitAndContinue(ctx context.Context) error {
 		return NewSchemaReconcilerError("namespace '%s': could not bound the statement time",
 			s.cfg.namespace).WithCause(err)
 	}
-	return s.bindNamespace(ctx)
+	if err := s.bindNamespace(ctx); err != nil {
+		return err
+	}
+	return s.boundLockWaits(ctx)
+}
+
+// boundLockWaits applies ddlLockTimeout to the current transaction.
+func (s *engineSession) boundLockWaits(ctx context.Context) error {
+	if s.cfg.ddlLockTimeout == nil {
+		return nil
+	}
+	if err := s.dialect.(spi.DDLLockBounder).SetDDLLockTimeout(ctx, s.conn, *s.cfg.ddlLockTimeout); err != nil {
+		return NewSchemaReconcilerError("namespace '%s': could not bound the lock waits",
+			s.cfg.namespace).WithCause(err)
+	}
+	return nil
+}
+
+// lockTimedOut reports whether err is an expired ddlLockTimeout that left
+// nothing committed, so the run may start over.
+func (s *engineSession) lockTimedOut(err error) bool {
+	return s.cfg.ddlLockTimeout != nil && !s.committed &&
+		s.dialect.(spi.DDLLockBounder).IsLockTimeout(err)
 }
 
 // autoCommit switches the connection's auto-commit mode for the

@@ -1,0 +1,578 @@
+package postgresql_test
+
+// changes_e2e_test.go — the 0.12 block of FeatureE2E.test.ts: changes that
+// used to be refused or lost data, destructive approvals, the DDL lock
+// timeout and staged constraints, against a live server.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	core "github.com/EpicQuest-Studios/schema-reconciler/go/core"
+	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
+	"github.com/EpicQuest-Studios/schema-reconciler/go/core/spi"
+	"github.com/EpicQuest-Studios/schema-reconciler/go/postgresql"
+)
+
+// changeRun is one namespace under test.
+type changeRun struct {
+	t  *testing.T
+	ns string
+}
+
+func newChangeRun(t *testing.T) changeRun {
+	t.Helper()
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	t.Cleanup(func() { dropFeatureNamespace(t, ns) })
+	return changeRun{t, ns}
+}
+
+// setup runs sql with the namespace as search_path.
+func (r changeRun) setup(sql string) {
+	r.t.Helper()
+	if err := execute(context.Background(), "SET search_path = "+
+		quoteID(r.t, postgresql.Dialect{}, r.ns)+"; "+sql+"; RESET search_path"); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// value reads one text value; $ns stands for the namespace.
+func (r changeRun) value(sql string) string {
+	r.t.Helper()
+	c, err := scratchPool.Conn(context.Background())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer c.Close()
+	var out string
+	if err := c.QueryRowContext(context.Background(), strings.ReplaceAll(sql, "$ns",
+		quoteID(r.t, postgresql.Dialect{}, r.ns))).Scan(&out); err != nil {
+		r.t.Fatal(err)
+	}
+	return out
+}
+
+func (r changeRun) wantValue(want, sql string) {
+	r.t.Helper()
+	if got := r.value(sql); got != want {
+		r.t.Fatalf("%s = %s, want %s", sql, got, want)
+	}
+}
+
+func (r changeRun) builder(script string, policy core.ReconcilePolicy) *core.Builder {
+	return core.NewBuilder().DataSource(dataSource()).Namespace(r.ns).Policy(policy).
+		DesiredState(core.DesiredStateOfScript(script)).Dialect(postgresql.Dialect{})
+}
+
+func (r changeRun) reconcile(b *core.Builder) (core.ReconcileReport, error) {
+	r.t.Helper()
+	built, err := b.Build()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return built.Reconcile(context.Background())
+}
+
+func (r changeRun) refused(script string, policy core.ReconcilePolicy, want error) {
+	r.t.Helper()
+	if _, err := r.reconcile(r.builder(script, policy)); !errors.Is(err, want) {
+		r.t.Fatalf("err = %v, want %T", err, want)
+	}
+}
+
+// converges reconciles, then expects a second run to find nothing to do.
+func (r changeRun) converges(script string, policy core.ReconcilePolicy) core.ReconcileReport {
+	r.t.Helper()
+	return r.convergesWith(r.builder(script, policy), r.builder(script, policy))
+}
+
+func (r changeRun) convergesWith(first, second *core.Builder) core.ReconcileReport {
+	r.t.Helper()
+	report, err := r.reconcile(first)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if report.Outcome != core.OutcomeReconciled {
+		r.t.Fatalf("outcome = %s, want RECONCILED", report.Outcome)
+	}
+	again, err := r.reconcile(second)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if again.Outcome != core.OutcomeUpToDate {
+		r.t.Fatalf("second outcome = %s, want UP_TO_DATE: %v", again.Outcome, again.Plan.Changes)
+	}
+	return report
+}
+
+func approveAll() core.ReconcilePolicy {
+	return core.DefaultPolicy().WithDestructive(core.DecisionApply)
+}
+
+func approving(t *testing.T, p core.ReconcilePolicy, category string) core.ReconcilePolicy {
+	t.Helper()
+	out, err := p.WithDestructiveCategory(category, core.DecisionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func sqlOf(c model.PlannedChange) string { return strings.Join(c.Statements, ";") }
+
+// ---- columns ----------------------------------------------------------
+
+func TestChangeAddsTransactionTimeColumnUnderTheDefaultPolicy(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (id int); INSERT INTO t VALUES (1), (2)")
+	r.converges("CREATE TABLE t (id int, at timestamptz NOT NULL DEFAULT now())", core.DefaultPolicy())
+	r.wantValue("2", "SELECT count(at) FROM $ns.t")
+}
+
+func TestChangeAddsVolatileDefaultColumnOnceApproved(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (id int); INSERT INTO t VALUES (1), (2)")
+	script := "CREATE TABLE t (id int, u uuid NOT NULL DEFAULT gen_random_uuid())"
+	r.refused(script, core.DefaultPolicy(), core.ErrPolicyViolation)
+	r.converges(script, approveAll())
+	r.wantValue("2", "SELECT count(DISTINCT u) FROM $ns.t")
+}
+
+func TestChangeAddsColumnWithoutDefaultToAnEmptyTableOnly(t *testing.T) {
+	r := newChangeRun(t)
+	script := "CREATE TABLE t (id int, must int NOT NULL)"
+	r.setup("CREATE TABLE t (id int); INSERT INTO t VALUES (1)")
+	r.refused(script, approveAll(), core.ErrApply)
+	r.wantValue("1", "SELECT count(*) FROM $ns.t")
+	r.setup("DELETE FROM t")
+	r.converges(script, approveAll())
+}
+
+func TestChangeAddsSerialAndIdentityColumnsToATableWithRows(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (a int); INSERT INTO t VALUES (1), (2)")
+	r.converges("CREATE TABLE t (a int, s bigserial, i bigint GENERATED ALWAYS AS IDENTITY)", approveAll())
+	r.setup("INSERT INTO t (a) VALUES (3)")
+	r.wantValue("3", "SELECT count(DISTINCT (s, i)) FROM $ns.t")
+}
+
+func TestChangeAddsANullableColumnThatOwnsItsSequence(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (a int)")
+	r.converges("CREATE TABLE t (a int, id bigint); CREATE SEQUENCE s OWNED BY t.id;"+
+		" ALTER TABLE t ALTER id SET DEFAULT nextval('s')", core.DefaultPolicy())
+}
+
+// ---- partitions -------------------------------------------------------
+
+const partitioned = "CREATE TABLE p (k int, note text) PARTITION BY RANGE (k);" +
+	" CREATE INDEX p_k ON p (k);"
+
+func TestChangeMovesPartitionBoundsWithoutLosingRowsOrDependents(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup(partitioned + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10);" +
+		" CREATE TABLE b PARTITION OF p FOR VALUES FROM (10) TO (20);" +
+		" CREATE INDEX a_note ON a (note);" +
+		" INSERT INTO p SELECT g, 'x' FROM generate_series(0, 4) g; INSERT INTO p VALUES (17, 'x')")
+	// the shared border moves, so neither side fits before the other left
+	script := partitioned + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (15);" +
+		" CREATE TABLE b PARTITION OF p FOR VALUES FROM (15) TO (20); CREATE INDEX a_note ON a (note);"
+	r.refused(script, core.DefaultPolicy(), core.ErrPolicyViolation)
+	report := r.converges(script, approving(t, core.DefaultPolicy(), "partition:alter"))
+	r.wantValue("6", "SELECT count(*) FROM $ns.p")
+	for _, c := range report.Applied {
+		if c.Target.Kind != model.KindPartition {
+			t.Errorf("unexpected change %s", c.Target)
+		}
+	}
+}
+
+func TestChangeSplitsAPartitionIntoTheSpaceItLeaves(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup(partitioned + " CREATE TABLE b PARTITION OF p FOR VALUES FROM (0) TO (20);" +
+		" INSERT INTO p VALUES (15, 'x')")
+	r.converges(partitioned+" CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10);"+
+		" CREATE TABLE b PARTITION OF p FOR VALUES FROM (10) TO (20);", approveAll())
+	r.wantValue("1", "SELECT count(*) FROM $ns.b")
+}
+
+func TestChangeKeepsEveryRowWhenANarrowerBoundDoesNotFitThem(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup(partitioned + " CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (10);" +
+		" INSERT INTO p VALUES (9, 'x')")
+	r.refused(partitioned+" CREATE TABLE a PARTITION OF p FOR VALUES FROM (0) TO (5);",
+		approveAll(), core.ErrApply)
+	r.wantValue("1", "SELECT count(*) FROM $ns.p")
+}
+
+func TestChangeKeepsASubPartitionedPartitionsWholeSubtree(t *testing.T) {
+	r := newChangeRun(t)
+	script := func(to string) string {
+		return "CREATE TABLE p (k int, j int) PARTITION BY RANGE (k);" +
+			" CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (" + to + ") PARTITION BY RANGE (j);" +
+			" CREATE TABLE cc PARTITION OF c FOR VALUES FROM (0) TO (10)"
+	}
+	r.setup(script("10") + "; INSERT INTO p VALUES (1, 1)")
+	r.converges(script("20"), approveAll())
+	r.wantValue("1", "SELECT count(*) FROM $ns.cc")
+}
+
+// ---- annotations of recreated objects ---------------------------------
+
+const (
+	viewSetup  = "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a FROM t;"
+	viewWanted = "CREATE TABLE t (a int, b int); CREATE VIEW v AS SELECT a, b FROM t;"
+)
+
+func TestChangeKeepsAnnotationsOfAViewTheScriptDoesNotMention(t *testing.T) {
+	r := newChangeRun(t)
+	ctx := context.Background()
+	role := "rcl_keep_" + r.ns
+	if err := execute(ctx, "CREATE ROLE "+role); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := execute(ctx, "DROP OWNED BY "+role+" CASCADE; DROP ROLE "+role); err != nil {
+			t.Log(err)
+		}
+	}()
+	r.setup("GRANT ALL ON SCHEMA " + quoteID(t, postgresql.Dialect{}, r.ns) + " TO " + role + "; " + viewSetup +
+		" GRANT SELECT ON v TO PUBLIC; GRANT SELECT (a) ON v TO PUBLIC; COMMENT ON VIEW v IS 'by hand';" +
+		" ALTER VIEW v OWNER TO " + role + "; GRANT SELECT ON t TO " + role)
+	state := "SELECT concat_ws('|', relowner::regrole, relacl, obj_description(oid)," +
+		" (SELECT attacl FROM pg_attribute WHERE attrelid = pg_class.oid AND attname = 'a'))" +
+		" FROM pg_class WHERE oid = '$ns.v'::regclass"
+	before := r.value(state)
+	r.converges(viewWanted, core.DefaultPolicy())
+	r.wantValue(before, state)
+	if strings.Count(before, "|") != 3 {
+		t.Fatalf("setup incomplete: %s", before)
+	}
+}
+
+func TestChangeRecreatesAViewWhoseGrantAndCommentAreInTheScript(t *testing.T) {
+	r := newChangeRun(t)
+	notes := " GRANT SELECT ON v TO PUBLIC; COMMENT ON VIEW v IS 'x'"
+	r.setup(viewSetup + notes)
+	r.converges(viewWanted+notes, core.DefaultPolicy())
+}
+
+func TestChangeChangesAViewAndItsGrantInTheSameRun(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup(viewSetup + " GRANT SELECT ON v TO PUBLIC")
+	r.converges(viewWanted+" GRANT SELECT, INSERT ON v TO PUBLIC", core.DefaultPolicy())
+}
+
+func TestChangeAppliesAPreservingPlanIssuedByAnotherReconciler(t *testing.T) {
+	r := newChangeRun(t)
+	ctx := context.Background()
+	r.setup(viewSetup + " GRANT SELECT ON v TO PUBLIC")
+	issuer, err := r.builder(viewWanted, core.DefaultPolicy()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := issuer.Plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applier, err := r.builder(viewWanted, core.DefaultPolicy()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := applier.ApplyJSON(ctx, string(plan.ToJSON())); err != nil {
+		t.Fatal(err)
+	}
+	r.wantValue("true", "SELECT (relacl IS NOT NULL)::text FROM pg_class WHERE oid = '$ns.v'::regclass")
+}
+
+func TestChangeCreatesAndRecreatesAFunctionPublicMayNotExecute(t *testing.T) {
+	r := newChangeRun(t)
+	revoke := "; REVOKE ALL ON FUNCTION f() FROM PUBLIC"
+	r.converges("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'"+revoke, core.DefaultPolicy())
+	r.converges("CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'select 1::bigint'"+revoke, core.DefaultPolicy())
+	// and when the script no longer mentions it
+	r.converges("CREATE FUNCTION f() RETURNS smallint LANGUAGE sql AS 'select 1::smallint'", core.DefaultPolicy())
+	r.wantValue("false", "SELECT has_function_privilege('pg_monitor', '$ns.f()', 'EXECUTE')::text")
+}
+
+// ---- approvals --------------------------------------------------------
+
+func TestChangeApprovalForOneKindOfChangeDoesNotCoverAnother(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (id int, old int); INSERT INTO t VALUES (1, 1)")
+	prune := core.DefaultPolicy().WithPrune(true)
+	alterOnly := approving(t, prune, "column:alter")
+	r.converges("CREATE TABLE t (id int NOT NULL, old int)", alterOnly)
+	r.refused("CREATE TABLE t (id int NOT NULL)", alterOnly, core.ErrPolicyViolation)
+	object, err := prune.WithDestructiveObject(
+		model.MustObjectId(model.KindColumn, "old", "t"), core.DecisionApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.converges("CREATE TABLE t (id int NOT NULL)", object)
+}
+
+// ---- DDL lock timeout -------------------------------------------------
+
+// whileReading runs body while another session holds an ACCESS SHARE lock on t.
+func (r changeRun) whileReading(body func(release func())) {
+	r.t.Helper()
+	ctx := context.Background()
+	tx, err := scratchPool.BeginTx(ctx, nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+quoteID(r.t, postgresql.Dialect{}, r.ns)+
+		".t IN ACCESS SHARE MODE"); err != nil {
+		r.t.Fatal(err)
+	}
+	body(func() { _ = tx.Rollback() })
+}
+
+const widerTable = "CREATE TABLE t (id int, extra int)"
+
+func TestChangeDDLLockTimeoutRetriesUntilTheLockIsFree(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (id int)")
+	r.whileReading(func(release func()) {
+		time.AfterFunc(600*time.Millisecond, release)
+		report, err := r.reconcile(r.builder(widerTable, core.DefaultPolicy()).
+			DDLLockTimeout(100 * time.Millisecond).DDLLockRetries(20))
+		if err != nil || report.Outcome != core.OutcomeReconciled {
+			t.Fatalf("outcome = %s, err = %v", report.Outcome, err)
+		}
+	})
+}
+
+func TestChangeDDLLockTimeoutFailsOnceItsRetriesAreUsedUp(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (id int)")
+	r.whileReading(func(release func()) {
+		// without a bound the statement would wait for the reader, then succeed
+		unblock := time.AfterFunc(30*time.Second, release)
+		defer unblock.Stop()
+		_, err := r.reconcile(r.builder(widerTable, core.DefaultPolicy()).
+			DDLLockTimeout(100 * time.Millisecond).DDLLockRetries(1))
+		if !errors.Is(err, core.ErrApply) {
+			t.Fatalf("err = %v, want ErrApply", err)
+		}
+	})
+}
+
+// ---- staged constraints -----------------------------------------------
+
+const stagedScript = "CREATE TABLE r (id int PRIMARY KEY);" +
+	" CREATE TABLE t (id int, r int, CONSTRAINT c CHECK (id > 0)," +
+	" CONSTRAINT f FOREIGN KEY (r) REFERENCES r (id));"
+
+func TestChangeStagedConstraintsAddNotValidCommitThenValidate(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE t (id int, r int); INSERT INTO t VALUES (1, NULL)")
+	report := r.convergesWith(r.builder(stagedScript, core.DefaultPolicy()).StagedConstraints(true),
+		r.builder(stagedScript, core.DefaultPolicy()))
+	added, validated := 0, 0
+	for _, c := range report.Applied {
+		switch {
+		case strings.HasSuffix(sqlOf(c), " NOT VALID"):
+			added++
+		case strings.Contains(sqlOf(c), "VALIDATE CONSTRAINT"):
+			validated++
+			if !c.NonTransactional || !c.Hazard.ValidatesRows ||
+				c.Hazard.LockLevel != model.LockShareUpdateExclusive {
+				t.Errorf("validation of %s: %+v", c.Target, c)
+			}
+		}
+	}
+	if added != 2 || validated != 2 {
+		t.Fatalf("added %d, validated %d", added, validated)
+	}
+	var actions []model.ChangeAction
+	for _, c := range report.Plan.Changes {
+		if c.Target.Name == "c" {
+			actions = append(actions, c.Action)
+		}
+	}
+	if !slices.Equal(actions, []model.ChangeAction{model.ChangeCreate, model.ChangeAlter}) {
+		t.Fatalf("actions = %v", actions)
+	}
+}
+
+func TestChangeAStagedConstraintRowsViolateIsFinishedByALaterRun(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE t (id int, r int); INSERT INTO t VALUES (-1, NULL)")
+	if _, err := r.reconcile(r.builder(stagedScript, core.DefaultPolicy()).
+		StagedConstraints(true)); !errors.Is(err, core.ErrApply) {
+		t.Fatalf("err = %v, want ErrApply", err)
+	}
+	r.setup("UPDATE t SET id = 1")
+	for _, c := range r.converges(stagedScript, core.DefaultPolicy()).Applied {
+		if c.Safety != model.SafetyRebuild || !strings.Contains(sqlOf(c), "VALIDATE CONSTRAINT") {
+			t.Errorf("unexpected change %s %s", c.Target, sqlOf(c))
+		}
+	}
+}
+
+func TestChangeATableCreatedInTheRunGetsItsConstraintsInOneStep(t *testing.T) {
+	r := newChangeRun(t)
+	r.inOneStep(stagedScript)
+}
+
+func TestChangeStagedConstraintsLeaveWhatPostgreSQLCannotStage(t *testing.T) {
+	r := newChangeRun(t)
+	table := "CREATE TABLE r (id int PRIMARY KEY);"
+	parent := " CREATE TABLE p (id int, r int"
+	r.setup(table + parent + ") PARTITION BY RANGE (id)")
+	r.inOneStep(table + " ALTER TABLE r ADD CONSTRAINT nv CHECK (id > 0) NOT VALID;" + parent +
+		", CONSTRAINT f FOREIGN KEY (r) REFERENCES r (id)) PARTITION BY RANGE (id)")
+}
+
+func (r changeRun) inOneStep(script string) {
+	r.t.Helper()
+	report := r.convergesWith(r.builder(script, core.DefaultPolicy()).StagedConstraints(true),
+		r.builder(script, core.DefaultPolicy()))
+	for _, c := range report.Applied {
+		if c.NonTransactional {
+			r.t.Errorf("staged change %s", c.Target)
+		}
+	}
+}
+
+func TestChangeStagedForeignKeyOfASubPartitionedPartition(t *testing.T) {
+	r := newChangeRun(t)
+	script := func(fk string) string {
+		return "CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE p (id int, r int) PARTITION BY RANGE (id);" +
+			" CREATE TABLE c PARTITION OF p" + fk + " FOR VALUES FROM (0) TO (9) PARTITION BY RANGE (r)"
+	}
+	r.setup(script(""))
+	r.inOneStep(script(" (CONSTRAINT f FOREIGN KEY (r) REFERENCES r (id))"))
+}
+
+// ---- 6.4: namespace of the non-transactional phase -------------------------
+
+const indexedScript = "CREATE TABLE t (name text); CREATE FUNCTION up(text) RETURNS text" +
+	" IMMUTABLE LANGUAGE sql AS 'SELECT upper($1)'; CREATE UNIQUE INDEX i ON t (up(name))"
+
+const sessionPath = `pg_catalog, "$user"`
+
+// pooledSession is a pool of exactly one session with its own search_path.
+func (r changeRun) pooledSession() *sql.DB {
+	r.t.Helper()
+	pool, err := sql.Open("pgx", testURL())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	pool.SetMaxOpenConns(1)
+	r.t.Cleanup(func() { pool.Close() })
+	if _, err := pool.Exec("SET search_path = " + sessionPath); err != nil {
+		r.t.Fatal(err)
+	}
+	return pool
+}
+
+func (r changeRun) onPooledSession(pool *sql.DB) error {
+	r.t.Helper()
+	_, err := r.reconcile(r.builder(indexedScript, core.DefaultPolicy()).ConcurrentIndexes(true).
+		DataSource(spi.NewDB(pool, postgresql.MetadataProbe)))
+	var path string
+	if scanErr := pool.QueryRow("SELECT current_setting('search_path')").Scan(&path); scanErr != nil {
+		r.t.Fatal(scanErr)
+	}
+	if path != sessionPath {
+		r.t.Errorf("search_path left as %s, want %s", path, sessionPath)
+	}
+	return err
+}
+
+func TestChangeAConcurrentIndexMayCallAFunctionOfTheNamespace(t *testing.T) {
+	r := newChangeRun(t)
+	if err := r.onPooledSession(r.pooledSession()); err != nil {
+		t.Fatal(err)
+	}
+	again, err := r.reconcile(r.builder(indexedScript, core.DefaultPolicy()))
+	if err != nil || again.Outcome != core.OutcomeUpToDate {
+		t.Fatalf("second run: %v %v", again.Outcome, err)
+	}
+}
+
+func TestChangeAFailedConcurrentIndexRestoresTheSearchPath(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (name text); INSERT INTO t VALUES ('a'), ('A')")
+	err := r.onPooledSession(r.pooledSession())
+	if !errors.Is(err, core.ErrApply) || !strings.Contains(err.Error(), "could not create unique index") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A run whose context ends after the commit still releases its lock.
+func TestChangeACancelledRunReleasesItsLock(t *testing.T) {
+	r := newChangeRun(t)
+	pool := r.pooledSession()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	built, err := r.builder("CREATE TABLE t (id int)", core.DefaultPolicy()).
+		DataSource(spi.NewDB(pool, postgresql.MetadataProbe)).
+		Hook(core.SchemaHook{ID: "cancel", Phase: core.HookPostCommit,
+			Run: func(context.Context, core.HookContext) error { cancel(); return context.Canceled }}).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := built.Reconcile(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	var locks int
+	if err := pool.QueryRow("SELECT count(*) FROM pg_locks" +
+		" WHERE locktype = 'advisory' AND pid = pg_backend_pid()").Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Fatalf("session returned to its pool with %d advisory locks", locks)
+	}
+}
+
+// TestSnapshotDoesNotDependOnTheSessionsSettings: A.5, definitions are the
+// same whatever the session's settings, which the read leaves alone.
+func TestSnapshotDoesNotDependOnTheSessionsSettings(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE t (id int, at timestamptz DEFAULT '2020-01-01 00:00:00+00', d date DEFAULT '2020-02-01', i interval DEFAULT '1 day 02:03', f float8 DEFAULT 0.1)")
+	ctx := context.Background()
+	conn, err := scratch().Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	read := func(settings string) (fingerprint, after string) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, "BEGIN; "+settings); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := postgresql.Dialect{}.ReadSnapshot(ctx, conn, r.ns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, "SELECT current_setting('TimeZone') || ' ' ||"+
+			" current_setting('DateStyle')").Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+		return snapshot.Fingerprint, after
+	}
+	want, _ := read("SET LOCAL TimeZone = 'UTC'")
+	got, after := read("SET LOCAL TimeZone = 'Asia/Tokyo'; SET LOCAL DateStyle = 'German, DMY';" +
+		" SET LOCAL IntervalStyle = 'iso_8601'; SET LOCAL extra_float_digits = -15;" +
+		" SET LOCAL quote_all_identifiers = on")
+	if got != want {
+		t.Errorf("fingerprint %s, want %s", got, want)
+	}
+	if after != "Asia/Tokyo German, DMY" {
+		t.Errorf("settings after the read = %s", after)
+	}
+}

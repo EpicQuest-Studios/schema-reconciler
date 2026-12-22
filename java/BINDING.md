@@ -4,8 +4,8 @@ This document is the normative Java binding of the language-neutral [schema-reco
 
 | | |
 |---|---|
-| Specification version | 0.11 |
-| Implementation version | 0.11.0 |
+| Specification version | 0.12 |
+| Implementation version | 0.12.0 |
 | Java baseline | Java SE 25 or later |
 | Build baseline | Maven 3.9+ (the Maven wrapper is included) |
 | Database access | JDBC 4.3 (`javax.sql.DataSource`, `java.sql.Connection`) |
@@ -60,7 +60,7 @@ The whole PostgreSQL desired script is submitted through JDBC in one `Statement.
 
 ## Dialect SPI and discovery
 
-Dialect implementers implement `studio.epicquest.schema.reconciler.spi.Dialect`. Java `default` methods provide the specification's optional operations (`coreMajorVersion`, `bindSessionNamespace`, `statementTimeout`, `checkAccess`, options-aware `render`, `renderRename`, `dumpStatements`, `coveredChildren` and `nameScopes`). `RenderOptions` is a record containing `concurrentIndexes` and `renamedParents`.
+Dialect implementers implement `studio.epicquest.schema.reconciler.spi.Dialect`. Java `default` methods provide the specification's optional operations (`coreMajorVersion`, `bindSessionNamespace`, `bindDeferredNamespace` with `unbindDeferredNamespace`, `statementTimeout`, `ddlLockTimeout`, `isLockTimeout`, `keepsObject`, `mustRebuildAround`, `approvalTarget`, `commitsFirst`, `checkAccess`, options-aware `render`, `renderRename`, `dumpStatements`, `coveredChildren` and `nameScopes`). A dialect that implements `ddlLockTimeout` and `isLockTimeout` must also return true from `supportsDdlLockTimeout()`; Java cannot otherwise tell an implementation from the default. `RenderOptions` is a record containing `concurrentIndexes`, `renamedParents`, `stagedConstraints`, `approvedDrops` and `renames`. The Java core has no compound changes, so it does not offer `renderWithActual`, `coveredByCompoundChange`, `validateChange` or `validateApplied`; a dialect that needs them, such as SQLite, exists only in TypeScript and Go.
 
 Automatic selection uses `ServiceLoader.load(Dialect.class)`: when no dialect is configured explicitly, the single candidate whose `supports(DatabaseMetaData)` accepts the target connection is selected on first use. Zero or several matches, or a mismatch by an explicitly configured dialect, is a `ConfigurationException`.
 
@@ -105,6 +105,9 @@ public final class SchemaReconciler {
         public Builder lockTimeout(Duration timeout) { ... }              // default 60 s
         public Builder statementTimeout(Duration timeout) { ... }         // optional, unbounded by default
         public Builder concurrentIndexes(boolean enabled) { ... }         // optional, default false (6.4)
+        public Builder ddlLockTimeout(Duration timeout) { ... }           // optional, lock-wait bound of applied DDL (5.1)
+        public Builder ddlLockRetries(int retries) { ... }                // default 3, requires ddlLockTimeout
+        public Builder stagedConstraints(boolean enabled) { ... }         // optional, default false (6.4)
         public Builder rename(ObjectId from, ObjectId to) { ... }         // optional, repeatable explicit rename hint
         public Builder retire(ObjectId id) { ... }                        // optional, repeatable targeted retirement
         public Builder externalPartitions(String parentTable) { ... }     // optional, repeatable coexistence rule
@@ -141,16 +144,23 @@ public record ReconcilePolicy(
         Decision destructive,                       // default FAIL
         Decision unsupported,                       // default FAIL; APPLY is not permitted
         Map<String, Decision> unsupportedCategories,// per-category overrides; APPLY is not permitted
-        boolean prune) {                            // default false; opt-in DROP for UNEXPECTED objects
+        boolean prune,                              // default false; opt-in DROP for UNEXPECTED objects
+        Map<String, Decision> destructiveCategories,// overrides destructive per <kind> or <kind>:<action>
+        Map<ObjectId, Decision> destructiveObjects) {// overrides destructive per object
 
     public static ReconcilePolicy defaults() { ... }
     public static ReconcilePolicy reportOnly() { ... }  // REPORT for every class, prune = false
 
     public ReconcilePolicy withDestructive(Decision decision) { ... }
+    public ReconcilePolicy withDestructiveCategory(String category, Decision decision) { ... }
+    public ReconcilePolicy withDestructiveObject(ObjectId id, Decision decision) { ... }
+    public Decision destructiveDecision(ObjectId target, DestructiveAction action) { ... }
     public ReconcilePolicy withUnsupportedCategory(String category, Decision decision) { ... }
     public ReconcilePolicy withPrune(boolean prune) { ... }
-    // with... for each component
+    // with... for each component; the shorter 0.11 constructors remain
 }
+
+public enum DestructiveAction { CREATE, ALTER, DROP, RECREATE }
 ```
 
 ### Run results and timings
@@ -213,6 +223,9 @@ public final class MultiNamespaceReconciler {
         public Builder lockTimeout(Duration timeout) { ... }              // default 60 s
         public Builder statementTimeout(Duration timeout) { ... }         // optional, unbounded by default
         public Builder concurrentIndexes(boolean enabled) { ... }         // optional, default false (6.4)
+        public Builder ddlLockTimeout(Duration timeout) { ... }           // optional, lock-wait bound of applied DDL (5.1)
+        public Builder ddlLockRetries(int retries) { ... }                // default 3, requires ddlLockTimeout
+        public Builder stagedConstraints(boolean enabled) { ... }         // optional, default false (6.4)
         public Builder externalPartitions(String parentTable) { ... }     // optional, repeatable coexistence rule
         public Builder externalPartitions(String parentTable, String namePrefix) { ... }
         public Builder externalPartitions(BiPredicate<String, String> matcher) { ... }
@@ -399,6 +412,12 @@ public interface Dialect {
      */
     default void bindSessionNamespace(Connection connection, String namespace) throws SQLException { }
 
+    /** Binds unqualified names for the non-transactional phase, in auto-commit mode (5.1 step 10). */
+    default void bindDeferredNamespace(Connection connection, String namespace) throws SQLException { }
+
+    /** Restores what the session had before bindDeferredNamespace; called on every exit path. */
+    default void unbindDeferredNamespace(Connection connection) throws SQLException { }
+
     /**
      * Bounds how long any single statement may run during this run (for
      * example SET LOCAL statement_timeout). Called once after the namespace
@@ -406,6 +425,24 @@ public interface Dialect {
      * dialects that cannot express the bound.
      */
     default void statementTimeout(Connection connection, Duration timeout) throws SQLException { }
+
+    /** Whether ddlLockTimeout and isLockTimeout are implemented. */
+    default boolean supportsDdlLockTimeout() { return false; }
+
+    /** Bounds the lock waits of the current transaction (for example SET LOCAL lock_timeout). */
+    default void ddlLockTimeout(Connection connection, Duration timeout) throws SQLException { }
+
+    /** Whether a driver error means that ddlLockTimeout expired. */
+    default boolean isLockTimeout(SQLException error) { return false; }
+
+    /** Whether this DROP keeps its object and data for the paired CREATE (5.8.2). */
+    default boolean keepsObject(PlannedChange change) { return false; }
+
+    /** Whether this alteration is refused while the dependent refers to its target (5.8.2). */
+    default boolean mustRebuildAround(PlannedChange change, ObjectId dependent) { return false; }
+
+    /** The object whose approval governs a DESTRUCTIVE change (3.3). */
+    default ObjectId approvalTarget(PlannedChange change) { return change.target(); }
 
     /**
      * Verifies that this connection's user holds the privileges a reconcile run
@@ -495,7 +532,7 @@ public record DialectCapabilities(
         Set<ObjectKind> supportedKinds) { }
 ```
 
-`RenderOptions` is a record declared in `studio.epicquest.schema.reconciler.spi` with `(boolean concurrentIndexes, Map<String, String> renamedParents)`; `RenderOptions.DEFAULT` is `(false, empty)`. `TimedPlan` is a record declared in the API package with `(ReconcilePlan plan, RunTimings timings)`. `RunTimings.unmeasured()` returns zero timings for reports constructed outside an instrumented run.
+`RenderOptions` is a record declared in `studio.epicquest.schema.reconciler.spi` with `(boolean concurrentIndexes, Map<String, String> renamedParents, boolean stagedConstraints, Set<ObjectId> approvedDrops, List<RenameHint> renames)`; `RenderOptions.DEFAULT` is `(false, empty, false, empty, empty)`, and shorter constructors default the later components. An interrupt during the wait before a lock-timeout retry ends the run with the original error and keeps the thread's interrupt flag. `TimedPlan` is a record declared in the API package with `(ReconcilePlan plan, RunTimings timings)`. `RunTimings.unmeasured()` returns zero timings for reports constructed outside an instrumented run.
 
 ## Error mapping
 

@@ -15,6 +15,10 @@ import (
 // name without a prefix is "relation"), for other kinds it is the lowercased
 // ObjectKind name.
 //
+// The destructive decision can be narrowed: DestructiveObjects decides for one
+// object, DestructiveCategories for a kind and action ("column:alter") or a
+// whole kind ("column"). The most specific entry wins.
+//
 // Build policies from DefaultPolicy or ReportOnlyPolicy and adjust them with
 // the WithXxx methods, or validate a fully specified policy with
 // NewReconcilePolicy.
@@ -25,6 +29,37 @@ type ReconcilePolicy struct {
 	unsupported           Decision
 	unsupportedCategories map[string]Decision
 	prune                 bool
+	destructiveCategories map[string]Decision
+	destructiveObjects    map[model.ObjectId]Decision
+}
+
+// DestructiveAction is what a DESTRUCTIVE change does to its target (spec 3.3).
+type DestructiveAction string
+
+const (
+	DestructiveCreate   DestructiveAction = "create"
+	DestructiveAlter    DestructiveAction = "alter"
+	DestructiveDrop     DestructiveAction = "drop"
+	DestructiveRecreate DestructiveAction = "recreate"
+)
+
+// validDestructiveCategory reports whether category is <kind> or
+// <kind>:<action>.
+func validDestructiveCategory(category string) bool {
+	kind, action, hasAction := strings.Cut(category, ":")
+	if hasAction {
+		switch DestructiveAction(action) {
+		case DestructiveCreate, DestructiveAlter, DestructiveDrop, DestructiveRecreate:
+		default:
+			return false
+		}
+	}
+	for _, k := range model.AllObjectKinds() {
+		if k != model.KindOther && strings.ToLower(k.String()) == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // NewReconcilePolicy validates a fully specified policy: Unsupported and
@@ -40,16 +75,12 @@ func NewReconcilePolicy(additive, rebuild, destructive, unsupported Decision,
 			return ReconcilePolicy{}, model.InvalidArgumentErrorf("unsupported categories must not be APPLY")
 		}
 	}
-	categories := make(map[string]Decision, len(unsupportedCategories))
-	for k, v := range unsupportedCategories {
-		categories[k] = v
-	}
 	return ReconcilePolicy{
 		additive:              additive,
 		rebuild:               rebuild,
 		destructive:           destructive,
 		unsupported:           unsupported,
-		unsupportedCategories: categories,
+		unsupportedCategories: cloneMap(unsupportedCategories),
 		prune:                 prune,
 	}, nil
 }
@@ -92,8 +123,24 @@ func (p ReconcilePolicy) Unsupported() Decision { return p.unsupported }
 
 // UnsupportedCategories are the per-category overrides of Unsupported.
 func (p ReconcilePolicy) UnsupportedCategories() map[string]Decision {
-	out := make(map[string]Decision, len(p.unsupportedCategories))
-	for k, v := range p.unsupportedCategories {
+	return cloneMap(p.unsupportedCategories)
+}
+
+// DestructiveCategories are the overrides of Destructive per <kind> or
+// <kind>:<action>.
+func (p ReconcilePolicy) DestructiveCategories() map[string]Decision {
+	return cloneMap(p.destructiveCategories)
+}
+
+// DestructiveObjects are the overrides of Destructive for single objects.
+func (p ReconcilePolicy) DestructiveObjects() map[model.ObjectId]Decision {
+	return cloneMap(p.destructiveObjects)
+}
+
+// cloneMap copies m; unlike maps.Clone it never returns nil.
+func cloneMap[K comparable](m map[K]Decision) map[K]Decision {
+	out := make(map[K]Decision, len(m))
+	for k, v := range m {
 		out[k] = v
 	}
 	return out
@@ -104,6 +151,8 @@ func (p ReconcilePolicy) Prune() bool { return p.prune }
 
 func (p ReconcilePolicy) copy() ReconcilePolicy {
 	p.unsupportedCategories = p.UnsupportedCategories()
+	p.destructiveCategories = p.DestructiveCategories()
+	p.destructiveObjects = p.DestructiveObjects()
 	return p
 }
 
@@ -126,6 +175,32 @@ func (p ReconcilePolicy) WithDestructive(d Decision) ReconcilePolicy {
 	q := p.copy()
 	q.destructive = d
 	return q
+}
+
+// WithDestructiveCategory overrides the destructive decision for one category
+// of change: a lowercased ObjectKind name, optionally with an action, for
+// example "column:alter" or "table:drop". An unknown category is rejected
+// (ErrInvalidArgument).
+func (p ReconcilePolicy) WithDestructiveCategory(category string, d Decision) (ReconcilePolicy, error) {
+	// a misspelt category must not silently leave its changes to the fallback
+	if !validDestructiveCategory(category) {
+		return ReconcilePolicy{}, model.InvalidArgumentErrorf("unknown destructive category '%s',"+
+			" expected <kind> or <kind>:<create|alter|drop|recreate>", category)
+	}
+	q := p.copy()
+	q.destructiveCategories[category] = d
+	return q, nil
+}
+
+// WithDestructiveObject overrides the destructive decision for the changes to
+// one object; an id that breaks the ObjectId contract is rejected.
+func (p ReconcilePolicy) WithDestructiveObject(id model.ObjectId, d Decision) (ReconcilePolicy, error) {
+	if err := id.Validate(); err != nil {
+		return ReconcilePolicy{}, err
+	}
+	q := p.copy()
+	q.destructiveObjects[id] = d
+	return q, nil
 }
 
 // WithUnsupported returns a copy with the unsupported decision replaced;
@@ -168,6 +243,22 @@ func (p ReconcilePolicy) DecisionFor(safety model.ChangeSafety) Decision {
 	default:
 		return p.destructive
 	}
+}
+
+// DestructiveDecision is the decision governing a DESTRUCTIVE change: object,
+// then kind and action, then kind, then Destructive.
+func (p ReconcilePolicy) DestructiveDecision(target model.ObjectId, action DestructiveAction) Decision {
+	if d, ok := p.destructiveObjects[target]; ok {
+		return d
+	}
+	kind := strings.ToLower(target.Kind.String())
+	if d, ok := p.destructiveCategories[kind+":"+string(action)]; ok {
+		return d
+	}
+	if d, ok := p.destructiveCategories[kind]; ok {
+		return d
+	}
+	return p.destructive
 }
 
 // UnsupportedDecision is the decision governing an UNSUPPORTED difference,

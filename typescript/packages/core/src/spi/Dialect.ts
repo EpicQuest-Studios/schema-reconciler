@@ -44,6 +44,16 @@ export interface Dialect {
     bindSessionNamespace?(connection: SqlConnection, namespace: string): Promise<void>;
 
     /**
+     * Binds unqualified names for the non-transactional phase (6.4), which runs
+     * in auto-commit mode, where a transaction-scoped setting has no effect.
+     * {@link unbindDeferredNamespace} restores the session's own setting; the
+     * core calls it on every exit path. Implement both or neither.
+     */
+    bindDeferredNamespace?(connection: SqlConnection, namespace: string): Promise<void>;
+
+    unbindDeferredNamespace?(connection: SqlConnection): Promise<void>;
+
+    /**
      * Bounds how long any single statement may run during this run (for
      * example {@code SET LOCAL statement_timeout} on PostgreSQL). Called once
      * on the target connection after the namespace lock is acquired, so it
@@ -54,6 +64,18 @@ export interface Dialect {
      * hold locks. A dialect that cannot express the bound leaves it a no-op.
      */
     statementTimeout?(connection: SqlConnection, timeout: Duration): Promise<void>;
+
+    /**
+     * Bounds how long a statement of the current transaction may wait for a
+     * lock (for example {@code SET LOCAL lock_timeout}). Called before the
+     * first change and again in every later transaction of the run.
+     * Implemented together with {@link isLockTimeout}; a dialect with neither
+     * cannot be used with {@code ddlLockTimeout}.
+     */
+    ddlLockTimeout?(connection: SqlConnection, timeout: Duration): Promise<void>;
+
+    /** Whether a driver error means that {@link ddlLockTimeout} expired. */
+    isLockTimeout?(error: unknown): boolean;
 
     /**
      * Verifies that this connection's user holds the privileges a reconcile run
@@ -112,8 +134,8 @@ export interface Dialect {
     /**
      * Objects whose desired definitions are recreated as an atomic side
      * effect of a compound change (for example the dependent indexes,
-     * triggers, views, columns and constraints inside one SQLite table
-     * rebuild). The core suppresses their separate changes and verifies
+     * triggers, columns and constraints inside one SQLite table
+     * rebuild), and the objects outside the desired state that it removes. The core suppresses their separate changes and verifies
      * them through the compound change. The default is no side-effect
      * coverage.
      */
@@ -121,9 +143,18 @@ export interface Dialect {
                              actual: SchemaSnapshot): Iterable<ObjectId>;
 
     /**
+     * Validates the run once its last transactional change has executed,
+     * before `POST_APPLY` hooks and verification: for rules that several
+     * changes satisfy only together (SQLite's `PRAGMA foreign_key_check`).
+     * Throwing aborts the apply transaction.
+     */
+    validateApplied?(connection: SqlConnection, applied: readonly PlannedChange[],
+                     targetNamespace: string): Promise<void>;
+
+    /**
      * Validates one change after all its statements have executed and before
      * the transaction commits. Dialects use this for result-producing
-     * validation statements (for example SQLite `PRAGMA foreign_key_check`);
+     * validation statements;
      * throwing fails the change and aborts the apply transaction.
      */
     validateChange?(connection: SqlConnection, change: PlannedChange,
@@ -140,6 +171,23 @@ export interface Dialect {
      * false.
      */
     commitsFirst?(change: PlannedChange, applying: readonly PlannedChange[]): boolean;
+
+    /**
+     * Whether this {@code DROP} change only takes its object out of service: the
+     * paired {@code CREATE} puts the same object back with its data, so nothing
+     * that depends on it has to be recreated (for example detaching and
+     * reattaching a PostgreSQL partition). The core runs such a pair back to
+     * back, between all other drops and all other creates. The default is
+     * false.
+     */
+    keepsObject?(change: PlannedChange): boolean;
+
+    /**
+     * The object whose approval governs a {@code DESTRUCTIVE} change (3.3), when
+     * the change affects more than its target (for example the table a SQLite
+     * column change rebuilds). The default is the change's target.
+     */
+    approvalTarget?(change: PlannedChange): ObjectId;
 
     /**
      * Renders an explicit rename (spec 5.5.1): {@code from} exists in
@@ -168,6 +216,14 @@ export interface Dialect {
      * this to validate the configured namespace (8.3).
      */
     quoteIdentifier(identifier: string): string;
+
+    /**
+     * Whether the engine refuses `change`, an alteration in place, while the
+     * existing `dependent` refers to its target (for example a policy on a
+     * column whose type changes). The core then drops the dependent before the
+     * change and creates it again afterwards (5.8.2). Default: never.
+     */
+    mustRebuildAround?(change: PlannedChange, dependent: ObjectId): boolean;
 
     /**
      * The objects, other than the difference's own object, that this dialect's

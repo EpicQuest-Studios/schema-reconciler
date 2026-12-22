@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApplyException, Decision, DesiredState, DesiredStateException, Duration,
-        ObjectId, ObjectKind, PlanningException, ReconcilePolicy, SchemaReconciler }
+        ObjectId, ObjectKind, PlanningException, PolicyViolationException, ReconcilePolicy, SchemaReconciler }
         from "@epicquest-studios/schema-reconciler-core";
 import { SqliteConnection, SqliteDataSource, SqliteDialect, sqliteScriptCheck,
         anchorSqliteScript }
@@ -79,12 +79,12 @@ test("column type drift renders the documented rebuild order", async () => {
     assert.ok(change);
     const sql = change.statements.join("\n");
     assert.ok(sql.indexOf("CREATE TABLE \"main\".\"__rcl_new_users\"")
-            < sql.indexOf("INSERT INTO \"main\".\"__rcl_new_users\"")
-            && sql.indexOf("INSERT INTO \"main\".\"__rcl_new_users\"")
+            < sql.indexOf("INSERT OR ABORT INTO \"main\".\"__rcl_new_users\"")
+            && sql.indexOf("INSERT OR ABORT INTO \"main\".\"__rcl_new_users\"")
             < sql.indexOf("DROP TABLE \"main\".\"users\"")
             && sql.indexOf("DROP TABLE \"main\".\"users\"")
             < sql.indexOf("RENAME TO \"users\""));
-    assert.match(sql, /foreign_key_check/);
+    assert.match(change.hazard.notes.join(), /foreign_key_check/);
 });
 
 
@@ -568,4 +568,164 @@ test("commit gives up after the lock timeout and rolls back", async () => {
     release();
     assert.equal(tables(db), 0);
     assert.equal(busyTimeout(db), 7);
+});
+
+/** A file database holding the seed, removed after the test run. */
+async function seeded(seed: string): Promise<SqliteDataSource> {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ds = new SqliteDataSource(join(dir, "test.db"));
+    await run(ds, seed);
+    return ds;
+}
+
+async function run(ds: SqliteDataSource, sql: string): Promise<void> {
+    const c = await ds.connect();
+    try {
+        for (const statement of sql.split(";")) {
+            if (statement.trim() !== "") {
+                await c.execute(statement);
+            }
+        }
+    } finally {
+        await c.close();
+    }
+}
+
+function approving(ds: SqliteDataSource, script: string, policy: ReconcilePolicy) {
+    return SchemaReconciler.builder().dataSource(ds).namespace("main").dialect(dialect)
+            .policy(policy).desiredState(DesiredState.ofScript(script)).build();
+}
+
+/** Runs a script against a seeded file and hands back the report and the database. */
+async function migrate(seedSql: string, desired: string, policy: ReconcilePolicy) {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "test.db");
+    const seed = new DatabaseSync(file);
+    seed.exec(seedSql);
+    seed.close();
+    const outcome = await SchemaReconciler.builder().dataSource(new SqliteDataSource(file))
+            .namespace("main").dialect(dialect).desiredState(DesiredState.ofScript(desired))
+            .policy(policy).build().reconcile().then(report => ({ report, error: undefined }),
+                    error => ({ report: undefined, error: error as Error }));
+    const query = (sql: string) => {
+        const db = new DatabaseSync(file);
+        try {
+            return db.prepare(sql).all().map(r => Object.values(r));
+        } finally {
+            db.close();
+        }
+    };
+    return { ...outcome, query };
+}
+
+const APPLY_ALL = ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY);
+
+for (const clause of ["IGNORE", "REPLACE"]) {
+    test("ON CONFLICT " + clause + " in a new constraint never discards rows", async () => {
+        const { error, query } = await migrate(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (1,'x'),(2,'x')",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, UNIQUE(a) ON CONFLICT " + clause + ")",
+                APPLY_ALL);
+        assert.ok(error instanceof ApplyException, String(error));
+        assert.deepEqual(query("SELECT * FROM t"), [[1, "x"], [2, "x"]]);
+    });
+}
+
+test("a table rename alone needs no rebuild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "test.db");
+    const seed = new DatabaseSync(file);
+    seed.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, x TEXT UNIQUE)");
+    seed.close();
+    const plan = await SchemaReconciler.builder().dataSource(new SqliteDataSource(file))
+            .namespace("main").dialect(dialect)
+            .desiredState(DesiredState.ofScript("CREATE TABLE b(id INTEGER PRIMARY KEY, x TEXT UNIQUE)"))
+            .rename(new ObjectId(ObjectKind.TABLE, "a"), new ObjectId(ObjectKind.TABLE, "b"))
+            .build().plan();
+    assert.deepEqual(plan.changes.map(c => c.statements), [['ALTER TABLE "main"."a" RENAME TO "b"']]);
+});
+
+test("a rebuild that drops a column needs approval for that drop too", async () => {
+    const seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT UNIQUE)";
+    const want = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER)";
+    const alterOnly = ReconcilePolicy.defaults().withPrune(true)
+            .withDestructiveCategory("table:alter", Decision.APPLY);
+    const refused = await migrate(seed, want, alterOnly);
+    assert.ok(refused.error instanceof PolicyViolationException, String(refused.error));
+    const done = await migrate(seed, want,
+            alterOnly.withDestructiveCategory("column:drop", Decision.APPLY));
+    assert.equal(done.report?.outcome, "RECONCILED");
+    assert.match(done.report!.applied[0]!.reason, /drops column b/);
+});
+
+test("a nullable column with a reference is additive", async () => {
+    const { report } = await migrate(
+            "CREATE TABLE u(id INTEGER PRIMARY KEY); CREATE TABLE t(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE u(id INTEGER PRIMARY KEY);"
+            + "CREATE TABLE t(id INTEGER PRIMARY KEY, uid INTEGER REFERENCES u(id))",
+            ReconcilePolicy.defaults());
+    assert.deepEqual(report?.applied.map(c => c.statements),
+            [['ALTER TABLE "main"."t" ADD COLUMN uid INTEGER REFERENCES u(id)']]);
+});
+
+test("legacy_alter_table is restored after success and after a failed rebuild", async () => {
+    for (const setting of [0, 1]) {
+        for (const row of ["(1, 'x')", "(1, NULL)"]) {
+            const real = SqliteConnection.memory();
+            const pooled = { connect: () => Promise.resolve(new Proxy(real, {
+                get: (target, key) => {
+                    if (key === "close") return () => target.rollback();
+                    const value = Reflect.get(target, key) as unknown;
+                    return typeof value === "function" ? value.bind(target) as unknown : value;
+                } })) };
+            await real.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);"
+                    + "INSERT INTO t VALUES " + row + "; PRAGMA legacy_alter_table = " + setting);
+            const run = SchemaReconciler.builder().dataSource(pooled).namespace("main")
+                    .dialect(dialect).policy(APPLY_ALL).desiredState(DesiredState.ofScript(
+                            "CREATE TABLE t(id INTEGER PRIMARY KEY, a BLOB NOT NULL)")).build().reconcile();
+            await run.then(() => assert.match(row, /x/), () => assert.match(row, /NULL/));
+            assert.deepEqual(await real.query("PRAGMA legacy_alter_table"),
+                    [{ __proto__: null, legacy_alter_table: setting }]);
+            await real.close();
+        }
+    }
+});
+
+test("a NOT NULL column without a default is added to an empty table once approved", async () => {
+    const script = "CREATE TABLE t(a INTEGER, must TEXT NOT NULL)";
+    const ds = await seeded("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)");
+    const approved = ReconcilePolicy.defaults()
+            .withDestructiveCategory("column:create", Decision.APPLY);
+    assert.ok(await thrown(approving(ds, script, ReconcilePolicy.defaults()).reconcile())
+            instanceof PolicyViolationException);
+    assert.ok(await thrown(approving(ds, script, approved).reconcile()) instanceof ApplyException);
+    await run(ds, "DELETE FROM t");
+    assert.equal((await approving(ds, script, approved).reconcile()).outcome, "RECONCILED");
+    assert.equal((await approving(ds, script, approved).reconcile()).outcome, "UP_TO_DATE");
+});
+
+test("a table rebuild is approved through its table, not the column that needs it", async () => {
+    const script = "CREATE TABLE t(a TEXT, b INTEGER)";
+    const ds = await seeded("CREATE TABLE t(a INTEGER, b INTEGER)");
+    const column = ReconcilePolicy.defaults().withDestructiveCategory("column", Decision.APPLY)
+            .withDestructiveObject(new ObjectId(ObjectKind.COLUMN, "a", "t"), Decision.APPLY);
+    assert.ok(await thrown(approving(ds, script, column).reconcile())
+            instanceof PolicyViolationException);
+    const table = ReconcilePolicy.defaults()
+            .withDestructiveObject(new ObjectId(ObjectKind.TABLE, "t"), Decision.APPLY);
+    assert.equal((await approving(ds, script, table).reconcile()).outcome, "RECONCILED");
+});
+
+test("a constraint dropped by a rebuild is approved through its table", async () => {
+    const script = "CREATE TABLE t(a INTEGER, b INTEGER)";
+    const ds = await seeded("CREATE TABLE t(a INTEGER, b INTEGER, UNIQUE (a))");
+    const prune = ReconcilePolicy.defaults().withPrune(true);
+    assert.ok(await thrown(approving(ds, script, prune
+            .withDestructiveCategory("unique", Decision.APPLY)).reconcile())
+            instanceof PolicyViolationException);
+    assert.equal((await approving(ds, script, prune
+            .withDestructiveCategory("table:alter", Decision.APPLY)).reconcile()).outcome, "RECONCILED");
 });

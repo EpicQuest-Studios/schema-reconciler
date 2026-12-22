@@ -4,11 +4,14 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectIds;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
+import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.SchemaObject;
 import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.spi.Dialect;
@@ -50,14 +53,35 @@ final class Dependencies {
         return dependents;
     }
 
+    /**
+     * The desired prerequisites, plus the actual ones of every annotation the
+     * plan preserves (5.8.2): those objects are not in the desired snapshot.
+     */
+    static Map<ObjectId, Set<ObjectId>> withPreserved(List<PlannedChange> changes,
+            Map<ObjectId, Set<ObjectId>> desired, Map<ObjectId, Set<ObjectId>> actual) {
+        final var out = new HashMap<>(desired);
+        for (final var c : changes) {
+            if (c.expected().isPresent() && actual.containsKey(c.target())) {
+                out.putIfAbsent(c.target(), actual.get(c.target()));
+            }
+        }
+        return out;
+    }
+
     /** Everything reachable from {@code from} over an object->objects map. */
     static Set<ObjectId> reachable(ObjectId from, Map<ObjectId, Set<ObjectId>> edges) {
+        return reachable(from, edges, id -> false);
+    }
+
+    /** The same, leaving out the objects {@code stop} selects and what only they lead to. */
+    static Set<ObjectId> reachable(ObjectId from, Map<ObjectId, Set<ObjectId>> edges,
+                                   Predicate<ObjectId> stop) {
         final var seen = new LinkedHashSet<ObjectId>();
         final var stack = new ArrayDeque<ObjectId>();
         stack.addAll(edges.getOrDefault(from, Set.of()));
         while (!stack.isEmpty()) {
             final var id = stack.pop();
-            if (seen.add(id)) {
+            if (!stop.test(id) && seen.add(id)) {
                 stack.addAll(edges.getOrDefault(id, Set.of()));
             }
         }

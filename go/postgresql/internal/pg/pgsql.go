@@ -114,6 +114,38 @@ func SplitOutsideLiterals(text string, separator byte) []string {
 	return append(parts, string(rs[start:]))
 }
 
+// argumentList is the comma-separated pieces of the first parenthesized list
+// in text.
+func argumentList(text string) []string {
+	rs := []rune(text)
+	var parts []string
+	start, depth := 0, 0
+	for i := 0; i < len(rs); i++ {
+		if end, _, ok := nextSpan(rs, i); ok {
+			i = end - 1
+			continue
+		}
+		switch rs[i] {
+		case '(', '[':
+			if depth == 0 {
+				start = i + 1
+			}
+			depth++
+		case ',':
+			if depth == 1 {
+				parts = append(parts, string(rs[start:i]))
+				start = i + 1
+			}
+		case ')', ']':
+			depth--
+			if depth == 0 {
+				return append(parts, string(rs[start:i]))
+			}
+		}
+	}
+	return parts
+}
+
 // DropTerminator removes one trailing ';', trimmed — deparsed
 // definitions carry one.
 func DropTerminator(text string) string {

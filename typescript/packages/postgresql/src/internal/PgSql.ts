@@ -76,6 +76,30 @@ export function splitOutsideLiterals(text: string, separator: string): string[] 
     return parts;
 }
 
+/** The comma-separated pieces of the first parenthesized list in `text`. */
+export function argumentList(text: string): string[] {
+    const parts: string[] = [];
+    let start = 0;
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+        const span = nextSpan(text, i);
+        const c = text.charAt(i);
+        if (span !== null) {
+            i = span[1] - 1;
+        } else if (c === "(" || c === "[") {
+            if (depth++ === 0) {
+                start = i + 1;
+            }
+        } else if (c === "," && depth === 1) {
+            parts.push(text.substring(start, i));
+            start = i + 1;
+        } else if ((c === ")" || c === "]") && --depth === 0) {
+            return [...parts, text.substring(start, i)];
+        }
+    }
+    return parts;
+}
+
 /** One trailing `;`, trimmed — deparsed definitions carry one. */
 export function dropTerminator(text: string): string {
     const t = text.trimEnd();

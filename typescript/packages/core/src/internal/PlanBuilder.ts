@@ -14,21 +14,58 @@ import { ObjectSet } from "../model/ObjectSet.ts";
 import { PlannedChange } from "../model/PlannedChange.ts";
 import { ReconcilePlan } from "../model/ReconcilePlan.ts";
 import type { RenameHint } from "../model/RenameHint.ts";
+import type { SchemaObject } from "../model/SchemaObject.ts";
 import type { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
 import { Dialect } from "../spi/Dialect.ts";
 import type { RenderOptions } from "../spi/RenderOptions.ts";
+import { renamedId, renamedSnapshot } from "../spi/RenamedSnapshot.ts";
 import { Dependencies } from "./Dependencies.ts";
 import { MinHeap } from "./MinHeap.ts";
 
 /** Result of plan building: the plan plus covered-child expectations per parent. */
 export interface Built {
     readonly plan: ReconcilePlan;
-    readonly coveredByParent: ObjectMap<ObjectMap<Definition>>;
+    readonly coveredByParent: Coverage;
+}
+
+/** Annotations that vanish with the object they describe. */
+const ANNOTATIONS: ReadonlySet<ObjectKind> = new Set([
+    ObjectKind.COMMENT, ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP,
+    ObjectKind.PRIVILEGES]);
+
+function isActive(hint: RenameHint, actual: SchemaSnapshot, desired: SchemaSnapshot): boolean {
+    return actual.objects.has(hint.from) && !actual.objects.has(hint.to)
+            && desired.objects.has(hint.to) && !desired.objects.has(hint.from);
+}
+
+/**
+ * What a dialect's compound changes settle besides their target. The dialect
+ * sees the names the rename hints leave behind; objects outside the desired
+ * state come back under the id the actual snapshot has.
+ */
+function compoundCoverage(dialect: Dialect, desired: SchemaSnapshot, before: SchemaSnapshot,
+        renames: readonly RenameHint[]): (change: PlannedChange) => ObjectId[] {
+    const actual = renamedSnapshot(before, renames);
+    const oldIds = new ObjectMap<ObjectId>();
+    for (const id of before.objects.keys()) {
+        oldIds.set(renamedId(id, renames), id);
+    }
+    return change => [...dialect.coveredByCompoundChange?.(change, desired, actual) ?? []]
+            .map(id => desired.objects.has(id) ? id : oldIds.get(id) ?? id);
+}
+
+function removeChanges(changes: PlannedChange[], target: ObjectId): void {
+    for (let i = changes.length - 1; i >= 0; i--) {
+        if (changes[i]!.target.equals(target)) {
+            changes.splice(i, 1);
+        }
+    }
 }
 
 function tieCompare(a: PlannedChange, b: PlannedChange): number {
     return (kindOrdinal(a.target.kind) - kindOrdinal(b.target.kind))
             || ObjectIds.ORDER(a.target, b.target)
+            || Number(a.nonTransactional) - Number(b.nonTransactional)
             || actionRank(a.action) - actionRank(b.action);
 }
 
@@ -36,6 +73,10 @@ function actionRank(action: ChangeAction): number {
     return action === ChangeAction.ALTER ? 0 : action === ChangeAction.CREATE ? 1 : 2;
 }
 
+
+/** Objects that hold rows: altered in place, never rebuilt for a dependency. */
+const ROW_HOLDERS: ReadonlySet<ObjectKind> = new Set([
+    ObjectKind.TABLE, ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE, ObjectKind.COLUMN]);
 
 const PRUNE_CONTAINERS: ReadonlySet<ObjectKind> = new Set([
     ObjectKind.TABLE, ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE,
@@ -92,6 +133,9 @@ function mirroredOnUnexpected(id: ObjectId, prereqs: ObjectSet,
     return false;
 }
 
+/** What each change also settles: the definition expected of an object, or that it is gone. */
+export type Coverage = ObjectMap<ObjectMap<Definition | undefined>>;
+
 /**
  * Turns differences into an ordered {@link ReconcilePlan}: covered-child
  * suppression (5.8.4), dependent-rebuild expansion (5.8.2, 5.8.3), drop/create
@@ -111,6 +155,7 @@ export class PlanBuilder {
     private readonly retireTargets: readonly ObjectId[];
     private readonly pruneFilter: (id: ObjectId) => boolean;
     private readonly options: RenderOptions;
+    private activeHints: readonly RenameHint[] = [];
     private renamedParents: ReadonlyMap<string, string> = new Map();
     private approvedDrops: ObjectSet = new ObjectSet();
 
@@ -144,6 +189,7 @@ export class PlanBuilder {
         // (and the unexpected-column table-shape conflict) behind one
         // RENAME change plus an optional drift fix (5.5.1)
         const renamed = this.activeRenames();
+        this.activeHints = renamed;
         for (const hint of renamed) {
             covered.add(hint.from);
             covered.add(hint.to);
@@ -195,7 +241,11 @@ export class PlanBuilder {
                 changes.push(...this.render(d));
             } else if (d.type === DifferenceType.UNEXPECTED
                     && pruneApproved.has(d.id) && !retireSet.has(d.id)) {
-                changes.push(...this.render(d));
+                const drops = this.render(d);
+                if (drops.length === 0) {
+                    pruned.add(d.id); // nothing to do: another drop removes it
+                }
+                changes.push(...drops);
             }
         }
         changes.push(...this.tableShapeConflicts(differences, covered, pruneApproved));
@@ -218,8 +268,8 @@ export class PlanBuilder {
             changes.push(...rendered.late);
         }
 
-        this.applyCompoundCoverage(changes, coveredByParent);
-        this.addDependentRebuilds(changes, coveredByParent, pruned);
+        const settled = this.applyCompoundCoverage(changes, coveredByParent);
+        this.addDependentRebuilds(changes, coveredByParent, pruned, settled);
         this.validatePairs(changes);
         this.checkNameCollisions(changes);
         const ordered = this.orderChanges(changes, renameChanges);
@@ -239,19 +289,18 @@ export class PlanBuilder {
     private activeRenames(): RenameHint[] {
         const active: RenameHint[] = [];
         for (const hint of this.renameHints) {
-            const haveFrom = this.actual.objects.has(hint.from);
-            const haveTo = this.actual.objects.has(hint.to);
-            if (haveFrom && haveTo) {
+            if (this.actual.objects.has(hint.from) && this.actual.objects.has(hint.to)) {
                 throw new PlanningException("namespace '" + this.targetNamespace
                         + "': rename " + hint.from + " -> " + hint.to
                         + " is ambiguous, both objects exist");
             }
-            if (haveFrom && !haveTo && this.desired.objects.has(hint.to)
-                    && !this.desired.objects.has(hint.from)) {
+            if (isActive(hint, this.actual, this.desired)) {
                 active.push(hint);
             }
         }
-        active.sort((a, b) => ObjectIds.ORDER(a.from, b.from));
+        // a child is renamed through its parent's new name, so parents go first
+        active.sort((a, b) => Number(a.from.parent !== undefined) - Number(b.from.parent !== undefined)
+                || ObjectIds.ORDER(a.from, b.from));
         return active;
     }
 
@@ -354,7 +403,15 @@ export class PlanBuilder {
         const prereqs = Dependencies.prerequisitesOf(this.dialect, this.actual);
         for (const id of unexpected) {
             const deps = prereqs.get(id) ?? new ObjectSet();
-            if (containedInUnexpectedParent(id, deps, approved)
+            // an object that ties its table to another dropped one goes first:
+            // a foreign key, or a policy calling a routine over the table
+            const tie = PRUNE_CONTAINED.has(id.kind) && !ANNOTATIONS.has(id.kind)
+                    && [...deps].some(dep => approved.has(dep) && dep.name !== id.parent
+                            && dep.parent !== id.parent
+                            && (id.kind === ObjectKind.FOREIGN_KEY
+                                    || [...Dependencies.reachable(dep, prereqs)].some(p =>
+                                            PRUNE_CONTAINERS.has(p.kind) && p.name === id.parent)));
+            if (!tie && containedInUnexpectedParent(id, deps, approved)
                     || serialOwnedByUnexpectedTable(id, deps, approved)
                     || mirroredOnUnexpected(id, deps, approved)) {
                 suppressed.add(id);
@@ -403,8 +460,12 @@ export class PlanBuilder {
             return approved;
         }
         const protectedObjects = this.protectedUnexpected(unexpected);
+        const prereqs = Dependencies.prerequisitesOf(this.dialect, this.actual);
         for (const id of unexpected) {
-            if (this.pruneFilter(id) && !protectedObjects.has(id)) {
+            // what an unsupported object contains stays with it: it has no drop
+            const inUnsupported = [...prereqs.get(id) ?? []].some(dep =>
+                    dep.kind === ObjectKind.OTHER && !this.desired.objects.has(dep));
+            if (this.pruneFilter(id) && !protectedObjects.has(id) && !inUnsupported) {
                 approved.add(id);
             }
         }
@@ -453,21 +514,38 @@ export class PlanBuilder {
                 "retired " + difference.id, c.nonTransactional, c.hazard));
     }
 
-    private render(difference: Difference): PlannedChange[] {
-        const withApproved: RenderOptions = this.approvedDrops.isEmpty
-                ? this.options
-                : { ...this.options, approvedDrops: [...this.approvedDrops] };
+    /** `desired` is the actual snapshot when an object the script omits is restored. */
+    private render(difference: Difference, desired = this.desired): PlannedChange[] {
+        const withApproved: RenderOptions = { ...this.options,
+            ...(this.approvedDrops.isEmpty ? {} : { approvedDrops: [...this.approvedDrops] }),
+            ...(this.activeHints.length === 0 ? {} : { renames: this.activeHints }) };
+        const staged = withApproved.stagedConstraints === true
+                && !this.tableExists(difference.id.parent)
+                ? { ...withApproved, stagedConstraints: false } : withApproved;
         const options = difference.type === DifferenceType.UNEXPECTED
                 && this.renamedParents.size > 0
-                ? { ...withApproved, renamedParents: this.renamedParents }
-                : withApproved;
+                ? { ...staged, renamedParents: this.renamedParents }
+                : staged;
         return renderWith(this.dialect, this.targetNamespace, difference,
-                difference.type === DifferenceType.UNEXPECTED ? this.actual : this.desired,
-                this.desired, this.actual, options);
+                difference.type === DifferenceType.UNEXPECTED ? this.actual : desired,
+                desired, this.actual, options);
+    }
+
+    /** Whether a table of that name is there before the run, under it or its old name. */
+    private tableExists(name: string | undefined): boolean {
+        const names = new Set([name]);
+        for (const [from, to] of this.renamedParents) {
+            if (to === name) {
+                names.add(from);
+            }
+        }
+        return [...this.actual.objects.keys()].some(id => names.has(id.name)
+                && (id.kind === ObjectKind.TABLE || id.kind === ObjectKind.PARTITION
+                        || id.kind === ObjectKind.FOREIGN_TABLE));
     }
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
-    private coverage(differences: Difference[]): ObjectMap<ObjectMap<Definition>> {
+    private coverage(differences: Difference[]): Coverage {
         return PlanBuilder.coverageOf(this.dialect, this.targetNamespace, differences,
                 this.desired, [], this.actual);
     }
@@ -481,9 +559,10 @@ export class PlanBuilder {
     static coverageOf(dialect: Dialect, targetNamespace: string,
                       differences: readonly Difference[], desired: SchemaSnapshot,
                       changes: readonly PlannedChange[] = [],
-                      actual: SchemaSnapshot = desired)
-            : ObjectMap<ObjectMap<Definition>> {
-        const covered = new ObjectMap<ObjectMap<Definition>>();
+                      actual: SchemaSnapshot = desired,
+                      renameHints: readonly RenameHint[] = [])
+            : Coverage {
+        const covered = new ObjectMap<ObjectMap<Definition | undefined>>();
         for (const d of differences) {
             if (d.type !== DifferenceType.MISSING) {
                 continue;
@@ -508,21 +587,22 @@ export class PlanBuilder {
             }
         }
         for (const c of changes) {
-            if (c.action === ChangeAction.DROP && desired.objects.has(c.target)) {
+            if (c.action === ChangeAction.DROP && desired.objects.has(c.target)
+                    && dialect.keepsObject?.(c) !== true) {
                 coverRecreatedChildren(dialect, c.target, desired, covered);
             }
         }
         if (dialect.coveredByCompoundChange !== undefined) {
+            const compound = compoundCoverage(dialect, desired, actual,
+                    renameHints.filter(hint => isActive(hint, actual, desired)));
             for (const c of changes) {
-                for (const child of dialect.coveredByCompoundChange(c, desired, actual)) {
-                    const object = desired.objects.get(child);
-                    if (object === undefined) continue;
+                for (const child of compound(c)) {
                     let m = covered.get(c.target);
                     if (m === undefined) {
                         m = new ObjectMap();
                         covered.set(c.target, m);
                     }
-                    m.set(child, object.definition);
+                    m.set(child, desired.objects.get(child)?.definition);
                 }
             }
         }
@@ -559,17 +639,21 @@ export class PlanBuilder {
      * halves; their definitions verify through the compound parent instead.
      */
     private applyCompoundCoverage(changes: PlannedChange[],
-                                  coveredByParent: ObjectMap<ObjectMap<Definition>>): void {
+                                  coveredByParent: Coverage): ObjectSet {
         if (this.dialect.coveredByCompoundChange === undefined) {
-            return;
+            return new ObjectSet();
         }
         const coveredTargets = new ObjectSet();
         const representatives = new Set<PlannedChange>();
         const firstByCoverage = new Map<string, PlannedChange>();
         const coverage = new Map<PlannedChange, ObjectId[]>();
-        for (const change of changes) {
-            const children = [...this.dialect.coveredByCompoundChange(
-                    change, this.desired, this.actual)];
+        const compound = compoundCoverage(this.dialect, this.desired, this.actual,
+                this.activeHints);
+        // a drop stands for the compound change only when nothing else does
+        const byRole = [...changes.filter(c => c.action !== ChangeAction.DROP),
+                ...changes.filter(c => c.action === ChangeAction.DROP)];
+        for (const change of byRole) {
+            const children = compound(change);
             if (children.length === 0) {
                 continue;
             }
@@ -584,7 +668,7 @@ export class PlanBuilder {
             }
         }
         if (coveredTargets.isEmpty) {
-            return;
+            return coveredTargets;
         }
         for (let i = changes.length - 1; i >= 0; i--) {
             const change = changes[i]!;
@@ -599,19 +683,20 @@ export class PlanBuilder {
             }
             for (const child of children) {
                 const object = this.desired.objects.get(child);
-                if (object === undefined) {
+                if (object === undefined && !this.actual.objects.has(child)) {
                     throw new PlanningException("namespace '" + this.targetNamespace
                             + "': dialect claims compound change " + change.target
-                            + " covers " + child + ", which is not in the desired snapshot");
+                            + " covers " + child + ", which is in neither snapshot");
                 }
                 let m = coveredByParent.get(change.target);
                 if (m === undefined) {
                     m = new ObjectMap();
                     coveredByParent.set(change.target, m);
                 }
-                m.set(child, object.definition);
+                m.set(child, object?.definition);
             }
         }
+        return coveredTargets;
     }
 
     /**
@@ -620,15 +705,17 @@ export class PlanBuilder {
      * and actual snapshots, or UNEXPECTED ones, fail planning.
      */
     private addDependentRebuilds(changes: PlannedChange[],
-                                 coveredByParent: ObjectMap<ObjectMap<Definition>>,
-                                 pruned: ObjectSet): void {
+                                 coveredByParent: Coverage,
+                                 pruned: ObjectSet, settled: ObjectSet): void {
         const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.actual);
         const dependents = Dependencies.reverse(actualDeps);
+        this.rebuildAroundAlterations(changes, dependents);
 
         const targets = new ObjectSet(changes.map(c => c.target));
         const extra: PlannedChange[] = [];
         for (const change of [...changes]) {
-            if (change.action !== ChangeAction.DROP) {
+            if (change.action !== ChangeAction.DROP
+                    || this.dialect.keepsObject?.(change) === true) {
                 continue;
             }
             const dropped = change.target;
@@ -645,8 +732,14 @@ export class PlanBuilder {
                     }
                 }
             }
-            for (const dependent of Dependencies.reachable(dropped, dependents)) {
-                if (dependent.equals(dropped) || targets.has(dependent)) {
+            // what replaces a standalone drop's last reference in a table is an
+            // alteration in place, which the drop waits for (5.8.5)
+            const altered = (id: ObjectId) => !this.desired.objects.has(dropped)
+                    && ROW_HOLDERS.has(id.kind) && this.desired.objects.has(id);
+            for (const dependent of [...Dependencies.reachable(dropped, dependents, altered)]
+                    .sort(ObjectIds.ORDER)) {
+                if (dependent.equals(dropped) || ANNOTATIONS.has(dependent.kind)
+                        || settled.has(dependent)) {
                     continue;
                 }
                 const have = this.actual.objects.get(dependent);
@@ -654,6 +747,10 @@ export class PlanBuilder {
                     continue;
                 }
                 const want = this.desired.objects.get(dependent);
+                if (targets.has(dependent)) {
+                    this.recreateInstead(changes, dropped, dependent, want);
+                    continue;
+                }
                 if (want === undefined) {
                     // an out-of-namespace dependent can never be pruned —
                     // dropping the prerequisite would break it silently
@@ -672,17 +769,109 @@ export class PlanBuilder {
                             + " but is not part of the desired state");
                 }
                 targets.add(dependent);
-                const synthetic = new Difference(dependent, DifferenceType.DRIFTED,
-                        want.definition, have.definition);
-                for (const c of this.render(synthetic)) {
-                    extra.push(new PlannedChange(0, c.target, c.action, c.safety,
-                            c.statements, c.expected, "dependency of " + dropped,
-                            c.nonTransactional, c.hazard));
+                for (const c of this.renderDependent(dependent, want, dropped)) {
+                    extra.push(c);
                     targets.add(c.target);
                 }
             }
         }
         changes.push(...extra);
+        this.restoreAnnotations(changes, actualDeps, pruned);
+    }
+
+    /** 5.8.2: objects in the way of an alteration in place are recreated around it. */
+    private rebuildAroundAlterations(changes: PlannedChange[],
+                                     dependents: ObjectMap<ObjectSet>): void {
+        for (const change of [...changes]) {
+            if (change.action === ChangeAction.DROP) {
+                continue;
+            }
+            for (const dependent of dependents.get(change.target) ?? []) {
+                if (this.dialect.mustRebuildAround?.(change, dependent) !== true
+                        || changes.some(c => c.action === ChangeAction.DROP
+                                && c.target.equals(dependent))) {
+                    continue;
+                }
+                const want = this.desired.objects.get(dependent);
+                if (want === undefined) {
+                    throw new PlanningException("namespace '" + this.targetNamespace + "': "
+                            + dependent + " depends on " + change.target
+                            + " but is not part of the desired state");
+                }
+                removeChanges(changes, dependent);
+                changes.push(...this.renderDependent(dependent, want, change.target));
+            }
+        }
+    }
+
+    /** The changes that rebuild an object for a prerequisite: rendered as drift to itself. */
+    private renderDependent(dependent: ObjectId, want: SchemaObject,
+                            prerequisite: ObjectId): PlannedChange[] {
+        return this.render(new Difference(dependent, DifferenceType.DRIFTED,
+                want.definition, want.definition)).map(c => new PlannedChange(0, c.target,
+                c.action, c.safety, c.statements, c.expected, "dependency of " + prerequisite,
+                c.nonTransactional, c.hazard));
+    }
+
+    /**
+     * 5.8.2: a dependent altered in place still uses the prerequisite when that
+     * is dropped. It is recreated instead where the dialect can; an object that
+     * holds rows, or that has no recreate, keeps its alteration.
+     */
+    private recreateInstead(changes: PlannedChange[], dropped: ObjectId,
+                            dependent: ObjectId, want: SchemaObject | undefined): void {
+        if (want === undefined || !this.desired.objects.has(dropped)
+                || ROW_HOLDERS.has(dependent.kind)
+                || !changes.some(c => c.target.equals(dependent))
+                || changes.some(c => c.target.equals(dependent)
+                        && c.action === ChangeAction.DROP)) {
+            return;
+        }
+        const recreate = this.renderDependent(dependent, want, dropped);
+        if (recreate.some(c => c.action === ChangeAction.DROP)) {
+            removeChanges(changes, dependent);
+            changes.push(...recreate);
+        }
+    }
+
+    /**
+     * 5.8.2: a recreated object comes back without its annotations, so each is
+     * issued in full — with its desired content, or as it was when the script
+     * does not mention it. Its own difference, if any, assumed that the object
+     * stays and is replaced.
+     */
+    private restoreAnnotations(changes: PlannedChange[], actualDeps: ObjectMap<ObjectSet>,
+                               pruned: ObjectSet): void {
+        const recreated = new ObjectSet(changes
+                .filter(c => c.action === ChangeAction.DROP && this.desired.objects.has(c.target)
+                        && this.dialect.keepsObject?.(c) !== true)
+                .map(c => c.target));
+        if (recreated.isEmpty) {
+            return;
+        }
+        for (const have of this.actual.objects.values()) {
+            if (!ANNOTATIONS.has(have.id.kind) || pruned.has(have.id)
+                    || this.approvedDrops.has(have.id)) {
+                continue;
+            }
+            const owner = [...(actualDeps.get(have.id) ?? [])]
+                    .flatMap(dep => [dep, ...(dep.kind === ObjectKind.COLUMN
+                            ? actualDeps.get(dep) ?? [] : [])])
+                    .find(dep => recreated.has(dep));
+            if (owner === undefined) {
+                continue;
+            }
+            removeChanges(changes, have.id);
+            const want = this.desired.objects.get(have.id);
+            const missing = new Difference(have.id, DifferenceType.MISSING,
+                    (want ?? have).definition, undefined);
+            const reason = want === undefined
+                    ? "preserved on recreated " + owner : "dependency of " + owner;
+            for (const c of this.render(missing, want === undefined ? this.actual : this.desired)) {
+                changes.push(new PlannedChange(0, c.target, c.action, c.safety,
+                        c.statements, c.expected, reason, c.nonTransactional, c.hazard));
+            }
+        }
     }
 
     /**
@@ -795,27 +984,78 @@ export class PlanBuilder {
      */
     private orderChanges(changes: PlannedChange[],
                          early: PlannedChange[] = []): PlannedChange[] {
-        const desiredDeps = Dependencies.prerequisitesOf(this.dialect, this.desired);
-        const actualDependents =
-                Dependencies.reverse(Dependencies.prerequisitesOf(this.dialect, this.actual));
+        const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.actual);
+        const desiredDeps = Dependencies.withPreserved(changes,
+                Dependencies.prerequisitesOf(this.dialect, this.desired), actualDeps);
+        const actualDependents = Dependencies.reverse(actualDeps);
+        // nothing else may run while a kept object is out of service
+        const kept = new ObjectSet(changes
+                .filter(c => c.action === ChangeAction.DROP && this.dialect.keepsObject?.(c) === true)
+                .map(c => c.target));
 
-        const drops = changes.filter(c => c.action === ChangeAction.DROP);
+        const late = this.lateDrops(changes, actualDeps, actualDependents);
+        const drops = changes.filter(c => c.action === ChangeAction.DROP && !late.has(c.target));
         const creates = changes.filter(c => c.action !== ChangeAction.DROP);
 
+        // what a dropped table takes along still uses other objects until then
+        const dropTargets = new ObjectSet(changes
+                .filter(c => c.action === ChangeAction.DROP).map(c => c.target));
+        for (const id of [...actualDeps.keys()].sort(ObjectIds.ORDER)) {
+            const prereqs = actualDeps.get(id)!;
+            const owner = dropTargets.has(id) || !PRUNE_CONTAINED.has(id.kind) ? undefined
+                    : [...prereqs].find(p => PRUNE_CONTAINERS.has(p.kind)
+                            && p.name === id.parent && dropTargets.has(p));
+            for (const used of owner === undefined ? [] : [...prereqs].sort(ObjectIds.ORDER)) {
+                if (!used.equals(owner!) && dropTargets.has(used)
+                        && !Dependencies.reachable(owner!, actualDependents).has(used)) {
+                    actualDependents.get(used)!.add(owner!);
+                }
+            }
+        }
+
         const ordered: PlannedChange[] = [...early];
-        ordered.push(...this.topologicalOrder(drops, actualDependents));
-        ordered.push(...this.topologicalOrder(creates, desiredDeps));
+        ordered.push(...this.topologicalOrder(drops, actualDependents, kept, 1));
+        ordered.push(...this.topologicalOrder(creates, desiredDeps, kept, -1));
+        ordered.push(...this.topologicalOrder(
+                changes.filter(c => late.has(c.target)), actualDependents, kept, 1));
         return ordered.map((c, i) => new PlannedChange(i + 1, c.target, c.action, c.safety,
                 c.statements, c.expected, c.reason, c.nonTransactional, c.hazard));
     }
 
     /**
+     * 5.8.5: standalone drops of objects that a surviving object still refers
+     * to until its alteration in place has run, and of what only those need.
+     * A drop that frees a name for a create cannot wait.
+     */
+    private lateDrops(changes: PlannedChange[], prerequisites: ObjectMap<ObjectSet>,
+                      dependents: ObjectMap<ObjectSet>): ObjectSet {
+        const dropped = new ObjectSet(changes
+                .filter(c => c.action === ChangeAction.DROP).map(c => c.target));
+        const created = new Set(changes.filter(c => c.action === ChangeAction.CREATE)
+                .flatMap(c => [...this.dialect.nameScopes?.(c.target) ?? []]));
+        const standalone = (id: ObjectId) => dropped.has(id) && !this.desired.objects.has(id)
+                && ![...this.dialect.nameScopes?.(id) ?? []].some(scope => created.has(scope));
+        const late = new ObjectSet();
+        const queue = [...dropped].filter(id => standalone(id)
+                && [...dependents.get(id) ?? []].some(d =>
+                        !dropped.has(d) && this.desired.objects.has(d)));
+        for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+            if (!late.has(id)) {
+                late.add(id);
+                queue.push(...[...prerequisites.get(id) ?? []].filter(standalone));
+            }
+        }
+        return late;
+    }
+
+    /**
      * Orders changes so that each target comes after the targets in {@code edges}
      * it can reach: for creates, its prerequisites (desired graph); for drops,
-     * its dependents (reversed actual graph). Ties per 5.8.5.
+     * its dependents (reversed actual graph). Ties per 5.8.5, with the changes
+     * of `kept` objects last (`keptRank` 1) or first (-1).
      */
-    private topologicalOrder(changes: PlannedChange[], edges: ObjectMap<ObjectSet>)
-            : PlannedChange[] {
+    private topologicalOrder(changes: PlannedChange[], edges: ObjectMap<ObjectSet>,
+                             kept: ObjectSet, keptRank: number): PlannedChange[] {
         const targets = new ObjectSet(changes.map(c => c.target));
 
         const predecessors = new Map<PlannedChange, ObjectSet>();
@@ -834,7 +1074,11 @@ export class PlanBuilder {
             }
         }
 
-        const ready = new MinHeap<PlannedChange>(tieCompare);
+        // several alterations of one object keep the order they were rendered in
+        const position = new Map(changes.map((c, i) => [c, i]));
+        const ready = new MinHeap<PlannedChange>((a, b) =>
+                keptRank * (Number(kept.has(a.target)) - Number(kept.has(b.target)))
+                || tieCompare(a, b) || position.get(a)! - position.get(b)!);
         for (const [c, prereqs] of predecessors) {
             if (prereqs.isEmpty) {
                 ready.add(c);
@@ -869,7 +1113,7 @@ export class PlanBuilder {
  * {@code CREATE}, exactly as a MISSING create's covered children do.
  */
 function coverRecreatedChildren(dialect: Dialect, dropped: ObjectId,
-        desired: SchemaSnapshot, coveredByParent: ObjectMap<ObjectMap<Definition>>): void {
+        desired: SchemaSnapshot, coveredByParent: Coverage): void {
     const synthetic = new Difference(dropped, DifferenceType.MISSING, undefined, undefined);
     for (const child of dialect.coveredChildren?.(synthetic, desired) ?? []) {
         const object = desired.objects.get(child);
@@ -905,6 +1149,10 @@ function renderWith(dialect: Dialect, targetNamespace: string,
         }
         throw new PlanningException(
                 "namespace '" + targetNamespace + "': dialect failed to render " + difference.id, e);
+    }
+    if (rendered != null && rendered.length === 0
+            && difference.type === DifferenceType.UNEXPECTED) {
+        return []; // nothing to remove, for example privileges equal to the defaults
     }
     if (rendered == null || rendered.length === 0) {
         throw new PlanningException("namespace '" + targetNamespace

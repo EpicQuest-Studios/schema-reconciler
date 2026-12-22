@@ -874,3 +874,94 @@ func TestEngineContentComparedUnsupportedObjectMissingInTargetIsStillReported(t 
 		t.Fatal("missing object must not carry an actual definition")
 	}
 }
+
+// aroundDialect rebuilds a view around an altered sequence.
+type aroundDialect struct{ *fakeDialect }
+
+func (aroundDialect) MustRebuildAround(change model.PlannedChange, dependent model.ObjectId) bool {
+	return change.Target.Kind == model.KindSequence && dependent.Kind == model.KindView
+}
+
+// withUnsupportedAggregate runs with every change approved, but AGGREGATE
+// objects neither supported nor fatal.
+func withUnsupportedAggregate(t *testing.T, actual, desired string, rebuildsAround bool) (ReconcileReport, []executedStatement) {
+	t.Helper()
+	db, _ := engineFixture()
+	db.executeDirect(engineNS, actual)
+	var kinds []model.ObjectKind
+	for _, k := range model.AllObjectKinds() {
+		if k != model.KindAggregate {
+			kinds = append(kinds, k)
+		}
+	}
+	fake := newFakeDialect(db, kinds...)
+	var dialect spi.Dialect = fake
+	if rebuildsAround {
+		dialect = aroundDialect{fake}
+	}
+	policy, err := DefaultPolicy().WithDestructive(DecisionApply).WithUnsupported(DecisionReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewBuilder().DataSource(db.dataSource()).Namespace(engineNS).
+		DesiredState(DesiredStateOfScript(desired)).Dialect(dialect).Policy(policy).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report, db.statementsOn(engineNS)
+}
+
+func TestEngineRecreateIsDemotedWhileADependentItTakesAlongIsBlocked(t *testing.T) {
+	report, statements := withUnsupportedAggregate(t,
+		"CREATE ROUTINE f DEF f_v1; CREATE VIEW v REQUIRES ROUTINE:f DEF v_v1",
+		"CREATE AGGREGATE z DEF z_v1; CREATE ROUTINE f DEF f_v2;"+
+			" CREATE VIEW v REQUIRES ROUTINE:f,AGGREGATE:z DEF v_v2", false)
+	if len(statements) != 0 || len(report.Reported) != 4 {
+		t.Fatalf("statements = %v, reported = %v", statements, report.Reported)
+	}
+}
+
+func TestEngineAlterationIsDemotedWhileADependentItRebuildsIsBlocked(t *testing.T) {
+	_, statements := withUnsupportedAggregate(t,
+		"CREATE SEQUENCE s DEF s_v1; CREATE VIEW v REQUIRES SEQUENCE:s DEF v_v1",
+		"CREATE AGGREGATE z DEF z_v1; CREATE SEQUENCE s DEF s_v2;"+
+			" CREATE VIEW v REQUIRES SEQUENCE:s,AGGREGATE:z DEF v_v2", true)
+	if len(statements) != 0 {
+		t.Fatalf("statements = %v", statements)
+	}
+}
+
+func TestEnginePrunedObjectIsDemotedWhileAReportedDropStillUsesIt(t *testing.T) {
+	db, dialect := engineFixture()
+	db.executeDirect(engineNS, "CREATE TYPE e DEF e_v1; CREATE TABLE t DEF t_v1;"+
+		" CREATE COLUMN t.c REQUIRES TYPE:e DEF c_v1")
+	report, err := engineReconciler(db, dialect, "CREATE TABLE t DEF t_v1",
+		DefaultPolicy().WithPrune(true).WithDestructive(DecisionReport)).Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Reported) != 2 || len(db.statementsOn(engineNS)) != 0 {
+		t.Fatalf("reported = %v, statements = %v", report.Reported, db.statementsOn(engineNS))
+	}
+}
+
+func TestEnginePruningLeavesTheContentsOfAnUnsupportedObjectAlone(t *testing.T) {
+	db, dialect := engineFixture()
+	db.executeDirect(engineNS, "CREATE OTHER inherited:ch DEF ch_v1;"+
+		" CREATE COLUMN ch.k REQUIRES OTHER:inherited:ch DEF k_v1")
+	policy, err := DefaultPolicy().WithPrune(true).WithDestructive(DecisionApply).WithUnsupported(DecisionReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := engineReconciler(db, dialect, "CREATE TABLE t DEF t_v1", policy).Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Applied) != 1 || report.Applied[0].Target.Kind != model.KindTable {
+		t.Fatalf("applied = %v", report.Applied)
+	}
+}

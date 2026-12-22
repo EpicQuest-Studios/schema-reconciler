@@ -2,7 +2,16 @@ import { Decision } from "./Decision.ts";
 import { IllegalArgumentError } from "./IllegalArgumentError.ts";
 import { ChangeSafety } from "./model/ChangeSafety.ts";
 import type { Difference } from "./model/Difference.ts";
+import type { ObjectId } from "./model/ObjectId.ts";
 import { ObjectKind } from "./model/ObjectKind.ts";
+import { ObjectMap } from "./model/ObjectMap.ts";
+
+/** What a {@code DESTRUCTIVE} change does to its target (spec 3.3). */
+export type DestructiveAction = "create" | "alter" | "drop" | "recreate";
+
+const DESTRUCTIVE_CATEGORY = new RegExp("^(" + Object.values(ObjectKind)
+        .filter(kind => kind !== ObjectKind.OTHER).map(kind => kind.toLowerCase()).join("|")
+        + ")(:(create|alter|drop|recreate))?$");
 
 /**
  * Policy governing what a plan may do with each safety class of change, and
@@ -14,6 +23,11 @@ import { ObjectKind } from "./model/ObjectKind.ts";
  * {@code "comment"}, {@code "policy"}; a name without a prefix is
  * {@code "relation"}), for other kinds it is the lowercased
  * {@link ObjectKind} name.
+ *
+ * {@code destructive} can be narrowed: {@code destructiveObjects} decides for
+ * one object, {@code destructiveCategories} for a kind and action
+ * ({@code "column:alter"}) or a whole kind ({@code "column"}). The most
+ * specific entry wins.
  */
 export class ReconcilePolicy {
     readonly additive: Decision;
@@ -23,11 +37,16 @@ export class ReconcilePolicy {
     readonly unsupportedCategories: ReadonlyMap<string, Decision>;
     /** Opt-in deletion of objects absent from the desired state (spec 5.5). */
     readonly prune: boolean;
+    /** Overrides of {@code destructive} per {@code <kind>} or {@code <kind>:<action>}. */
+    readonly destructiveCategories: ReadonlyMap<string, Decision>;
+    private readonly destructiveObjects_: ObjectMap<Decision>;
 
     constructor(additive: Decision, rebuild: Decision, destructive: Decision,
                 unsupported: Decision,
                 unsupportedCategories?: ReadonlyMap<string, Decision>,
-                prune = false) {
+                prune = false,
+                destructiveCategories?: ReadonlyMap<string, Decision>,
+                destructiveObjects?: Iterable<readonly [ObjectId, Decision]>) {
         for (const [name, v] of Object.entries({ additive, rebuild, destructive, unsupported })) {
             if (v == null) {
                 throw new TypeError(name + " is required");
@@ -42,12 +61,26 @@ export class ReconcilePolicy {
                 throw new IllegalArgumentError("unsupported categories must not be APPLY");
             }
         }
+        const approvals = new Map(destructiveCategories ?? []);
+        for (const [category, decision] of approvals) {
+            // a misspelt category must not silently leave its changes to the fallback
+            if (!DESTRUCTIVE_CATEGORY.test(category)) {
+                throw new IllegalArgumentError("unknown destructive category '" + category
+                        + "', expected <kind> or <kind>:<create|alter|drop|recreate>");
+            }
+            if (decision == null) {
+                throw new TypeError("decision is required");
+            }
+        }
         this.additive = additive;
         this.rebuild = rebuild;
         this.destructive = destructive;
         this.unsupported = unsupported;
         this.unsupportedCategories = categories;
         this.prune = prune;
+        this.destructiveCategories = approvals;
+        this.destructiveObjects_ = new ObjectMap(
+                [...(destructiveObjects ?? [])].map(([id, d]): [ObjectId, Decision] => [id, d]));
         Object.freeze(this);
     }
 
@@ -60,24 +93,50 @@ export class ReconcilePolicy {
                 Decision.REPORT, Decision.REPORT);
     }
 
+    /** The overrides of {@code destructive} for single objects. */
+    get destructiveObjects(): Iterable<readonly [ObjectId, Decision]> {
+        return [...this.destructiveObjects_];
+    }
+
+    private with(changed: Partial<ReconcilePolicy>): ReconcilePolicy {
+        const p = { ...this, destructiveObjects: this.destructiveObjects, ...changed };
+        return new ReconcilePolicy(p.additive, p.rebuild, p.destructive, p.unsupported,
+                p.unsupportedCategories, p.prune, p.destructiveCategories, p.destructiveObjects);
+    }
+
     withAdditive(decision: Decision): ReconcilePolicy {
-        return new ReconcilePolicy(decision, this.rebuild, this.destructive,
-                this.unsupported, this.unsupportedCategories, this.prune);
+        return this.with({ additive: required(decision) });
     }
 
     withRebuild(decision: Decision): ReconcilePolicy {
-        return new ReconcilePolicy(this.additive, decision, this.destructive,
-                this.unsupported, this.unsupportedCategories, this.prune);
+        return this.with({ rebuild: required(decision) });
     }
 
     withDestructive(decision: Decision): ReconcilePolicy {
-        return new ReconcilePolicy(this.additive, this.rebuild, decision,
-                this.unsupported, this.unsupportedCategories, this.prune);
+        return this.with({ destructive: required(decision) });
+    }
+
+    /**
+     * Overrides {@code destructive} for one category of change: a lowercased
+     * {@link ObjectKind} name, optionally with an action, for example
+     * {@code "column:alter"} or {@code "table:drop"}.
+     */
+    withDestructiveCategory(category: string, decision: Decision): ReconcilePolicy {
+        return this.with({ destructiveCategories: new Map(this.destructiveCategories)
+                .set(category, required(decision)) });
+    }
+
+    /** Overrides {@code destructive} for the changes to one object. */
+    withDestructiveObject(id: ObjectId, decision: Decision): ReconcilePolicy {
+        if (id == null) {
+            throw new TypeError("id is required");
+        }
+        return this.with({ destructiveObjects: [...this.destructiveObjects_,
+                [id, required(decision)]] });
     }
 
     withUnsupported(decision: Decision): ReconcilePolicy {
-        return new ReconcilePolicy(this.additive, this.rebuild, this.destructive,
-                decision, this.unsupportedCategories, this.prune);
+        return this.with({ unsupported: required(decision) });
     }
 
     /** Overrides the {@code unsupported} decision for one difference category. */
@@ -85,19 +144,13 @@ export class ReconcilePolicy {
         if (category == null) {
             throw new TypeError("category is required");
         }
-        if (decision == null) {
-            throw new TypeError("decision is required");
-        }
-        const categories = new Map(this.unsupportedCategories);
-        categories.set(category, decision);
-        return new ReconcilePolicy(this.additive, this.rebuild, this.destructive,
-                this.unsupported, categories, this.prune);
+        return this.with({ unsupportedCategories: new Map(this.unsupportedCategories)
+                .set(category, required(decision)) });
     }
 
     /** Opt-in deletion of {@code UNEXPECTED} objects (spec 5.5). */
     withPrune(prune: boolean): ReconcilePolicy {
-        return new ReconcilePolicy(this.additive, this.rebuild, this.destructive,
-                this.unsupported, this.unsupportedCategories, prune);
+        return this.with({ prune });
     }
 
     /** The decision governing a change of the given safety class. */
@@ -109,10 +162,26 @@ export class ReconcilePolicy {
         }
     }
 
+    /** The decision governing a {@code DESTRUCTIVE} change: object, then kind and action, then kind. */
+    destructiveDecision(target: ObjectId, action: DestructiveAction): Decision {
+        const kind = target.kind.toLowerCase();
+        return this.destructiveObjects_.get(target)
+                ?? this.destructiveCategories.get(kind + ":" + action)
+                ?? this.destructiveCategories.get(kind)
+                ?? this.destructive;
+    }
+
     /** The decision governing an {@code UNSUPPORTED} difference, per category override. */
     unsupportedDecision(difference: Difference): Decision {
         return this.unsupportedCategories.get(categoryOf(difference)) ?? this.unsupported;
     }
+}
+
+function required(decision: Decision): Decision {
+    if (decision == null) {
+        throw new TypeError("decision is required");
+    }
+    return decision;
 }
 
 /** The policy category of a difference's object: OTHER name prefix, else kind name. */

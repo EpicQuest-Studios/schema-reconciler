@@ -33,6 +33,16 @@ func Quote(identifier string) (string, error) {
 	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`, nil
 }
 
+var transactionTime = regexp.MustCompile(`^(?:(?:now|transaction_timestamp|statement_timestamp)\(\)` +
+	`|(?:CURRENT_(?:DATE|TIME|TIMESTAMP)|LOCALTIME(?:STAMP)?)(?:\(\d\))?)$`)
+
+// IsTransactionTimeDefault reports a default PostgreSQL evaluates once per
+// statement and that cannot fail (A.6): one of the transaction-time
+// functions, with nothing around it.
+func IsTransactionTimeDefault(expression string) bool {
+	return transactionTime.MatchString(strings.TrimSpace(expression))
+}
+
 // IsConstantDefault implements the conservative lexical rule of spec A.6:
 // a default is constant only if it is a numeric literal, a boolean
 // literal, NULL, or a quoted string literal, each optionally followed by

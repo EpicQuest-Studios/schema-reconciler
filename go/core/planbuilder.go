@@ -11,13 +11,89 @@ import (
 
 // builtPlan is the result of plan building: the plan plus covered-child
 // expectations per parent.
+// coverage is what each change also settles: the definition expected of an
+// object, or nil when it must be gone.
+type coverage map[model.ObjectId]map[model.ObjectId]*model.Definition
+
+func (c coverage) set(parent, child model.ObjectId, expected *model.Definition) {
+	m := c[parent]
+	if m == nil {
+		m = map[model.ObjectId]*model.Definition{}
+		c[parent] = m
+	}
+	m[child] = expected
+}
+
+// definitionIn returns the definition of an object, or nil.
+func definitionIn(snapshot model.SchemaSnapshot, id model.ObjectId) *model.Definition {
+	if object, ok := snapshot.Objects[id]; ok {
+		return &object.Definition
+	}
+	return nil
+}
+
+func contains(snapshot model.SchemaSnapshot, id model.ObjectId) bool {
+	_, ok := snapshot.Objects[id]
+	return ok
+}
+
+// isActiveRename reports whether a hint applies: from exists in the actual
+// snapshot, to does not, to is desired and from is not.
+func isActiveRename(hint model.RenameHint, actual, desired model.SchemaSnapshot) bool {
+	return contains(actual, hint.From) && !contains(actual, hint.To) &&
+		contains(desired, hint.To) && !contains(desired, hint.From)
+}
+
+// compoundCoverage tells what a dialect's compound changes settle besides
+// their target. The dialect sees the names the rename hints leave behind;
+// objects outside the desired state come back under the id the actual snapshot
+// has.
+func compoundCoverage(d spi.Dialect, desired, before model.SchemaSnapshot,
+	renames []model.RenameHint) func(model.PlannedChange) []model.ObjectId {
+	actual := spi.RenamedSnapshot(before, renames)
+	oldIDs := make(map[model.ObjectId]model.ObjectId, len(before.Objects))
+	for id := range before.Objects {
+		oldIDs[spi.RenamedID(id, renames)] = id
+	}
+	return func(change model.PlannedChange) []model.ObjectId {
+		out := slices.Clone(spi.CoveredByCompoundChange(d, change, desired, actual))
+		for i, id := range out {
+			if old, ok := oldIDs[id]; ok && !contains(desired, id) {
+				out[i] = old
+			}
+		}
+		return out
+	}
+}
+
+func removeChanges(changes []model.PlannedChange, target model.ObjectId) []model.PlannedChange {
+	return slices.DeleteFunc(changes, func(c model.PlannedChange) bool { return c.Target == target })
+}
+
+func hasDrop(changes []model.PlannedChange, target model.ObjectId) bool {
+	return slices.ContainsFunc(changes, func(c model.PlannedChange) bool {
+		return c.Target == target && c.Action == model.ChangeDrop
+	})
+}
+
+// holdsRows reports the kinds that are altered in place, never rebuilt for a
+// dependency.
+func holdsRows(kind model.ObjectKind) bool {
+	switch kind {
+	case model.KindTable, model.KindPartition, model.KindForeignTable, model.KindColumn:
+		return true
+	}
+	return false
+}
+
 type builtPlan struct {
 	plan            *model.ReconcilePlan
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition
+	coveredByParent coverage
 }
 
 // tieCompare breaks topological-order ties per spec 5.8.5: kind ordinal,
-// then object-id order, then action rank (ALTER before CREATE before DROP).
+// then object-id order, then transactional before non-transactional, then
+// action rank (ALTER before CREATE before DROP).
 func tieCompare(a, b model.PlannedChange) int {
 	if a.Target.Kind != b.Target.Kind {
 		return int(a.Target.Kind) - int(b.Target.Kind)
@@ -25,7 +101,22 @@ func tieCompare(a, b model.PlannedChange) int {
 	if c := a.Target.Compare(b.Target); c != 0 {
 		return c
 	}
+	if a.NonTransactional != b.NonTransactional {
+		if b.NonTransactional {
+			return -1
+		}
+		return 1
+	}
 	return actionRank(a.Action) - actionRank(b.Action)
+}
+
+// isAnnotation reports the kinds that vanish with the object they describe.
+func isAnnotation(kind model.ObjectKind) bool {
+	switch kind {
+	case model.KindComment, model.KindSecurityLabel, model.KindOwnership, model.KindPrivileges:
+		return true
+	}
+	return false
 }
 
 func actionRank(action model.ChangeAction) int {
@@ -55,6 +146,7 @@ type planBuilder struct {
 	retireTargets   []model.ObjectId
 	pruneFilter     ObjectFilter
 	options         spi.RenderOptions
+	activeHints     []model.RenameHint
 	renamedParents  map[string]string
 	approvedDrops   model.ObjectSet
 }
@@ -75,7 +167,7 @@ func newPlanBuilder(d spi.Dialect, targetNamespace string,
 }
 
 func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error) {
-	coveredByParent, err := coverageOf(pb.dialect, pb.targetNamespace, differences, pb.desired, nil)
+	coveredByParent, err := coverageOf(pb.dialect, pb.targetNamespace, differences, pb.desired, nil, pb.actual, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +185,7 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 	if err != nil {
 		return nil, err
 	}
+	pb.activeHints = renamed
 	for _, hint := range renamed {
 		covered.Add(hint.From)
 		covered.Add(hint.To)
@@ -165,6 +258,9 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 			if err != nil {
 				return nil, err
 			}
+			if len(rendered) == 0 {
+				pruned.Add(d.ID) // nothing to do: another drop removes it
+			}
 			changes = append(changes, rendered...)
 		}
 	}
@@ -191,10 +287,11 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 		renameChanges = append(renameChanges, early...)
 		changes = append(changes, late...)
 	}
-	if err := pb.applyCompoundCoverage(&changes, coveredByParent); err != nil {
+	settled, err := pb.applyCompoundCoverage(&changes, coveredByParent)
+	if err != nil {
 		return nil, err
 	}
-	if err := pb.addDependentRebuilds(&changes, coveredByParent, pruned); err != nil {
+	if err := pb.addDependentRebuilds(&changes, coveredByParent, pruned, settled); err != nil {
 		return nil, err
 	}
 	if err := pb.validatePairs(changes); err != nil {
@@ -233,19 +330,22 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 func (pb *planBuilder) activeRenames() ([]model.RenameHint, error) {
 	var active []model.RenameHint
 	for _, hint := range pb.renameHints {
-		_, haveFrom := pb.actual.Objects[hint.From]
-		_, haveTo := pb.actual.Objects[hint.To]
-		if haveFrom && haveTo {
+		if contains(pb.actual, hint.From) && contains(pb.actual, hint.To) {
 			return nil, NewPlanningErrorf("namespace '%s': rename %s -> %s is ambiguous, both objects exist",
 				pb.targetNamespace, hint.From, hint.To)
 		}
-		_, toDesired := pb.desired.Objects[hint.To]
-		_, fromDesired := pb.desired.Objects[hint.From]
-		if haveFrom && !haveTo && toDesired && !fromDesired {
+		if isActiveRename(hint, pb.actual, pb.desired) {
 			active = append(active, hint)
 		}
 	}
+	// a child is renamed through its parent's new name, so parents go first
 	slices.SortFunc(active, func(a, b model.RenameHint) int {
+		if (a.From.Parent == "") != (b.From.Parent == "") {
+			if a.From.Parent == "" {
+				return -1
+			}
+			return 1
+		}
 		return a.From.Compare(b.From)
 	})
 	return active, nil
@@ -372,13 +472,37 @@ func (pb *planBuilder) suppressedUnexpected(differences []model.Difference,
 	prereqs := prerequisitesOf(pb.dialect, pb.actual)
 	for id := range unexpected {
 		deps := prereqs[id]
-		if containedInUnexpectedParent(id, deps, approved) ||
+		if !tiesTables(id, prereqs, approved) && containedInUnexpectedParent(id, deps, approved) ||
 			serialOwnedByUnexpectedTable(id, deps, approved) ||
 			mirroredOnUnexpected(id, deps, approved) {
 			suppressed.Add(id)
 		}
 	}
 	return suppressed
+}
+
+// tiesTables reports an object that ties its table to another dropped one and
+// therefore goes first: a foreign key, or a policy calling a routine over the
+// table.
+func tiesTables(id model.ObjectId, prereqs map[model.ObjectId]model.ObjectSet,
+	approved model.ObjectSet) bool {
+	if _, contained := pruneContained[id.Kind]; !contained || isAnnotation(id.Kind) {
+		return false
+	}
+	for dep := range prereqs[id] {
+		if !approved.Has(dep) || dep.Name == id.Parent || dep.Parent == id.Parent {
+			continue
+		}
+		if id.Kind == model.KindForeignKey {
+			return true
+		}
+		for p := range reachable(dep, prereqs) {
+			if _, container := pruneContainers[p.Kind]; container && p.Name == id.Parent {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (pb *planBuilder) activeRetireTargets() ([]model.ObjectId, error) {
@@ -419,8 +543,14 @@ func (pb *planBuilder) pruneApproved(differences []model.Difference, retired mod
 		return approved
 	}
 	protectedObjects := pb.protectedUnexpected(unexpected)
+	prereqs := prerequisitesOf(pb.dialect, pb.actual)
 	for id := range unexpected {
-		if pb.pruneFilter(id) && !protectedObjects.Has(id) {
+		// what an unsupported object contains stays with it: it has no drop
+		inUnsupported := false
+		for dep := range prereqs[id] {
+			inUnsupported = inUnsupported || dep.Kind == model.KindOther && !contains(pb.desired, dep)
+		}
+		if pb.pruneFilter(id) && !protectedObjects.Has(id) && !inUnsupported {
 			approved.Add(id)
 		}
 	}
@@ -523,87 +653,115 @@ func mirroredOnUnexpected(id model.ObjectId, prereqs model.ObjectSet,
 	return false
 }
 
+// applyCompoundCoverage: a dialect compound change can recreate or remove
+// objects inside one atomic unit (SQLite's replacement-table rebuild). Those
+// objects must not also execute changes of their own; they verify through the
+// compound change instead. It returns the settled objects.
 func (pb *planBuilder) applyCompoundCoverage(changes *[]model.PlannedChange,
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition) error {
-	if _, ok := pb.dialect.(spi.CompoundCoverer); !ok {
-		return nil
-	}
+	coveredByParent coverage) (model.ObjectSet, error) {
 	coveredTargets := model.NewObjectSet()
+	if _, ok := pb.dialect.(spi.CompoundCoverer); !ok {
+		return coveredTargets, nil
+	}
 	representatives := map[int]bool{}
-	firstByCoverage := map[string]int{}
-	coverage := map[int][]model.ObjectId{}
-	for i, change := range *changes {
-		children := spi.CoveredByCompoundChange(pb.dialect, change, pb.desired, pb.actual)
-		if len(children) == 0 {
-			continue
-		}
-		coverage[i] = children
-		keys := make([]string, len(children))
-		for j, id := range children {
-			keys[j] = id.String()
-		}
-		slices.Sort(keys)
-		coverageKey := strings.Join(keys, "\x00")
-		if _, exists := firstByCoverage[coverageKey]; !exists {
-			firstByCoverage[coverageKey] = i
-			representatives[i] = true
-		}
-		for _, child := range children {
-			coveredTargets.Add(child)
+	seen := map[string]bool{}
+	children := map[int][]model.ObjectId{}
+	compound := compoundCoverage(pb.dialect, pb.desired, pb.actual, pb.activeHints)
+	// a drop stands for the compound change only when nothing else does
+	for _, drops := range []bool{false, true} {
+		for i, change := range *changes {
+			if (change.Action == model.ChangeDrop) != drops {
+				continue
+			}
+			settled := compound(change)
+			if len(settled) == 0 {
+				continue
+			}
+			children[i] = settled
+			keys := make([]string, len(settled))
+			for j, id := range settled {
+				keys[j] = id.String()
+			}
+			slices.Sort(keys)
+			if key := strings.Join(keys, "\x00"); !seen[key] {
+				seen[key] = true
+				representatives[i] = true
+			}
+			for _, child := range settled {
+				coveredTargets.Add(child)
+			}
 		}
 	}
 	if len(coveredTargets) == 0 {
-		return nil
+		return coveredTargets, nil
 	}
-	kept := (*changes)[:0]
-	indexMap := map[int]int{}
+	var kept []model.PlannedChange
 	for i, change := range *changes {
 		if coveredTargets.Has(change.Target) && !representatives[i] {
 			continue
 		}
-		indexMap[i] = len(kept)
 		kept = append(kept, change)
+		if !representatives[i] {
+			continue
+		}
+		for _, child := range children[i] {
+			expected := definitionIn(pb.desired, child)
+			if expected == nil && !contains(pb.actual, child) {
+				return nil, NewPlanningErrorf("namespace '%s': dialect claims compound change %s covers %s, which is in neither snapshot",
+					pb.targetNamespace, change.Target, child)
+			}
+			coveredByParent.set(change.Target, child, expected)
+		}
 	}
 	*changes = kept
-	for original, children := range coverage {
-		if !representatives[original] {
-			continue
-		}
-		newIndex, exists := indexMap[original]
-		if !exists {
-			continue
-		}
-		parent := (*changes)[newIndex].Target
-		for _, child := range children {
-			object, ok := pb.desired.Objects[child]
-			if !ok {
-				return NewPlanningErrorf("namespace '%s': dialect claims compound change %s covers %s, which is not in the desired snapshot",
-					pb.targetNamespace, parent, child)
-			}
-			m := coveredByParent[parent]
-			if m == nil {
-				m = map[model.ObjectId]model.Definition{}
-				coveredByParent[parent] = m
-			}
-			m[child] = object.Definition
-		}
-	}
-	return nil
+	return coveredTargets, nil
 }
 
 func (pb *planBuilder) render(difference model.Difference) ([]model.PlannedChange, error) {
+	return pb.renderFrom(difference, pb.desired)
+}
+
+// renderFrom is render with another desired snapshot: the actual one, when an
+// object the script omits is restored.
+func (pb *planBuilder) renderFrom(difference model.Difference,
+	desired model.SchemaSnapshot) ([]model.PlannedChange, error) {
 	options := pb.options
+	options.StagedConstraints = options.StagedConstraints && pb.tableExists(difference.ID.Parent)
 	if len(pb.approvedDrops) > 0 {
 		options.ApprovedDrops = pb.approvedDrops.Sorted()
 	}
+	options.Renames = pb.activeHints
 	if difference.Type == model.DifferenceUnexpected && len(pb.renamedParents) > 0 {
 		options.RenamedParents = pb.renamedParents
 	}
-	snapshot := pb.desired
+	snapshot := desired
 	if difference.Type == model.DifferenceUnexpected {
 		snapshot = pb.actual
 	}
-	return renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, pb.desired, pb.actual, options)
+	return renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, pb.actual, options)
+}
+
+// tableExists reports whether a table of that name is there before the run,
+// under it or its old name.
+func (pb *planBuilder) tableExists(name string) bool {
+	if name == "" {
+		return false
+	}
+	names := []string{name}
+	for from, to := range pb.renamedParents {
+		if to == name {
+			names = append(names, from)
+		}
+	}
+	for id := range pb.actual.Objects {
+		switch id.Kind {
+		case model.KindTable, model.KindPartition, model.KindForeignTable:
+			if slices.Contains(names, id.Name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // tableShapeConflicts is spec 5.5: an unexpected COLUMN on an expected
@@ -633,18 +791,21 @@ func (pb *planBuilder) tableShapeConflicts(differences []model.Difference,
 // dependents outside the desired and actual snapshots, or UNEXPECTED ones,
 // fail planning.
 func (pb *planBuilder) addDependentRebuilds(changes *[]model.PlannedChange,
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition,
-	pruned model.ObjectSet) error {
+	coveredByParent coverage,
+	pruned, settled model.ObjectSet) error {
 	actualDeps := prerequisitesOf(pb.dialect, pb.actual)
 	dependents := reverseDeps(actualDeps)
+	if err := pb.rebuildAroundAlterations(changes, dependents); err != nil {
+		return err
+	}
 
 	targets := model.NewObjectSet()
 	for _, c := range *changes {
 		targets.Add(c.Target)
 	}
 	var extra []model.PlannedChange
-	for _, change := range *changes {
-		if change.Action != model.ChangeDrop {
+	for _, change := range slices.Clone(*changes) {
+		if change.Action != model.ChangeDrop || spi.KeepsObject(pb.dialect, change) {
 			continue
 		}
 		dropped := change.Target
@@ -660,8 +821,13 @@ func (pb *planBuilder) addDependentRebuilds(changes *[]model.PlannedChange,
 				}
 			}
 		}
-		for dependent := range reachable(dropped, dependents) {
-			if dependent == dropped || targets.Has(dependent) {
+		// what replaces a standalone drop's last reference in a table is an
+		// alteration in place, which the drop waits for (5.8.5)
+		altered := func(id model.ObjectId) bool {
+			return !contains(pb.desired, dropped) && holdsRows(id.Kind) && contains(pb.desired, id)
+		}
+		for _, dependent := range reachableUntil(dropped, dependents, altered).Sorted() {
+			if dependent == dropped || isAnnotation(dependent.Kind) || settled.Has(dependent) {
 				continue
 			}
 			have, haveOk := pb.actual.Objects[dependent]
@@ -669,6 +835,14 @@ func (pb *planBuilder) addDependentRebuilds(changes *[]model.PlannedChange,
 				continue
 			}
 			want, wantOk := pb.desired.Objects[dependent]
+			if targets.Has(dependent) {
+				if wantOk {
+					if err := pb.recreateInstead(changes, dropped, want); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			if !wantOk {
 				// an out-of-namespace dependent can never be pruned —
 				// dropping the prerequisite would break it silently
@@ -676,7 +850,7 @@ func (pb *planBuilder) addDependentRebuilds(changes *[]model.PlannedChange,
 					return NewPlanningErrorf("namespace '%s': %s depends on %s but is not part of the desired state",
 						pb.targetNamespace, dependent, dropped)
 				}
-				if targets.Has(dependent) || pruned.Has(dependent) {
+				if pruned.Has(dependent) {
 					// under prune this in-namespace dependent is itself
 					// being dropped (or implicitly removed); no rebuild
 					continue
@@ -685,27 +859,146 @@ func (pb *planBuilder) addDependentRebuilds(changes *[]model.PlannedChange,
 					pb.targetNamespace, dependent, dropped)
 			}
 			targets.Add(dependent)
-			synthetic := model.Difference{
-				ID: dependent, Type: model.DifferenceDrifted,
-				Expected: &want.Definition, Actual: &have.Definition,
-			}
-			rendered, err := pb.render(synthetic)
+			rendered, err := pb.renderDependent(want, dropped)
 			if err != nil {
 				return err
 			}
 			for _, c := range rendered {
-				extra = append(extra, model.PlannedChange{
-					Target: c.Target, Action: c.Action, Safety: c.Safety,
-					Statements: c.Statements, Expected: c.Expected,
-					Reason:           "dependency of " + dropped.String(),
-					NonTransactional: c.NonTransactional, Hazard: c.Hazard,
-				})
+				extra = append(extra, c)
 				targets.Add(c.Target)
 			}
 		}
 	}
 	*changes = append(*changes, extra...)
+	return pb.restoreAnnotations(changes, actualDeps, pruned)
+}
+
+// rebuildAroundAlterations is spec 5.8.2: objects in the way of an alteration
+// in place are recreated around it.
+func (pb *planBuilder) rebuildAroundAlterations(changes *[]model.PlannedChange,
+	dependents map[model.ObjectId]model.ObjectSet) error {
+	if _, ok := pb.dialect.(spi.AroundRebuilder); !ok {
+		return nil
+	}
+	for _, change := range slices.Clone(*changes) {
+		if change.Action == model.ChangeDrop {
+			continue
+		}
+		for _, dependent := range edgesOf(dependents, change.Target).Sorted() {
+			if !spi.MustRebuildAround(pb.dialect, change, dependent) || hasDrop(*changes, dependent) {
+				continue
+			}
+			want, ok := pb.desired.Objects[dependent]
+			if !ok {
+				return NewPlanningErrorf("namespace '%s': %s depends on %s but is not part of the desired state",
+					pb.targetNamespace, dependent, change.Target)
+			}
+			rendered, err := pb.renderDependent(want, change.Target)
+			if err != nil {
+				return err
+			}
+			*changes = append(removeChanges(*changes, dependent), rendered...)
+		}
+	}
 	return nil
+}
+
+// renderDependent renders the changes that rebuild an object for a
+// prerequisite: as drift to itself.
+func (pb *planBuilder) renderDependent(want model.SchemaObject,
+	prerequisite model.ObjectId) ([]model.PlannedChange, error) {
+	rendered, err := pb.render(model.Difference{ID: want.ID, Type: model.DifferenceDrifted,
+		Expected: &want.Definition, Actual: &want.Definition})
+	if err != nil {
+		return nil, err
+	}
+	for i := range rendered {
+		rendered[i].Order = 0
+		rendered[i].Reason = "dependency of " + prerequisite.String()
+	}
+	return rendered, nil
+}
+
+// recreateInstead is spec 5.8.2: a dependent altered in place still uses the
+// prerequisite when that is dropped. It is recreated instead where the dialect
+// can; an object that holds rows, or that has no recreate, keeps its
+// alteration.
+func (pb *planBuilder) recreateInstead(changes *[]model.PlannedChange,
+	dropped model.ObjectId, want model.SchemaObject) error {
+	if !contains(pb.desired, dropped) || holdsRows(want.ID.Kind) || hasDrop(*changes, want.ID) ||
+		!slices.ContainsFunc(*changes, func(c model.PlannedChange) bool { return c.Target == want.ID }) {
+		return nil
+	}
+	recreate, err := pb.renderDependent(want, dropped)
+	if err != nil {
+		return err
+	}
+	if hasDrop(recreate, want.ID) {
+		*changes = append(removeChanges(*changes, want.ID), recreate...)
+	}
+	return nil
+}
+
+// restoreAnnotations is spec 5.8.2: a recreated object comes back without its
+// annotations, so each is issued in full — with its desired content, or as it
+// was when the script does not mention it. Its own difference, if any,
+// assumed that the object stays and is replaced.
+func (pb *planBuilder) restoreAnnotations(changes *[]model.PlannedChange,
+	actualDeps map[model.ObjectId]model.ObjectSet, pruned model.ObjectSet) error {
+	recreated := model.NewObjectSet()
+	for _, c := range *changes {
+		if _, ok := pb.desired.Objects[c.Target]; ok && c.Action == model.ChangeDrop &&
+			!spi.KeepsObject(pb.dialect, c) {
+			recreated.Add(c.Target)
+		}
+	}
+	if len(recreated) == 0 {
+		return nil
+	}
+	for _, have := range sortedObjects(pb.actual.Objects) {
+		if !isAnnotation(have.ID.Kind) || pruned.Has(have.ID) || pb.approvedDrops.Has(have.ID) {
+			continue
+		}
+		owner, ok := recreatedOwner(have.ID, actualDeps, recreated)
+		if !ok {
+			continue
+		}
+		*changes = removeChanges(*changes, have.ID)
+		content, source, reason := have, pb.actual, "preserved on recreated "+owner.String()
+		if want, ok := pb.desired.Objects[have.ID]; ok {
+			content, source, reason = want, pb.desired, "dependency of "+owner.String()
+		}
+		rendered, err := pb.renderFrom(model.Difference{ID: have.ID,
+			Type: model.DifferenceMissing, Expected: &content.Definition}, source)
+		if err != nil {
+			return err
+		}
+		for _, c := range rendered {
+			c.Reason = reason
+			*changes = append(*changes, c)
+		}
+	}
+	return nil
+}
+
+// recreatedOwner finds the recreated object an annotation describes, directly
+// or through one of its columns.
+func recreatedOwner(annotation model.ObjectId, actualDeps map[model.ObjectId]model.ObjectSet,
+	recreated model.ObjectSet) (model.ObjectId, bool) {
+	for _, dep := range actualDeps[annotation].Sorted() {
+		if recreated.Has(dep) {
+			return dep, true
+		}
+		if dep.Kind != model.KindColumn {
+			continue
+		}
+		for _, parent := range actualDeps[dep].Sorted() {
+			if recreated.Has(parent) {
+				return parent, true
+			}
+		}
+	}
+	return model.ObjectId{}, false
 }
 
 // validatePairs is spec 4.4: a DROP is only ever half of a recreate, paired
@@ -823,39 +1116,140 @@ func (pb *planBuilder) checkNameCollisions(changes []model.PlannedChange) error 
 // in hint order — a drift fix on the new name cannot touch it before the
 // rename made it exist.
 func (pb *planBuilder) orderChanges(changes, early []model.PlannedChange) ([]model.PlannedChange, error) {
-	desiredDeps := prerequisitesOf(pb.dialect, pb.desired)
-	actualDependents := reverseDeps(prerequisitesOf(pb.dialect, pb.actual))
+	actualDeps := prerequisitesOf(pb.dialect, pb.actual)
+	desiredDeps := withPreserved(changes, prerequisitesOf(pb.dialect, pb.desired), actualDeps)
+	actualDependents := reverseDeps(actualDeps)
 
-	var drops, creates []model.PlannedChange
+	// nothing else may run while a kept object is out of service
+	kept := model.NewObjectSet()
+	late := pb.lateDrops(changes, actualDeps, actualDependents)
+	var drops, creates, lateDrops []model.PlannedChange
+	dropTargets := model.NewObjectSet()
 	for _, c := range changes {
 		if c.Action == model.ChangeDrop {
-			drops = append(drops, c)
+			dropTargets.Add(c.Target)
+			if late.Has(c.Target) {
+				lateDrops = append(lateDrops, c)
+			} else {
+				drops = append(drops, c)
+			}
+			if spi.KeepsObject(pb.dialect, c) {
+				kept.Add(c.Target)
+			}
 		} else {
 			creates = append(creates, c)
 		}
 	}
+	addContainedUses(actualDeps, actualDependents, dropTargets)
 	ordered := slices.Clone(early)
-	dropOrdered, err := topologicalOrder(drops, actualDependents, pb.targetNamespace)
+	dropOrdered, err := topologicalOrder(drops, actualDependents, pb.targetNamespace, kept, 1)
 	if err != nil {
 		return nil, err
 	}
 	ordered = append(ordered, dropOrdered...)
-	createOrdered, err := topologicalOrder(creates, desiredDeps, pb.targetNamespace)
+	createOrdered, err := topologicalOrder(creates, desiredDeps, pb.targetNamespace, kept, -1)
 	if err != nil {
 		return nil, err
 	}
 	ordered = append(ordered, createOrdered...)
+	lateOrdered, err := topologicalOrder(lateDrops, actualDependents, pb.targetNamespace, kept, 1)
+	if err != nil {
+		return nil, err
+	}
+	ordered = append(ordered, lateOrdered...)
 	for i := range ordered {
 		ordered[i].Order = i + 1
 	}
 	return ordered, nil
 }
 
+// addContainedUses: what a dropped table takes along still uses other objects
+// until then, so the table takes over those uses unless that makes a cycle.
+func addContainedUses(actualDeps, actualDependents map[model.ObjectId]model.ObjectSet,
+	dropTargets model.ObjectSet) {
+	ids := make([]model.ObjectId, 0, len(actualDeps))
+	for id := range actualDeps {
+		ids = append(ids, id)
+	}
+	model.SortObjectIDs(ids)
+	for _, id := range ids {
+		if _, contained := pruneContained[id.Kind]; !contained || dropTargets.Has(id) {
+			continue
+		}
+		prereqs := actualDeps[id].Sorted()
+		owner := slices.IndexFunc(prereqs, func(p model.ObjectId) bool {
+			_, container := pruneContainers[p.Kind]
+			return container && p.Name == id.Parent && dropTargets.Has(p)
+		})
+		if owner < 0 {
+			continue
+		}
+		for _, used := range prereqs {
+			if used != prereqs[owner] && dropTargets.Has(used) &&
+				!reachable(prereqs[owner], actualDependents).Has(used) {
+				actualDependents[used].Add(prereqs[owner])
+			}
+		}
+	}
+}
+
+// lateDrops is spec 5.8.5: standalone drops of objects that a surviving object
+// still refers to until its alteration in place has run, and of what only
+// those need. A drop that frees a name for a create cannot wait.
+func (pb *planBuilder) lateDrops(changes []model.PlannedChange,
+	prerequisites, dependents map[model.ObjectId]model.ObjectSet) model.ObjectSet {
+	dropped := model.NewObjectSet()
+	created := map[string]bool{}
+	for _, c := range changes {
+		switch c.Action {
+		case model.ChangeDrop:
+			dropped.Add(c.Target)
+		case model.ChangeCreate:
+			for _, scope := range spi.NameScopes(pb.dialect, c.Target) {
+				created[scope] = true
+			}
+		}
+	}
+	standalone := func(id model.ObjectId) bool {
+		return dropped.Has(id) && !contains(pb.desired, id) &&
+			!slices.ContainsFunc(spi.NameScopes(pb.dialect, id), func(s string) bool { return created[s] })
+	}
+	late := model.NewObjectSet()
+	var queue []model.ObjectId
+	for id := range dropped {
+		if !standalone(id) {
+			continue
+		}
+		for d := range dependents[id] {
+			if !dropped.Has(d) && contains(pb.desired, d) {
+				queue = append(queue, id)
+				break
+			}
+		}
+	}
+	for len(queue) > 0 {
+		id := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if late.Has(id) {
+			continue
+		}
+		late.Add(id)
+		for p := range prerequisites[id] {
+			if standalone(p) {
+				queue = append(queue, p)
+			}
+		}
+	}
+	return late
+}
+
 // topologicalOrder orders changes so each target comes after the targets in
 // edges it can reach: for creates, its prerequisites (desired graph); for
-// drops, its dependents (reversed actual graph). Ties per 5.8.5.
+// drops, its dependents (reversed actual graph). Ties per 5.8.5, with the
+// changes of kept objects last (keptRank 1) or first (-1).
 func topologicalOrder(changes []model.PlannedChange,
-	edges map[model.ObjectId]model.ObjectSet, namespace string) ([]model.PlannedChange, error) {
+	edges map[model.ObjectId]model.ObjectSet, namespace string,
+	kept model.ObjectSet, keptRank int) ([]model.PlannedChange, error) {
 	targets := model.NewObjectSet()
 	for _, c := range changes {
 		targets.Add(c.Target)
@@ -875,7 +1269,18 @@ func topologicalOrder(changes []model.PlannedChange,
 		}
 	}
 	ready := newMinHeap(func(a, b int) int {
-		return tieCompare(changes[a], changes[b])
+		keptA, keptB := kept.Has(changes[a].Target), kept.Has(changes[b].Target)
+		if keptA != keptB {
+			if keptA {
+				return keptRank
+			}
+			return -keptRank
+		}
+		// several alterations of one object keep the order they were rendered in
+		if c := tieCompare(changes[a], changes[b]); c != 0 {
+			return c
+		}
+		return a - b
 	})
 	for i := range predecessors {
 		if len(predecessors[i]) == 0 {
@@ -930,19 +1335,12 @@ func joinComma(parts []string) string {
 // do.
 func coverRecreatedChildren(d spi.Dialect, dropped model.ObjectId,
 	desired model.SchemaSnapshot,
-	coveredByParent map[model.ObjectId]map[model.ObjectId]model.Definition) {
+	coveredByParent coverage) {
 	synthetic := model.Difference{ID: dropped, Type: model.DifferenceMissing}
 	for _, child := range spi.CoveredChildren(d, synthetic, desired) {
-		object, ok := desired.Objects[child]
-		if !ok {
-			continue
+		if expected := definitionIn(desired, child); expected != nil {
+			coveredByParent.set(dropped, child, expected)
 		}
-		m := coveredByParent[dropped]
-		if m == nil {
-			m = map[model.ObjectId]model.Definition{}
-			coveredByParent[dropped] = m
-		}
-		m[child] = object.Definition
 	}
 }
 
@@ -951,13 +1349,9 @@ func coverRecreatedChildren(d spi.Dialect, dropped model.ObjectId,
 // was issued by another engine instance. A recreated object's CREATE half
 // covers the same children a MISSING create does.
 func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Difference,
-	desired model.SchemaSnapshot, changes []model.PlannedChange, actuals ...model.SchemaSnapshot,
-) (map[model.ObjectId]map[model.ObjectId]model.Definition, error) {
-	actual := desired
-	if len(actuals) > 0 {
-		actual = actuals[0]
-	}
-	covered := map[model.ObjectId]map[model.ObjectId]model.Definition{}
+	desired model.SchemaSnapshot, changes []model.PlannedChange, actual model.SchemaSnapshot,
+	renameHints []model.RenameHint) (coverage, error) {
+	covered := coverage{}
 	for _, diff := range differences {
 		if diff.Type != model.DifferenceMissing {
 			continue
@@ -966,36 +1360,24 @@ func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Diffe
 			if child == diff.ID {
 				continue
 			}
-			object, ok := desired.Objects[child]
-			if !ok {
+			expected := definitionIn(desired, child)
+			if expected == nil {
 				return nil, NewPlanningErrorf("namespace '%s': dialect claims %s covers %s, which is not in the desired snapshot",
 					targetNamespace, diff.ID, child)
 			}
-			m := covered[diff.ID]
-			if m == nil {
-				m = map[model.ObjectId]model.Definition{}
-				covered[diff.ID] = m
-			}
-			m[child] = object.Definition
+			covered.set(diff.ID, child, expected)
 		}
 	}
+	active := slices.DeleteFunc(slices.Clone(renameHints), func(hint model.RenameHint) bool {
+		return !isActiveRename(hint, actual, desired)
+	})
+	compound := compoundCoverage(d, desired, actual, active)
 	for _, c := range changes {
-		if c.Action == model.ChangeDrop {
-			if _, ok := desired.Objects[c.Target]; ok {
-				coverRecreatedChildren(d, c.Target, desired, covered)
-			}
+		if c.Action == model.ChangeDrop && contains(desired, c.Target) && !spi.KeepsObject(d, c) {
+			coverRecreatedChildren(d, c.Target, desired, covered)
 		}
-		for _, child := range spi.CoveredByCompoundChange(d, c, desired, actual) {
-			object, ok := desired.Objects[child]
-			if !ok {
-				continue
-			}
-			m := covered[c.Target]
-			if m == nil {
-				m = map[model.ObjectId]model.Definition{}
-				covered[c.Target] = m
-			}
-			m[child] = object.Definition
+		for _, child := range compound(c) {
+			covered.set(c.Target, child, definitionIn(desired, child))
 		}
 	}
 	return covered, nil
@@ -1029,7 +1411,9 @@ func renderWith(d spi.Dialect, targetNamespace string, difference model.Differen
 		return nil, NewPlanningErrorf("namespace '%s': dialect failed to render %s",
 			targetNamespace, difference.ID).WithCause(err)
 	}
-	if len(rendered) == 0 {
+	// an unexpected object may need nothing, for example privileges equal to the
+	// defaults
+	if len(rendered) == 0 && difference.Type != model.DifferenceUnexpected {
 		return nil, NewPlanningErrorf("namespace '%s': dialect rendered no changes for %s",
 			targetNamespace, difference.ID)
 	}

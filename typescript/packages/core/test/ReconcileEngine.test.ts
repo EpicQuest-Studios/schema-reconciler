@@ -280,6 +280,58 @@ test("unsupportedDependencyDemotesDependents", async () => {
     assert.equal(db.objectsIn(NS).has(v), false);
 });
 
+/** Runs with every change approved, but AGGREGATE objects neither supported nor fatal. */
+async function withUnsupportedAggregate(actual: string, desired: string, rebuildsAround = false) {
+    const { db } = fixture();
+    db.executeDirect(NS, actual);
+    const dialect = new FakeDialect(db, Object.values(ObjectKind)
+            .filter(k => k !== ObjectKind.AGGREGATE));
+    if (rebuildsAround) {
+        (dialect as Dialect).mustRebuildAround = (change, dependent) =>
+                change.target.kind === ObjectKind.SEQUENCE && dependent.kind === ObjectKind.VIEW;
+    }
+    const report = await reconciler(db, dialect, desired, ReconcilePolicy.defaults()
+            .withDestructive(Decision.APPLY).withUnsupported(Decision.REPORT)).reconcile();
+    return { report, statements: db.statementsOn(NS).map(s => s.sql) };
+}
+
+test("aRecreateIsDemotedWhileADependentItTakesAlongIsBlocked", async () => {
+    const { report, statements } = await withUnsupportedAggregate(
+            "CREATE ROUTINE f DEF f_v1; CREATE VIEW v REQUIRES ROUTINE:f DEF v_v1",
+            "CREATE AGGREGATE z DEF z_v1; CREATE ROUTINE f DEF f_v2;"
+            + " CREATE VIEW v REQUIRES ROUTINE:f,AGGREGATE:z DEF v_v2");
+    assert.deepEqual(statements, []);
+    assert.equal(report.reported.length, 4, "both recreate pairs are reported");
+});
+
+test("anAlterationIsDemotedWhileADependentItRebuildsIsBlocked", async () => {
+    const { statements } = await withUnsupportedAggregate(
+            "CREATE SEQUENCE s DEF s_v1; CREATE VIEW v REQUIRES SEQUENCE:s DEF v_v1",
+            "CREATE AGGREGATE z DEF z_v1; CREATE SEQUENCE s DEF s_v2;"
+            + " CREATE VIEW v REQUIRES SEQUENCE:s,AGGREGATE:z DEF v_v2", true);
+    assert.deepEqual(statements, []);
+});
+
+test("aPrunedObjectIsDemotedWhileAReportedDropStillUsesIt", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TYPE e DEF e_v1; CREATE TABLE t DEF t_v1;"
+            + " CREATE COLUMN t.c REQUIRES TYPE:e DEF c_v1");
+    const report = await reconciler(db, dialect, "CREATE TABLE t DEF t_v1",
+            ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.REPORT)).reconcile();
+    assert.deepEqual(report.reported.map(c => c.target.toString()).sort(), ["COLUMN t.c", "TYPE e"]);
+    assert.deepEqual(db.statementsOn(NS), []);
+});
+
+test("pruningLeavesTheContentsOfAnUnsupportedObjectAlone", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE OTHER inherited:ch DEF ch_v1;"
+            + " CREATE COLUMN ch.k REQUIRES OTHER:inherited:ch DEF k_v1");
+    const report = await reconciler(db, dialect, "CREATE TABLE t DEF t_v1",
+            ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY)
+                    .withUnsupported(Decision.REPORT)).reconcile();
+    assert.deepEqual(report.applied.map(c => c.target.toString()), ["TABLE t"]);
+});
+
 test("externalDependentBlocksPlanning", async () => {
     const { db, dialect } = fixture();
     db.executeDirect(NS, "CREATE TABLE t DEF t_old");

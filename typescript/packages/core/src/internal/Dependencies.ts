@@ -3,6 +3,7 @@ import { ObjectIds } from "../model/ObjectIds.ts";
 import { ObjectKind } from "../model/ObjectKind.ts";
 import { ObjectMap } from "../model/ObjectMap.ts";
 import { ObjectSet } from "../model/ObjectSet.ts";
+import type { PlannedChange } from "../model/PlannedChange.ts";
 import type { SchemaObject } from "../model/SchemaObject.ts";
 import type { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
 import type { Dialect } from "../spi/Dialect.ts";
@@ -53,13 +54,31 @@ export const Dependencies = {
         return dependents;
     },
 
-    /** Everything reachable from {@code from} over an object->objects map. */
-    reachable(from: ObjectId, edges: ObjectMap<ObjectSet>): ObjectSet {
+    /**
+     * The desired prerequisites, plus the actual ones of every annotation the
+     * plan preserves (5.8.2): those objects are not in the desired snapshot.
+     */
+    withPreserved(changes: readonly PlannedChange[], desired: ObjectMap<ObjectSet>,
+            actual: ObjectMap<ObjectSet>): ObjectMap<ObjectSet> {
+        for (const c of changes) {
+            if (c.expected !== undefined && !desired.has(c.target) && actual.has(c.target)) {
+                desired.set(c.target, actual.get(c.target)!);
+            }
+        }
+        return desired;
+    },
+
+    /**
+     * Everything reachable from {@code from} over an object->objects map,
+     * leaving out the objects {@code stop} selects and what only they lead to.
+     */
+    reachable(from: ObjectId, edges: ObjectMap<ObjectSet>,
+              stop: (id: ObjectId) => boolean = () => false): ObjectSet {
         const seen = new ObjectSet();
         const stack = [...(edges.get(from) ?? [])];
         while (stack.length > 0) {
             const id = stack.pop()!;
-            if (!seen.has(id)) {
+            if (!seen.has(id) && !stop(id)) {
                 seen.add(id);
                 stack.push(...(edges.get(id) ?? []));
             }

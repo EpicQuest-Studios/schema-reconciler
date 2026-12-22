@@ -2,6 +2,17 @@
 -- dialects. Sections are delimited by `-- name: <query>` markers; `?` is a
 -- positional parameter, rewritten to the engine's bind syntax by the loader.
 
+-- name: pin_settings
+-- the settings that change how the server writes a constant or an expression;
+-- pinned for one read, so a definition is the same in every session
+SELECT s.name, current_setting(s.name) AS before, set_config(s.name, s.value, true) AS pinned
+FROM (VALUES ('TimeZone', 'UTC'), ('DateStyle', 'ISO, MDY'), ('IntervalStyle', 'postgres'),
+             ('extra_float_digits', '1'), ('bytea_output', 'hex'),
+             ('quote_all_identifiers', 'off')) s(name, value)
+
+-- name: restore_setting
+SELECT set_config(?, ?, true)
+
 -- name: extension_owned
 SELECT d.objid FROM pg_depend d
 WHERE d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
@@ -101,6 +112,8 @@ LEFT JOIN LATERAL (
       AND dep.deptype = 'i'
 ) ids ON true
 WHERE n.nspname = ? AND a.attnum > 0 AND NOT a.attisdropped
+  -- a classic-inheritance child's inherited column belongs to its parent
+  AND (a.attinhcount = 0 OR c.relispartition)
 ORDER BY c.oid, a.attnum
 
 -- name: constraints
@@ -317,9 +330,20 @@ JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = ?
 ORDER BY po.oid
 
 -- name: statistics
+-- the server lists columns by position, which depends on when each was added;
+-- the definition lists them by name, then the expressions
 SELECT s.oid, s.stxname, s.stxrelid,
-       pg_get_statisticsobjdef(s.oid) AS def
+       replace(pg_get_statisticsobjdef(s.oid), ' ON ' || l.listed || ' FROM ',
+               ' ON ' || coalesce(k.by_name, '')
+                       || substr(l.listed, length(coalesce(k.by_position, '')) + 1)
+                       || ' FROM ') AS def
 FROM pg_statistic_ext s
+CROSS JOIN LATERAL (SELECT pg_get_statisticsobjdef_columns(s.oid) AS listed) l
+CROSS JOIN LATERAL (
+    SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attname COLLATE "C") AS by_name,
+           string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) AS by_position
+    FROM pg_attribute a
+    WHERE a.attrelid = s.stxrelid AND a.attnum = ANY (s.stxkeys::int2[])) k
 JOIN pg_namespace n ON n.oid = s.stxnamespace AND n.nspname = ?
 ORDER BY s.oid
 

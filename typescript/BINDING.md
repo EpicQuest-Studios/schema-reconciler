@@ -4,8 +4,8 @@ This document is the normative TypeScript binding of the language-neutral [schem
 
 | | |
 |---|---|
-| Specification version | 0.11 |
-| Implementation version | 0.11.0 |
+| Specification version | 0.12 |
+| Implementation version | 0.12.0 |
 | Runtime baseline | Node.js 22.18 or later |
 | Module format | Compiled ESM plus TypeScript declarations |
 | Test runner | `node:test` |
@@ -25,7 +25,7 @@ The packages have zero runtime dependencies. Published packages ship compiled ES
 
 Every API or SPI operation that performs I/O returns a `Promise` and is awaited at the same point at which a synchronous implementation would block. This applies to `SqlConnection` operations, dialect catalog/script methods, `plan()`, `planTimed()`, `reconcile()`, `apply()`, `applyJson()` and `dump()`. Phase order, error types and listener callbacks are unchanged.
 
-`Dialect.supports`, `coreMajorVersion`, `capabilities`, `render`, `renderWithActual`, `coveredByCompoundChange`, `commitsFirst`, `renderRename`, `dumpStatements`, `quoteIdentifier`, `coveredChildren` and `nameScopes` are synchronous, matching their non-I/O character. `ReconcileListener` callbacks may return `void` or `Promise<void>` and are always awaited before the run continues.
+`Dialect.supports`, `coreMajorVersion`, `capabilities`, `render`, `renderWithActual`, `coveredByCompoundChange`, `commitsFirst`, `keepsObject`, `mustRebuildAround`, `approvalTarget`, `isLockTimeout`, `renderRename`, `dumpStatements`, `quoteIdentifier`, `coveredChildren` and `nameScopes` are synchronous, matching their non-I/O character. `ReconcileListener` callbacks may return `void` or `Promise<void>` and are always awaited before the run continues.
 
 ## Platform type mapping
 
@@ -51,6 +51,7 @@ Every API or SPI operation that performs I/O returns a `Promise` and is awaited 
 - Dialect discovery is the explicit `registerDialect`, `unregisterDialect` and `registeredDialects` registry plus the builder's `dialect` option. Selection semantics are unchanged: explicit dialect first (still verified), otherwise the single registered candidate whose `supports` accepts the connection metadata; zero or several matches fail as configuration errors.
 - `ReconcileListener.NONE` is replaced by the builder's default empty listener object.
 - `externalPartitions(parentTable, match?)` accepts a prefix string, `RegExp`, partition predicate or `(parentTable, partitionName)` predicate. `pruneFilter`, `retire` and `rename` use the same object-id semantics as the other bindings.
+- `ReconcilePolicy.withDestructiveCategory(category, decision)` and `withDestructiveObject(id, decision)` narrow `destructive`; `DestructiveAction` is the union `"create" | "alter" | "drop" | "recreate"`. The builders add `ddlLockTimeout(Duration)`, `ddlLockRetries(n)` and `stagedConstraints(boolean)`. A dialect supports `ddlLockTimeout` when it defines both the optional `ddlLockTimeout` and `isLockTimeout` methods.
 - Hooks are async-capable objects `{ id, phase, order?, runOnce?, checksum?, run(ctx) }`. `HookContext.connection` exposes the `HookSqlExecutor` surface (`execute`/`query`). `PgHookStore.inSchema(schema)` and `PgHookStore.of(schema, table?)` implement `HookStore` for PostgreSQL.
 - `int8` catalog values may arrive as strings because that is the `pg` driver's precision-safe default; identity and sequence-option reads use exact-string semantics so rendered SQL preserves the full value.
 

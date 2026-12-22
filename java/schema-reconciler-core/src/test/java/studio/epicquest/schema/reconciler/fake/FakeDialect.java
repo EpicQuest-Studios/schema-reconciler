@@ -35,7 +35,7 @@ import studio.epicquest.schema.reconciler.spi.RenderOptions;
  * drifted sequences are a destructive {@code ALTER}, and drifted columns are
  * manual destructive changes.
  */
-public final class FakeDialect implements Dialect {
+public class FakeDialect implements Dialect {
 
     private static final AtomicInteger SCRATCH = new AtomicInteger();
 

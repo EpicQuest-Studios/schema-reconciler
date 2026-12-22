@@ -1,9 +1,11 @@
 package studio.epicquest.schema.reconciler.internal;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,6 +15,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.function.Predicate;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
 import studio.epicquest.schema.reconciler.model.ChangeSafety;
@@ -25,6 +28,7 @@ import studio.epicquest.schema.reconciler.model.ObjectKind;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.ReconcilePlan;
 import studio.epicquest.schema.reconciler.model.RenameHint;
+import studio.epicquest.schema.reconciler.model.SchemaObject;
 import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 import studio.epicquest.schema.reconciler.spi.RenderOptions;
@@ -45,7 +49,16 @@ final class PlanBuilder {
     private static final Comparator<PlannedChange> TIE = Comparator
             .comparing((PlannedChange c) -> c.target().kind().ordinal())
             .thenComparing(c -> c.target(), ObjectIds.ORDER)
+            .thenComparing(PlannedChange::nonTransactional)
             .thenComparing(c -> c.action() == ChangeAction.ALTER ? 0 : c.action() == ChangeAction.CREATE ? 1 : 2);
+
+    /** Objects that hold rows: altered in place, never rebuilt for a dependency. */
+    private static final Set<ObjectKind> ROW_HOLDERS = Set.of(ObjectKind.TABLE,
+            ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE, ObjectKind.COLUMN);
+
+    /** Annotations that vanish with the object they describe. */
+    private static final Set<ObjectKind> ANNOTATIONS = Set.of(ObjectKind.COMMENT,
+            ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP, ObjectKind.PRIVILEGES);
 
     private final Dialect dialect;
     private final String targetNamespace;
@@ -56,7 +69,9 @@ final class PlanBuilder {
     private final List<ObjectId> retireTargets;
     private final Predicate<ObjectId> pruneFilter;
     private final RenderOptions options;
+    private List<RenameHint> activeHints = List.of();
     private Map<String, String> renamedParents = Map.of();
+    private Set<ObjectId> approvedDrops = Set.of();
 
     PlanBuilder(Dialect dialect, String targetNamespace, SchemaSnapshot actual, SchemaSnapshot desired) {
         this(dialect, targetNamespace, actual, desired, false, List.of(),
@@ -95,6 +110,7 @@ final class PlanBuilder {
         // (and the unexpected-column table-shape conflict) behind one
         // RENAME change plus an optional drift fix (5.5.1)
         final var renamed = activeRenames();
+        this.activeHints = renamed;
         for (final var hint : renamed) {
             covered.add(hint.from());
             covered.add(hint.to());
@@ -104,6 +120,8 @@ final class PlanBuilder {
         final var retired = activeRetireTargets();
         final var retireSet = new HashSet<>(retired);
         final var pruneApproved = pruneApproved(differences, retireSet);
+        renamed.forEach(hint -> pruneApproved.remove(hint.from()));
+        this.approvedDrops = pruneApproved;
         // an UNEXPECTED object implicitly removed by an approved container's
         // DROP needs no DROP of its own — containment, serial ownership and
         // mirrored annotations only; ordinary dependents still fail planning
@@ -138,7 +156,11 @@ final class PlanBuilder {
                 changes.addAll(render(d));
             } else if (d.type() == DifferenceType.UNEXPECTED
                     && pruneApproved.contains(d.id()) && !retireSet.contains(d.id())) {
-                changes.addAll(render(d));
+                final var drops = render(d);
+                if (drops.isEmpty()) {
+                    pruned.add(d.id()); // nothing to do: another drop removes it
+                }
+                changes.addAll(drops);
             }
         }
         changes.addAll(tableShapeConflicts(differences, covered, pruneApproved));
@@ -192,7 +214,9 @@ final class PlanBuilder {
                 active.add(hint);
             }
         }
-        active.sort((a, b) -> ObjectIds.ORDER.compare(a.from(), b.from()));
+        // a child is renamed through its parent's new name, so parents go first
+        active.sort(Comparator.comparing((RenameHint h) -> h.from().parent().isPresent())
+                .thenComparing(RenameHint::from, ObjectIds.ORDER));
         return active;
     }
 
@@ -308,8 +332,12 @@ final class PlanBuilder {
             return approved;
         }
         final var protectedObjects = protectedUnexpected(unexpected);
+        final var prereqs = Dependencies.prerequisitesOf(dialect, actual);
         for (final var id : unexpected) {
-            if (pruneFilter.test(id) && !protectedObjects.contains(id)) {
+            // what an unsupported object contains stays with it: it has no drop
+            final var inUnsupported = prereqs.getOrDefault(id, Set.of()).stream().anyMatch(dep ->
+                    dep.kind() == ObjectKind.OTHER && !desired.objects().containsKey(dep));
+            if (pruneFilter.test(id) && !protectedObjects.contains(id) && !inUnsupported) {
                 approved.add(id);
             }
         }
@@ -390,7 +418,7 @@ final class PlanBuilder {
     private Set<ObjectId> suppressedUnexpected(List<Difference> differences,
                                                 Set<ObjectId> approved) {
         if (approved.isEmpty()) {
-            return Set.of();
+            return new HashSet<>();
         }
         final var unexpected = differences.stream()
                 .filter(d -> d.type() == DifferenceType.UNEXPECTED
@@ -401,13 +429,30 @@ final class PlanBuilder {
         final var suppressed = new HashSet<ObjectId>();
         for (final var id : unexpected) {
             final var deps = prereqs.getOrDefault(id, Set.of());
-            if (containedInUnexpectedParent(id, deps, approved)
+            if (!tiesTables(id, deps, approved, prereqs)
+                            && containedInUnexpectedParent(id, deps, approved)
                     || serialOwnedByUnexpectedTable(id, deps, approved)
                     || mirroredOnUnexpected(id, deps, approved)) {
                 suppressed.add(id);
             }
         }
         return suppressed;
+    }
+
+    /**
+     * An object that ties its table to another dropped one goes first: a
+     * foreign key, or a policy calling a routine over the table.
+     */
+    private static boolean tiesTables(ObjectId id, Set<ObjectId> deps, Set<ObjectId> approved,
+                                      Map<ObjectId, Set<ObjectId>> prereqs) {
+        final var parent = id.parent().orElse("");
+        return PRUNE_CONTAINED.contains(id.kind()) && !ANNOTATIONS.contains(id.kind())
+                && deps.stream().anyMatch(dep -> approved.contains(dep)
+                        && !dep.name().equals(parent) && !dep.parent().equals(id.parent())
+                        && (id.kind() == ObjectKind.FOREIGN_KEY
+                                || Dependencies.reachable(dep, prereqs).stream().anyMatch(p ->
+                                        PRUNE_CONTAINERS.contains(p.kind())
+                                                && p.name().equals(parent))));
     }
 
     private static boolean containedInUnexpectedParent(ObjectId id,
@@ -435,13 +480,26 @@ final class PlanBuilder {
     }
 
     private List<PlannedChange> render(Difference difference) {
-        final var opts = difference.type() == DifferenceType.UNEXPECTED
-                && !renamedParents.isEmpty()
-                ? new RenderOptions(options.concurrentIndexes(), renamedParents)
-                : options;
-        return renderWith(dialect, targetNamespace, difference,
-                difference.type() == DifferenceType.UNEXPECTED ? actual : desired,
-                opts);
+        return render(difference, desired);
+    }
+
+    /** {@code from} is the actual snapshot when an object the script omits is restored. */
+    private List<PlannedChange> render(Difference difference, SchemaSnapshot from) {
+        final var unexpected = difference.type() == DifferenceType.UNEXPECTED;
+        final var opts = new RenderOptions(options.concurrentIndexes(),
+                unexpected ? renamedParents : options.renamedParents(),
+                options.stagedConstraints()
+                        && difference.id().parent().filter(this::tableExists).isPresent(),
+                approvedDrops, activeHints);
+        return renderWith(dialect, targetNamespace, difference, unexpected ? actual : from, opts);
+    }
+
+    /** Whether a table of that name is there before the run, under it or its old name. */
+    private boolean tableExists(String name) {
+        return actual.objects().keySet().stream().anyMatch(id ->
+                (id.kind() == ObjectKind.TABLE || id.kind() == ObjectKind.PARTITION
+                        || id.kind() == ObjectKind.FOREIGN_TABLE)
+                && (id.name().equals(name) || name.equals(renamedParents.get(id.name()))));
     }
 
     private static List<PlannedChange> renderWith(Dialect dialect, String targetNamespace,
@@ -462,7 +520,8 @@ final class PlanBuilder {
             throw new PlanningException(
                     "namespace '" + targetNamespace + "': dialect failed to render " + difference.id(), e);
         }
-        if (rendered == null || rendered.isEmpty()) {
+        if (rendered == null
+                || rendered.isEmpty() && difference.type() != DifferenceType.UNEXPECTED) {
             throw new PlanningException("namespace '" + targetNamespace
                     + "': dialect rendered no changes for " + difference.id());
         }
@@ -511,7 +570,7 @@ final class PlanBuilder {
         }
         for (final var c : changes) {
             if (c.action() == ChangeAction.DROP
-                    && desired.objects().containsKey(c.target())) {
+                    && desired.objects().containsKey(c.target()) && !dialect.keepsObject(c)) {
                 coverRecreatedChildren(dialect, c.target(), desired, covered);
             }
         }
@@ -565,12 +624,13 @@ final class PlanBuilder {
                                       Set<ObjectId> pruned) {
         final var actualDeps = Dependencies.prerequisitesOf(dialect, actual);
         final var dependents = Dependencies.reverse(actualDeps);
+        rebuildAroundAlterations(changes, dependents);
 
         final var targets = changes.stream().map(PlannedChange::target)
                 .collect(Collectors.toCollection(HashSet::new));
         final var extra = new ArrayList<PlannedChange>();
         for (final var change : List.copyOf(changes)) {
-            if (change.action() != ChangeAction.DROP) {
+            if (change.action() != ChangeAction.DROP || dialect.keepsObject(change)) {
                 continue;
             }
             final var dropped = change.target();
@@ -585,8 +645,13 @@ final class PlanBuilder {
                     targets.addAll(covered.keySet());
                 }
             }
-            for (final var dependent : Dependencies.reachable(dropped, dependents)) {
-                if (dependent.equals(dropped) || targets.contains(dependent)) {
+            // what replaces a standalone drop's last reference in a table is an
+            // alteration in place, which the drop waits for (5.8.5)
+            final Predicate<ObjectId> altered = id -> !desired.objects().containsKey(dropped)
+                    && ROW_HOLDERS.contains(id.kind()) && desired.objects().containsKey(id);
+            for (final var dependent : Dependencies.reachable(dropped, dependents, altered)
+                    .stream().sorted(ObjectIds.ORDER).toList()) {
+                if (dependent.equals(dropped) || ANNOTATIONS.contains(dependent.kind())) {
                     continue;
                 }
                 final var have = actual.objects().get(dependent);
@@ -594,6 +659,10 @@ final class PlanBuilder {
                     continue;
                 }
                 final var want = desired.objects().get(dependent);
+                if (targets.contains(dependent)) {
+                    recreateInstead(changes, dropped, dependent, want);
+                    continue;
+                }
                 if (want == null) {
                     // an out-of-namespace dependent can never be pruned —
                     // dropping the prerequisite would break it silently
@@ -603,7 +672,7 @@ final class PlanBuilder {
                                 + dependent + " depends on " + dropped
                                 + " but is not part of the desired state");
                     }
-                    if (targets.contains(dependent) || pruned.contains(dependent)) {
+                    if (pruned.contains(dependent)) {
                         // this in-namespace dependent is itself being dropped
                         // (or implicitly removed by an approved container); no rebuild
                         continue;
@@ -613,17 +682,117 @@ final class PlanBuilder {
                             + " but is not part of the desired state");
                 }
                 targets.add(dependent);
-                final var synthetic = new Difference(dependent, DifferenceType.DRIFTED,
-                        Optional.of(want.definition()), Optional.of(have.definition()));
-                for (final var c : render(synthetic)) {
-                    extra.add(new PlannedChange(0, c.target(), c.action(), c.safety(),
-                            c.statements(), c.expected(), "dependency of " + dropped,
-                            c.nonTransactional(), c.hazard()));
+                for (final var c : renderDependent(want, dropped)) {
+                    extra.add(c);
                     targets.add(c.target());
                 }
             }
         }
         changes.addAll(extra);
+        restoreAnnotations(changes, actualDeps, pruned);
+    }
+
+    /** 5.8.2: objects in the way of an alteration in place are recreated around it. */
+    private void rebuildAroundAlterations(List<PlannedChange> changes,
+                                          Map<ObjectId, Set<ObjectId>> dependents) {
+        for (final var change : List.copyOf(changes)) {
+            if (change.action() == ChangeAction.DROP) {
+                continue;
+            }
+            for (final var dependent : dependents.getOrDefault(change.target(), Set.of())
+                    .stream().sorted(ObjectIds.ORDER).toList()) {
+                if (!dialect.mustRebuildAround(change, dependent) || hasDrop(changes, dependent)) {
+                    continue;
+                }
+                final var want = desired.objects().get(dependent);
+                if (want == null) {
+                    throw new PlanningException("namespace '" + targetNamespace + "': "
+                            + dependent + " depends on " + change.target()
+                            + " but is not part of the desired state");
+                }
+                changes.removeIf(c -> c.target().equals(dependent));
+                changes.addAll(renderDependent(want, change.target()));
+            }
+        }
+    }
+
+    private static boolean hasDrop(List<PlannedChange> changes, ObjectId target) {
+        return changes.stream().anyMatch(c -> c.action() == ChangeAction.DROP
+                && c.target().equals(target));
+    }
+
+    /** The changes that rebuild an object for a prerequisite: rendered as drift to itself. */
+    private List<PlannedChange> renderDependent(SchemaObject want, ObjectId prerequisite) {
+        final var itself = Optional.of(want.definition());
+        return render(new Difference(want.id(), DifferenceType.DRIFTED, itself, itself)).stream()
+                .map(c -> new PlannedChange(0, c.target(), c.action(), c.safety(),
+                        c.statements(), c.expected(), "dependency of " + prerequisite,
+                        c.nonTransactional(), c.hazard()))
+                .toList();
+    }
+
+    /**
+     * 5.8.2: a dependent altered in place still uses the prerequisite when that
+     * is dropped. It is recreated instead where the dialect can; an object that
+     * holds rows, or that has no recreate, keeps its alteration.
+     */
+    private void recreateInstead(List<PlannedChange> changes, ObjectId dropped,
+                                 ObjectId dependent, SchemaObject want) {
+        if (want == null || !desired.objects().containsKey(dropped)
+                || ROW_HOLDERS.contains(dependent.kind())
+                || changes.stream().noneMatch(c -> c.target().equals(dependent))
+                || hasDrop(changes, dependent)) {
+            return;
+        }
+        final var recreate = renderDependent(want, dropped);
+        if (hasDrop(recreate, dependent)) {
+            changes.removeIf(c -> c.target().equals(dependent));
+            changes.addAll(recreate);
+        }
+    }
+
+    /**
+     * 5.8.2: a recreated object comes back without its annotations, so each is
+     * issued in full — with its desired content, or as it was when the script
+     * does not mention it. Its own difference, if any, assumed that the object
+     * stays and is replaced.
+     */
+    private void restoreAnnotations(List<PlannedChange> changes,
+                                    Map<ObjectId, Set<ObjectId>> actualDeps,
+                                    Set<ObjectId> pruned) {
+        final var recreated = changes.stream()
+                .filter(c -> c.action() == ChangeAction.DROP
+                        && desired.objects().containsKey(c.target()) && !dialect.keepsObject(c))
+                .map(PlannedChange::target).collect(Collectors.toSet());
+        if (recreated.isEmpty()) {
+            return;
+        }
+        for (final var have : actual.objects().values()) {
+            if (!ANNOTATIONS.contains(have.id().kind()) || pruned.contains(have.id())
+                    || approvedDrops.contains(have.id())) {
+                continue;
+            }
+            // directly, or through one of its columns
+            final var owner = actualDeps.getOrDefault(have.id(), Set.of()).stream()
+                    .flatMap(dep -> dep.kind() == ObjectKind.COLUMN
+                            ? Stream.concat(Stream.of(dep),
+                                    actualDeps.getOrDefault(dep, Set.of()).stream())
+                            : Stream.of(dep))
+                    .filter(recreated::contains).min(ObjectIds.ORDER);
+            if (owner.isEmpty()) {
+                continue;
+            }
+            changes.removeIf(c -> c.target().equals(have.id()));
+            final var want = desired.objects().get(have.id());
+            final var missing = new Difference(have.id(), DifferenceType.MISSING,
+                    Optional.of((want == null ? have : want).definition()), Optional.empty());
+            final var reason = (want == null ? "preserved on recreated " : "dependency of ")
+                    + owner.orElseThrow();
+            for (final var c : render(missing, want == null ? actual : desired)) {
+                changes.add(new PlannedChange(0, c.target(), c.action(), c.safety(),
+                        c.statements(), c.expected(), reason, c.nonTransactional(), c.hazard()));
+            }
+        }
     }
 
     /**
@@ -723,18 +892,30 @@ final class PlanBuilder {
      */
     private List<PlannedChange> orderChanges(List<PlannedChange> changes,
                                              List<PlannedChange> early) {
-        final var desiredDeps = Dependencies.prerequisitesOf(dialect, desired);
-        Map<ObjectId, Set<ObjectId>> actualDependents =
-                Dependencies.reverse(Dependencies.prerequisitesOf(dialect, actual));
+        final var actualDeps = Dependencies.prerequisitesOf(dialect, actual);
+        final var desiredDeps = Dependencies.withPreserved(changes,
+                Dependencies.prerequisitesOf(dialect, desired), actualDeps);
+        final var actualDependents = Dependencies.reverse(actualDeps);
+        // nothing else may run while a kept object is out of service
+        final var kept = changes.stream()
+                .filter(c -> c.action() == ChangeAction.DROP && dialect.keepsObject(c))
+                .map(PlannedChange::target).collect(Collectors.toSet());
+        final var keptLast = Comparator.comparing(
+                (PlannedChange c) -> kept.contains(c.target()));
 
-        final var drops = changes.stream()
-                .filter(c -> c.action() == ChangeAction.DROP).toList();
+        final var late = lateDrops(changes, actualDeps, actualDependents);
+        final var drops = changes.stream().filter(c -> c.action() == ChangeAction.DROP
+                && !late.contains(c.target())).toList();
         final var creates = changes.stream()
                 .filter(c -> c.action() != ChangeAction.DROP).toList();
+        final var lateDrops = changes.stream().filter(c -> late.contains(c.target())).toList();
+        addContainedUses(changes, actualDeps, actualDependents);
 
         final var ordered = new ArrayList<PlannedChange>(early);
-        ordered.addAll(topologicalOrder(drops, actualDependents));
-        ordered.addAll(topologicalOrder(creates, desiredDeps));
+        ordered.addAll(topologicalOrder(drops, actualDependents, keptLast.thenComparing(TIE)));
+        ordered.addAll(topologicalOrder(creates, desiredDeps,
+                keptLast.reversed().thenComparing(TIE)));
+        ordered.addAll(topologicalOrder(lateDrops, actualDependents, keptLast.thenComparing(TIE)));
         return IntStream.range(0, ordered.size())
                 .mapToObj(i -> {
                     final var c = ordered.get(i);
@@ -745,13 +926,71 @@ final class PlanBuilder {
                 .toList();
     }
 
+    /** What a dropped table takes along still uses other objects until then. */
+    private static void addContainedUses(List<PlannedChange> changes,
+            Map<ObjectId, Set<ObjectId>> actualDeps, Map<ObjectId, Set<ObjectId>> actualDependents) {
+        final var dropped = dropTargets(changes);
+        for (final var id : actualDeps.keySet().stream().sorted(ObjectIds.ORDER).toList()) {
+            if (dropped.contains(id) || !PRUNE_CONTAINED.contains(id.kind())) {
+                continue;
+            }
+            final var prereqs = actualDeps.get(id);
+            final var owner = prereqs.stream().filter(p -> PRUNE_CONTAINERS.contains(p.kind())
+                    && p.name().equals(id.parent().orElse(null)) && dropped.contains(p)).findFirst();
+            if (owner.isEmpty()) {
+                continue;
+            }
+            for (final var used : prereqs.stream().sorted(ObjectIds.ORDER).toList()) {
+                if (!used.equals(owner.get()) && dropped.contains(used)
+                        && !Dependencies.reachable(owner.get(), actualDependents).contains(used)) {
+                    actualDependents.get(used).add(owner.get());
+                }
+            }
+        }
+    }
+
+    private static Set<ObjectId> dropTargets(List<PlannedChange> changes) {
+        return changes.stream().filter(c -> c.action() == ChangeAction.DROP)
+                .map(PlannedChange::target).collect(Collectors.toSet());
+    }
+
+    /**
+     * 5.8.5: standalone drops of objects that a surviving object still refers
+     * to until its alteration in place has run, and of what only those need.
+     * A drop that frees a name for a create cannot wait.
+     */
+    private Set<ObjectId> lateDrops(List<PlannedChange> changes,
+            Map<ObjectId, Set<ObjectId>> prerequisites, Map<ObjectId, Set<ObjectId>> dependents) {
+        final var dropped = dropTargets(changes);
+        final var created = changes.stream().filter(c -> c.action() == ChangeAction.CREATE)
+                .flatMap(c -> dialect.nameScopes(c.target()).stream()).collect(Collectors.toSet());
+        final Predicate<ObjectId> standalone = id -> dropped.contains(id)
+                && !desired.objects().containsKey(id)
+                && dialect.nameScopes(id).stream().noneMatch(created::contains);
+        final var late = new HashSet<ObjectId>();
+        final var queue = new ArrayDeque<ObjectId>();
+        dropped.stream().filter(standalone)
+                .filter(id -> dependents.getOrDefault(id, Set.of()).stream().anyMatch(d ->
+                        !dropped.contains(d) && desired.objects().containsKey(d)))
+                .forEach(queue::add);
+        while (!queue.isEmpty()) {
+            final var id = queue.pop();
+            if (late.add(id)) {
+                prerequisites.getOrDefault(id, Set.of()).stream().filter(standalone)
+                        .forEach(queue::add);
+            }
+        }
+        return late;
+    }
+
     /**
      * Orders changes so that each target comes after the targets in {@code edges}
      * it can reach: for creates, its prerequisites (desired graph); for drops,
-     * its dependents (reversed actual graph). Ties per 5.8.5.
+     * its dependents (reversed actual graph). {@code ties} is 5.8.5's order.
      */
     private List<PlannedChange> topologicalOrder(
-            List<PlannedChange> changes, Map<ObjectId, Set<ObjectId>> edges) {
+            List<PlannedChange> changes, Map<ObjectId, Set<ObjectId>> edges,
+            Comparator<PlannedChange> ties) {
         final var targets = changes.stream().map(PlannedChange::target)
                 .collect(Collectors.toSet());
 
@@ -766,7 +1005,10 @@ final class PlanBuilder {
             }
         }
 
-        final var ready = new PriorityQueue<PlannedChange>(TIE);
+        // several alterations of one object keep the order they were rendered in
+        final var position = new IdentityHashMap<PlannedChange, Integer>();
+        changes.forEach(c -> position.put(c, position.size()));
+        final var ready = new PriorityQueue<PlannedChange>(ties.thenComparing(position::get));
         predecessors.forEach((c, prereqs) -> {
             if (prereqs.isEmpty()) {
                 ready.add(c);
