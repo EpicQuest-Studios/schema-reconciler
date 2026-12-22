@@ -46,17 +46,17 @@ Implementing a dialect for another database? Depend on `…/go/core` +
 
 ### Publishing
 
-`go get` fetches module source — the proxy can be static files. A
-script writes the `@v/` layout (`list`, `<version>.info`, `.mod`,
-`.zip`, `@latest`) into a checkout of the `gh-pages` branch:
+The [release workflow](../.github/workflows/release.yml) builds, signs and
+publishes this module together with the Java and TypeScript packages (see
+[Verifying a download](../README.md#verifying-a-download)). `go get` fetches
+module source, so the proxy can be static files:
+`scripts/publish-pages.sh` writes the `@v/` layout (`list`,
+`<version>.info`, `.mod`, `.zip`, `@latest`) into a checkout of the
+`gh-pages` branch. `go get` straight from GitHub needs the tag
+`go/v<version>`, which the workflow pushes too.
 
-```bash
-scripts/publish-pages.sh --pages <checkout-of-gh-pages> --version v0.12.2
-# run it from a clean checkout of the release commit, commit + push
-# gh-pages, then push the tag `go/v0.12.2` on that same commit
-# (`go get` needs the `go/` prefix) — removal works the same as Maven:
-# git rm the version files, drop the entry from @v/list, and push
-```
+To remove a version, `git rm` its files on `gh-pages`, drop the entry from
+`@v/list`, and push.
 
 ## Usage
 

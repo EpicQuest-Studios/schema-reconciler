@@ -42,16 +42,20 @@ conformance suite against it.
 
 ### Publishing
 
-`npm publish` does not apply — the registry is static files. A script
-packs the tarballs, merges each version into the packument JSON
+The [release workflow](../.github/workflows/release.yml) builds, signs and
+publishes these packages together with the Java and Go ones (see
+[Verifying a download](../README.md#verifying-a-download)).
+
+`npm publish` does not apply — the registry is static files. A script,
+which the workflow runs, packs the tarballs, merges each version into the packument JSON
 (keeping prior versions installable), and writes the registry layout
 into a checkout of the `gh-pages` branch:
 
 ```bash
 npm run build
 node scripts/publish-pages.ts --pages <checkout-of-gh-pages> [--override]
-# then commit + push gh-pages — removal works the same as Maven:
-# git rm the packument/tarball and push
+# removal works the same as Maven: on gh-pages, git rm the tarball,
+# drop the version from both packument files, and push
 ```
 
 `--override` (alias `--force`) replaces an already-published version in

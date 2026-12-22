@@ -50,11 +50,16 @@ go test ./...
 
 ## Releases
 
-Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) — never to npmjs, Maven Central or another public registry, and don't request the Go module through `proxy.golang.org` or `sum.golang.org` (test with `GOPRIVATE` or `GONOSUMDB` set):
-- Java: `mvn -f java/pom.xml -DskipTests deploy -DaltDeploymentRepository=pages::default::file:///<gh-pages>/maven`
-- TypeScript: `cd typescript && npm run build && node scripts/publish-pages.ts --pages <gh-pages>`; the script publishes core, PostgreSQL, SQLite and TCK packages. Pass `--override` (alias `--force`) only when intentionally replacing an already-published version in place.
-- Go: `cd go && scripts/publish-pages.sh --pages <gh-pages> --version v<x.y.z>` from a clean checkout of the release commit; after pushing `gh-pages`, push the tag `go/v<x.y.z>` on that commit next to `v<x.y.z>`. `go get` needs the prefixed tag, and its contents must match the published zip.
-- Java, TypeScript and Go are always released together: the same version, built from the same commit, even when a change touches only one of them. The tags `v<x.y.z>` and `go/v<x.y.z>` both point to that commit.
+Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) — never to npmjs, Maven Central or another public registry, and don't request the Go module through `proxy.golang.org` or `sum.golang.org` (test with `GOPRIVATE` or `GONOSUMDB` set).
+
+1. Set the new version everywhere (`.github/scripts/release-version.sh` fails while Java, TypeScript and Go differ) and push `main`.
+2. On GitHub, run Actions → `release` → Run workflow. Without `publish` it is a rehearsal: it tests, builds and checks, but signs and publishes nothing.
+3. Run it again with `publish` on. It runs all suites, builds the packages, signs them with a GitHub artifact attestation, pushes `gh-pages` with the tags `v<x.y.z>` and `go/v<x.y.z>` in one step, and verifies the public files.
+
+- Don't publish by hand: packages built elsewhere can't be signed. The workflow runs `go/scripts/publish-pages.sh`, `mvn deploy` and `typescript/scripts/publish-pages.ts` through `.github/scripts/build-release.sh`.
+- `.github/scripts/check-release.sh` rejects a release that changes or removes a published package. The Go package must have the checksum Go computes from the `go/v<x.y.z>` tag; the build compares them.
+- Signing records the file names, checksums, commit and workflow in Sigstore's public log, permanently. The packages themselves stay on GitHub.
+- Java, TypeScript and Go are always released together: the same version, built from the same commit, even when a change touches only one of them.
 - Versioning: the SPEC.md version sets the implementation version — `0.9.x` patch bumps for small spec changes, bump minor (`0.10.0`) for bigger spec changes (new API surface, newly modeled catalog state, new features).
 
 ## Key Invariants

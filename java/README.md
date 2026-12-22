@@ -137,7 +137,7 @@ docker run -d --name reconciler-tck -e POSTGRES_USER=rcl \
 
 Artifacts are published as a Maven repository on the `gh-pages` branch (GitHub Pages), served anonymously over HTTPS.
 
-- Publish: `mvn -DskipTests deploy -DaltDeploymentRepository=pages::default::file:///<checkout-of-gh-pages>/maven`, then commit + push `gh-pages`.
+- Publish: run the [release workflow](../.github/workflows/release.yml), which builds, signs and publishes the Java, TypeScript and Go packages together (see [Verifying a download](../README.md#verifying-a-download)).
 - Delete a version or artifact: `git rm` it on `gh-pages` and push — removal takes effect immediately.
 - Consumer repo URL: `https://epicquest-studios.github.io/schema-reconciler/maven`.
 

@@ -1,0 +1,177 @@
+name: release
+
+# Builds the Java, TypeScript and Go packages of main on GitHub, signs them
+# with a GitHub artifact attestation, and publishes them to gh-pages with the
+# tags v<version> and go/v<version>. Without `publish` it is a rehearsal:
+# everything up to the signature, and nothing leaves the run.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Sign and publish. Leave off for a rehearsal.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          version=$(.github/scripts/release-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### $version, publish: $PUBLISH" >> "$GITHUB_STEP_SUMMARY"
+          [ "$PUBLISH" = true ] || exit 0
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are built from main, not $GITHUB_REF"; exit 1
+          fi
+          for tag in "v$version" "go/v$version"; do
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::error::The tag $tag exists: set a new version first"; exit 1
+            fi
+          done
+
+  test:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  # Runs Maven plugins and npm packages, so it gets no right to write or sign.
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # No caches: other runs can write to them.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - name: Build and try the packages
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          .github/scripts/build-release.sh "$RUNNER_TEMP/pages"
+      - name: Check what the release changes
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          mode=()
+          [ "$PUBLISH" = true ] || mode=(--rehearsal)
+          .github/scripts/check-release.sh origin/gh-pages release-pages "$VERSION" \
+            "$RUNNER_TEMP/release/SHA256SUMS" "${mode[@]}"
+          git bundle create "$RUNNER_TEMP/release/release.bundle" release-pages ^origin/gh-pages
+          { echo '```'; cat "$RUNNER_TEMP/release/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: inputs.publish
+    needs: [prepare, test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # push gh-pages and the tags
+      id-token: write # prove to the signing service which workflow this is
+      attestations: write # store the signatures
+      pages: write # rebuild the site: a push by a workflow may not
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SUMS: ${{ github.workspace }}/SHA256SUMS
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+      # Checked again here: this job signs, and does not trust the build job.
+      - name: Check what the release changes
+        run: |
+          git fetch --quiet "$RUNNER_TEMP/release/release.bundle" release-pages:release-pages
+          if [ "$(git rev-parse release-pages^)" != "$(git rev-parse origin/gh-pages)" ]; then
+            echo "::error::gh-pages has changed since the build: run the release again"; exit 1
+          fi
+          .github/scripts/check-release.sh origin/gh-pages release-pages "$VERSION" "$SUMS"
+      - name: Sign the packages
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ env.SUMS }}
+      - name: Publish the packages and tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          gh auth setup-git
+          git tag -a "v$VERSION" -m "v$VERSION" "$GITHUB_SHA"
+          git tag -a "go/v$VERSION" -m "go/v$VERSION" "$GITHUB_SHA"
+          # All or nothing, and never over somebody else's push.
+          git push --atomic origin release-pages:gh-pages \
+            "refs/tags/v$VERSION" "refs/tags/go/v$VERSION"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
+      - name: Verify the public files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE: https://epicquest-studios.github.io/schema-reconciler
+        run: |
+          mkdir "$RUNNER_TEMP/site" && cd "$RUNNER_TEMP/site"
+          for try in $(seq 1 60); do
+            curl -fsS --create-dirs "$SITE/npm/tarballs/schema-reconciler-tck-$VERSION.tgz?run=$GITHUB_RUN_ID-$try" \
+              -o /dev/null 2>/dev/null && break
+            sleep 10
+          done
+          while read -r _ path; do
+            curl -fsS --retry 5 --retry-all-errors --create-dirs -o "$path" "$SITE/$path?run=$GITHUB_RUN_ID"
+          done < "$SUMS"
+          sha256sum --check --quiet "$SUMS"
+          while read -r _ path; do
+            gh attestation verify "$path" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA" >/dev/null
+            echo "verified $path"
+          done < "$SUMS"

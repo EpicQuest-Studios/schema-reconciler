@@ -41,6 +41,18 @@ This repository contains two things:
 
 SQLite's ordinary target namespace is `main` (passed explicitly as the reconciler namespace). TypeScript applications use `SqliteDataSource` with `new SqliteDialect()`; Go applications use `sqlite.New()` with the `sqlite.NewDB` or `sqlite.NewConn` session adapters. SQLite dialect support detection requires exact engine metadata and accepts SQLite 3.37.0 or later. On SQLite 3.53.0 and later, the TypeScript and Go dialects render supported `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named `CHECK` constraint additions/drops in place; older supported engines use the generalized, data-copying table rebuild described in Appendix D. On SQLite 3.54.0 and later, direct `ADD COLUMN`/`DROP COLUMN`/`RENAME COLUMN` forms involving the special column names `ROWID`, `_ROWID_` or `OID` are never rendered; additions and removals use the safe table rebuild and such rename hints are manual destructive changes.
 
+## Verifying a download
+
+Releases after 0.12.2 are built, signed and published by [one workflow](.github/workflows/release.yml) on GitHub. It signs every Maven, npm and Go package with a [GitHub artifact attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations), which ties the file to the commit and the workflow run it was built from. Versions up to 0.12.2 are not signed.
+
+Package managers do not check these signatures. To check a downloaded file yourself, use the [GitHub CLI](https://cli.github.com), signed in to any account:
+
+```bash
+gh attestation verify schema-reconciler-core-<version>.jar --repo EpicQuest-Studios/schema-reconciler --signer-workflow EpicQuest-Studios/schema-reconciler/.github/workflows/release.yml --source-ref refs/heads/main
+```
+
+The same command works for the `.pom`, `.tgz`, `.mod` and `.zip` files. The signatures are also recorded in Sigstore's public transparency log.
+
 ## Repository layout
 
 | Path | Contents |
