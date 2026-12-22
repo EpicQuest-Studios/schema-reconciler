@@ -518,6 +518,69 @@ class FeatureE2ETest {
     }
 
     @Test
+    void textsThatNameARenamedTableAreChangedWithIt() throws Exception {
+        final var ns = namespace();
+        final var after = "-- @reconciler rename TABLE a -> b\n-- @reconciler rename ROUTINE f() -> g()\n"
+                + "CREATE TABLE b (id int); COMMENT ON TABLE b IS 'see ${namespace}.b';"
+                + " CREATE FUNCTION g() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM ${namespace}.b'";
+        try {
+            reconciler(ns, "CREATE TABLE a (id int); COMMENT ON TABLE a IS 'see ${namespace}.a';"
+                    + " CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM ${namespace}.a'").build().reconcile();
+            assertEquals(ReconcileOutcome.RECONCILED, reconciler(ns, after).build().reconcile().outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(ns, after).build().reconcile().outcome());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    /** {@code changes} is 0 where the number does not matter. */
+    private record IndexRename(String before, String after, String from, String to, int changes) { }
+
+    @Test
+    void aRenamedIndexIsNotBuiltAgain() throws Exception {
+        for (final var c : List.of(
+                new IndexRename("CREATE TABLE t (a int); CREATE INDEX i ON t (a)",
+                        "-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int); CREATE INDEX j ON"
+                                + " t (a)",
+                        "i", "j", 1),
+                new IndexRename("CREATE TABLE t (a int); CREATE INDEX i ON t (a)",
+                        "-- @reconciler rename TABLE t -> u\n-- @reconciler rename INDEX t.i ->"
+                                + " u.j\nCREATE TABLE u (a int); CREATE INDEX j ON u (a)",
+                        "i", "j", 2),
+                new IndexRename("CREATE TABLE t (a text); CREATE UNIQUE INDEX \"My i\" ON t (lower(a)) WHERE a"
+                                + " <> 'My i'",
+                        "-- @reconciler rename INDEX t.\"My i\" -> \"$j\"\nCREATE TABLE t (a text);"
+                                + " CREATE UNIQUE INDEX \"$j\" ON t (lower(a)) WHERE a <> 'My i'",
+                        "\"My i\"", "\"$j\"", 1),
+                new IndexRename("CREATE TABLE t (a int NOT NULL); CREATE UNIQUE INDEX i ON t (a); ALTER TABLE t"
+                                + " REPLICA IDENTITY USING INDEX i",
+                        "-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int NOT NULL); CREATE"
+                                + " UNIQUE INDEX j ON t (a); ALTER TABLE t REPLICA IDENTITY USING INDEX j",
+                        "i", "j", 0))) {
+            final var ns = namespace();
+            try {
+                reconciler(ns, c.before()).build().reconcile();
+                final var index = oid(ns, c.from());
+                final var applied = reconciler(ns, c.after()).build().reconcile().applied();
+                assertEquals(index, oid(ns, c.to()), applied::toString);
+                assertTrue(c.changes() == 0 || c.changes() == applied.size(), applied::toString);
+                assertEquals(ReconcileOutcome.UP_TO_DATE,
+                        reconciler(ns, c.after()).build().reconcile().outcome());
+            } finally {
+                drop(ns);
+            }
+        }
+    }
+
+    private long oid(String ns, String index) throws Exception {
+        try (var connection = ds.getConnection(); var s = connection.createStatement();
+                var rs = s.executeQuery("SELECT '\"" + ns + "\"." + index + "'::regclass::oid")) {
+            assertTrue(rs.next());
+            return rs.getLong(1);
+        }
+    }
+
+    @Test
     void commentsAndGrantsMoveWithWhatIsRenamedAndPruneDropsThemThere() throws Exception {
         final var renamed = "-- @reconciler rename TABLE a -> b\n"
                 + "-- @reconciler rename COLUMN a.v -> b.w\nCREATE TABLE b (id int, w int); CREATE INDEX i ON b (id);";

@@ -1198,6 +1198,79 @@ func TestFeatureRenamedIndexThatAlsoChangesKeepsACommentTheScriptDoesNotHave(t *
 	}
 }
 
+func TestFeatureRenamedTableChangesTheTextsThatNameIt(t *testing.T) {
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	featureOutcome(t, ns, "CREATE TABLE a (id int); COMMENT ON TABLE a IS 'see ${namespace}.a';"+
+		" CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM ${namespace}.a'", core.OutcomeReconciled)
+	after := "-- @reconciler rename TABLE a -> b\n-- @reconciler rename ROUTINE f() -> g()\n" +
+		"CREATE TABLE b (id int); COMMENT ON TABLE b IS 'see ${namespace}.b';" +
+		" CREATE FUNCTION g() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM ${namespace}.b'"
+	featureOutcome(t, ns, after, core.OutcomeReconciled)
+	featureOutcome(t, ns, after, core.OutcomeUpToDate)
+}
+
+func TestFeatureRenamedIndexIsNotBuiltAgain(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		before, after, from, to string
+		changes                 int // 0 where the number does not matter
+	}{
+		{"CREATE TABLE t (a int); CREATE INDEX i ON t (a)",
+			"-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int); CREATE INDEX j ON" +
+				" t (a)",
+			"i", "j", 1},
+		{"CREATE TABLE t (a int); CREATE INDEX i ON t (a)",
+			"-- @reconciler rename TABLE t -> u\n-- @reconciler rename INDEX t.i ->" +
+				" u.j\nCREATE TABLE u (a int); CREATE INDEX j ON u (a)",
+			"i", "j", 2},
+		{"CREATE TABLE t (a text); CREATE UNIQUE INDEX \"My i\" ON t (lower(a)) WHERE a" +
+			" <> 'My i'",
+			"-- @reconciler rename INDEX t.\"My i\" -> \"$j\"\nCREATE TABLE t (a text);" +
+				" CREATE UNIQUE INDEX \"$j\" ON t (lower(a)) WHERE a <> 'My i'",
+			"\"My i\"", "\"$j\"", 1},
+		{"CREATE TABLE t (a int NOT NULL); CREATE UNIQUE INDEX i ON t (a); ALTER TABLE t" +
+			" REPLICA IDENTITY USING INDEX i",
+			"-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int NOT NULL); CREATE" +
+				" UNIQUE INDEX j ON t (a); ALTER TABLE t REPLICA IDENTITY USING INDEX j",
+			"i", "j", 0},
+	} {
+		t.Run(c.after, func(t *testing.T) {
+			ns := createFeatureNamespace(t)
+			defer dropFeatureNamespace(t, ns)
+			oid := func(index string) (out int64) {
+				conn, err := scratchPool.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if err := conn.QueryRowContext(ctx, "SELECT '"+quoteID(t, postgresql.Dialect{}, ns)+
+					"."+index+"'::regclass::oid::bigint").Scan(&out); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			featureOutcome(t, ns, c.before, core.OutcomeReconciled)
+			index := oid(c.from)
+			r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).
+				DesiredState(core.DesiredStateOfScript(c.after)).Dialect(postgresql.Dialect{}).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := r.Reconcile(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if oid(c.to) != index || c.changes != 0 && len(report.Applied) != c.changes {
+				t.Errorf("applied = %v", report.Applied)
+			}
+			featureOutcome(t, ns, c.after, core.OutcomeUpToDate)
+		})
+	}
+}
+
 func TestFeatureRenameMovesCommentsAndGrantsAndPruneDropsThemThere(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()

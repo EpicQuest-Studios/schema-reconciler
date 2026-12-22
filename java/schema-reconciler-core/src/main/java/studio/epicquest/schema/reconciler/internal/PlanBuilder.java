@@ -136,6 +136,12 @@ final class PlanBuilder {
             covered.add(hint.from());
             covered.add(hint.to());
         }
+        for (final var d : differences) {
+            if (d.type() == DifferenceType.DRIFTED && d.id().kind() == ObjectKind.TABLE
+                    && sameButForNames(desired.objects().get(d.id()), actual.objects().get(d.id()), renamed)) {
+                covered.add(d.id());
+            }
+        }
         // targeted retirements are standalone drops even when prune is off;
         // scoped pruning decides which other UNEXPECTED objects are approved
         final var retired = activeRetireTargets();
@@ -250,7 +256,7 @@ final class PlanBuilder {
      * makes {@code to} exist); {@code late} joins the normal phases.
      */
     private RenamedChange renderRename(RenameHint hint) {
-        final List<PlannedChange> early;
+        List<PlannedChange> early;
         try {
             early = dialect.renderRename(hint.from(), hint.to(),
                     actual, desired, targetNamespace);
@@ -269,10 +275,15 @@ final class PlanBuilder {
         final var late = new ArrayList<PlannedChange>();
         final var want = desired.objects().get(hint.to());
         final var have = actual.objects().get(hint.from());
-        if (!want.definition().equals(have.definition())) {
+        if (!sameButForNames(want, have, activeHints)) {
             final var drift = new Difference(hint.to(), DifferenceType.DRIFTED,
                     Optional.of(want.definition()), Optional.of(have.definition()));
             late.addAll(render(drift));
+        } else if (!want.definition().equals(have.definition())) {
+            // the rename also changes the name inside the definition
+            early = early.stream().map(c -> new PlannedChange(c.order(), c.target(), c.action(),
+                    c.safety(), c.statements(), Optional.of(want.definition()), c.reason(),
+                    c.nonTransactional(), c.hazard())).toList();
         }
         return new RenamedChange(early, late);
     }
@@ -326,9 +337,7 @@ final class PlanBuilder {
         out.suppressed().add(have.id());
         out.suppressed().add(wantId);
         out.newIds().put(have.id(), wantId);
-        if (!want.definition().equals(have.definition())
-                && !renamedText(want.definition().canonical(), renamed, RenameHint::to)
-                        .equals(renamedText(have.definition().canonical(), renamed, RenameHint::from))) {
+        if (!sameButForNames(want, have, renamed)) {
             out.drift().add(new Difference(wantId, DifferenceType.DRIFTED,
                     Optional.of(want.definition()), Optional.of(have.definition())));
         }
@@ -346,16 +355,47 @@ final class PlanBuilder {
     }
 
     /**
+     * Whether two definitions differ in nothing but the names that the renames
+     * change. The database keeps those up to date, except in the text of a
+     * comment or a routine.
+     */
+    private boolean sameButForNames(SchemaObject want, SchemaObject have, List<RenameHint> renamed) {
+        final var kind = have.id().kind();
+        return want.definition().equals(have.definition())
+                || !ANNOTATIONS.contains(kind) && kind != ObjectKind.ROUTINE
+                && renamedText(withoutOwnName(want), renamed, RenameHint::to)
+                        .equals(renamedText(withoutOwnName(have), renamed, RenameHint::from));
+    }
+
+    /** A canonical definition; an index's one (A.5) contains the name of the index. */
+    private String withoutOwnName(SchemaObject object) {
+        final var id = object.id();
+        final var canonical = object.definition().canonical();
+        if (id.kind() == ObjectKind.INDEX) {
+            for (final var create : List.of("CREATE INDEX ", "CREATE UNIQUE INDEX ")) {
+                for (final var name : List.of(dialect.quoteIdentifier(id.name()), id.name())) {
+                    if (canonical.startsWith(create + name + " ON ")) {
+                        return create + canonical.substring((create + name).length());
+                    }
+                }
+            }
+        }
+        return canonical;
+    }
+
+    /**
      * A text of a snapshot in which the renamed tables and other relations
      * have their new names; {@code side} picks the name the text has now.
      */
     private String renamedText(String text, List<RenameHint> renamed,
                                Function<RenameHint, ObjectId> side) {
         for (final var hint : renamed) {
+            final var now = side.apply(hint).name();
             if (hint.from().parent().isPresent()) {
+                // a table's definition (A.5) names its replica identity index
+                text = text.replace(";replindex=" + now + ";", ";replindex=" + hint.to().name() + ";");
                 continue;
             }
-            final var now = side.apply(hint).name();
             final var next = TOKEN + "." + dialect.quoteIdentifier(hint.to().name());
             text = text.replace(TOKEN + "." + dialect.quoteIdentifier(now), next);
             text = Pattern.compile(Pattern.quote(TOKEN + "." + now) + "([^A-Za-z0-9_$]|$)")

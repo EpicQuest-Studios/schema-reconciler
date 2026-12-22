@@ -206,6 +206,12 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 		covered.Add(hint.From)
 		covered.Add(hint.To)
 	}
+	for _, d := range differences {
+		if d.Type == model.DifferenceDrifted && d.ID.Kind == model.KindTable &&
+			pb.sameButForNames(pb.desired.Objects[d.ID], pb.actual.Objects[d.ID], renamed) {
+			covered.Add(d.ID)
+		}
+	}
 	// prune: an UNEXPECTED object dropped because another UNEXPECTED object
 	// it depends on is dropped needs no DROP of its own — the parent's drop
 	// takes it down (indexes and constraints on a dropped table, owned
@@ -395,7 +401,7 @@ func (pb *planBuilder) renderRename(hint model.RenameHint) (early, late []model.
 	}
 	want := pb.desired.Objects[hint.To]
 	have := pb.actual.Objects[hint.From]
-	if want.Definition != have.Definition {
+	if !pb.sameButForNames(want, have, pb.activeHints) {
 		drift := model.Difference{
 			ID: hint.To, Type: model.DifferenceDrifted,
 			Expected: &want.Definition, Actual: &have.Definition,
@@ -403,6 +409,11 @@ func (pb *planBuilder) renderRename(hint model.RenameHint) (early, late []model.
 		late, err = pb.render(drift)
 		if err != nil {
 			return nil, nil, err
+		}
+	} else if want.Definition != have.Definition {
+		// the rename also changes the name inside the definition
+		for i := range early {
+			early[i].Expected = &want.Definition
 		}
 	}
 	return early, late, nil
@@ -437,9 +448,7 @@ func (pb *planBuilder) carriedChildren(renamed []model.RenameHint) carriedChildr
 		out.suppressed.Add(have.ID)
 		out.suppressed.Add(wantID)
 		out.newIDs[have.ID] = wantID
-		if want.Definition != have.Definition &&
-			pb.renamedText(want.Definition.Canonical(), renamed, renameTo) !=
-				pb.renamedText(have.Definition.Canonical(), renamed, renameFrom) {
+		if !pb.sameButForNames(want, have, renamed) {
 			out.drift = append(out.drift, model.Difference{
 				ID: wantID, Type: model.DifferenceDrifted,
 				Expected: &want.Definition, Actual: &have.Definition,
@@ -488,15 +497,43 @@ func movedOwner(id model.ObjectId,
 	return from, to, ok
 }
 
+// sameButForNames reports whether two definitions differ in nothing but the
+// names that the renames change. The database keeps those up to date, except in
+// the text of a comment or a routine.
+func (pb *planBuilder) sameButForNames(want, have model.SchemaObject, renamed []model.RenameHint) bool {
+	return want.Definition == have.Definition ||
+		!isAnnotation(have.ID.Kind) && have.ID.Kind != model.KindRoutine &&
+			pb.renamedText(pb.withoutOwnName(want), renamed, renameTo) ==
+				pb.renamedText(pb.withoutOwnName(have), renamed, renameFrom)
+}
+
+// withoutOwnName is a canonical definition; an index's one (A.5) contains the
+// name of the index.
+func (pb *planBuilder) withoutOwnName(object model.SchemaObject) string {
+	canonical := object.Definition.Canonical()
+	if object.ID.Kind == model.KindIndex {
+		for _, create := range []string{"CREATE INDEX ", "CREATE UNIQUE INDEX "} {
+			for _, name := range []string{pb.quoted(object.ID.Name), object.ID.Name} {
+				if rest, ok := strings.CutPrefix(canonical, create+name+" ON "); ok {
+					return create + " ON " + rest
+				}
+			}
+		}
+	}
+	return canonical
+}
+
 // renamedText is a text of a snapshot in which the renamed tables and other
 // relations have their new names; side picks the name the text has now.
 func (pb *planBuilder) renamedText(text string, renamed []model.RenameHint,
 	side func(model.RenameHint) model.ObjectId) string {
 	for _, hint := range renamed {
+		now := side(hint).Name
 		if hint.From.Parent != "" {
+			// a table's definition (A.5) names its replica identity index
+			text = strings.ReplaceAll(text, ";replindex="+now+";", ";replindex="+hint.To.Name+";")
 			continue
 		}
-		now := side(hint).Name
 		next := model.NamespaceToken + "." + pb.quoted(hint.To.Name)
 		text = strings.ReplaceAll(text, model.NamespaceToken+"."+pb.quoted(now), next)
 		text = regexp.MustCompile(regexp.QuoteMeta(model.NamespaceToken+"."+now)+`([^A-Za-z0-9_$]|$)`).

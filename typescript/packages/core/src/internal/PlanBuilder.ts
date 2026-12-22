@@ -223,6 +223,13 @@ export class PlanBuilder {
             covered.add(hint.from);
             covered.add(hint.to);
         }
+        for (const { type, id } of differences) {
+            if (type === DifferenceType.DRIFTED && id.kind === ObjectKind.TABLE
+                    && this.sameButForNames(this.desired.objects.get(id)!,
+                            this.actual.objects.get(id)!, renamed)) {
+                covered.add(id);
+            }
+        }
         // prune: an UNEXPECTED object dropped because another UNEXPECTED
         // object it depends on is dropped needs no DROP of its own —
         // the parent's drop takes it down (indexes and constraints on a
@@ -313,15 +320,45 @@ export class PlanBuilder {
     }
 
     /**
+     * Whether two definitions differ in nothing but the names that the renames
+     * change. The database keeps those up to date, except in the text of a
+     * comment or a routine.
+     */
+    private sameButForNames(want: SchemaObject, have: SchemaObject,
+                            renamed: readonly RenameHint[]): boolean {
+        return want.definition.equals(have.definition)
+                || !ANNOTATIONS.has(have.id.kind) && have.id.kind !== ObjectKind.ROUTINE
+                && this.renamedText(this.withoutOwnName(want), renamed, "to")
+                        === this.renamedText(this.withoutOwnName(have), renamed, "from");
+    }
+
+    /** A canonical definition; an index's one (A.5) contains the name of the index. */
+    private withoutOwnName({ id, definition: { canonical } }: SchemaObject): string {
+        if (id.kind === ObjectKind.INDEX) {
+            for (const create of ["CREATE INDEX ", "CREATE UNIQUE INDEX "]) {
+                for (const name of [this.dialect.quoteIdentifier(id.name), id.name]) {
+                    if (canonical.startsWith(create + name + " ON ")) {
+                        return create + canonical.slice((create + name).length);
+                    }
+                }
+            }
+        }
+        return canonical;
+    }
+
+    /**
      * A text of a snapshot in which the renamed tables and other relations
      * have their new names; {@code side} is the name the text has now.
      */
     private renamedText(text: string, renamed: readonly RenameHint[], side: "from" | "to"): string {
         for (const hint of renamed) {
+            const now = hint[side].name;
             if (hint.from.parent !== undefined) {
+                // a table's definition (A.5) names its replica identity index
+                text = text.replace(";replindex=" + now + ";",
+                        () => ";replindex=" + hint.to.name + ";");
                 continue;
             }
-            const now = hint[side].name;
             const next = TOKEN + "." + this.dialect.quoteIdentifier(hint.to.name);
             text = text.replaceAll(TOKEN + "." + this.dialect.quoteIdentifier(now), () => next)
                     .replace(new RegExp(escaped(TOKEN + "." + now) + "([^A-Za-z0-9_$]|$)", "g"),
@@ -463,10 +500,14 @@ export class PlanBuilder {
         const late: PlannedChange[] = [];
         const want = this.desired.objects.get(hint.to)!;
         const have = this.actual.objects.get(hint.from)!;
-        if (!want.definition.equals(have.definition)) {
+        if (!this.sameButForNames(want, have, this.activeHints)) {
             const drift = new Difference(hint.to, DifferenceType.DRIFTED,
                     want.definition, have.definition);
             late.push(...this.render(drift));
+        } else if (!want.definition.equals(have.definition)) {
+            // the rename also changes the name inside the definition
+            early = early.map(c => new PlannedChange(c.order, c.target, c.action, c.safety,
+                    c.statements, want.definition, c.reason, c.nonTransactional, c.hazard));
         }
         return { early, late };
     }
@@ -496,9 +537,7 @@ export class PlanBuilder {
             suppressed.add(have.id);
             suppressed.add(wantId);
             newIds.set(have.id, wantId);
-            if (!want.definition.equals(have.definition)
-                    && this.renamedText(want.definition.canonical, renamed, "to")
-                            !== this.renamedText(have.definition.canonical, renamed, "from")) {
+            if (!this.sameButForNames(want, have, renamed)) {
                 drift.push(new Difference(wantId, DifferenceType.DRIFTED,
                         want.definition, have.definition));
             }

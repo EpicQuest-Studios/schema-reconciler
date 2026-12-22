@@ -461,6 +461,68 @@ describe("FeatureE2ETest", {
         }
     });
 
+    it("texts that name a renamed table are changed with it", async () => {
+        const ns = await namespace();
+        const after = "-- @reconciler rename TABLE a -> b\n-- @reconciler rename ROUTINE f() -> g()\n"
+                + "CREATE TABLE b (id int); COMMENT ON TABLE b IS 'see ${namespace}.b';"
+                + " CREATE FUNCTION g() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM ${namespace}.b'";
+        try {
+            await reconciler(ns, "CREATE TABLE a (id int); COMMENT ON TABLE a IS 'see ${namespace}.a';"
+                    + " CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM ${namespace}.a'").build().reconcile();
+            assert.equal((await reconciler(ns, after).build().reconcile()).outcome,
+                    ReconcileOutcome.RECONCILED);
+            assert.equal((await reconciler(ns, after).build().reconcile()).outcome,
+                    ReconcileOutcome.UP_TO_DATE);
+        } finally {
+            await drop(ns);
+        }
+    });
+
+    it("a renamed index is not built again", async () => {
+        for (const [before, after, from, to, changes] of [
+            ["CREATE TABLE t (a int); CREATE INDEX i ON t (a)",
+                "-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int); CREATE INDEX j ON"
+                    + " t (a)",
+                "i", "j", 1],
+            ["CREATE TABLE t (a int); CREATE INDEX i ON t (a)",
+                "-- @reconciler rename TABLE t -> u\n-- @reconciler rename INDEX t.i ->"
+                    + " u.j\nCREATE TABLE u (a int); CREATE INDEX j ON u (a)",
+                "i", "j", 2],
+            ["CREATE TABLE t (a text); CREATE UNIQUE INDEX \"My i\" ON t (lower(a)) WHERE a"
+                    + " <> 'My i'",
+                "-- @reconciler rename INDEX t.\"My i\" -> \"$j\"\nCREATE TABLE t (a text);"
+                    + " CREATE UNIQUE INDEX \"$j\" ON t (lower(a)) WHERE a <> 'My i'",
+                "\"My i\"", "\"$j\"", 1],
+            ["CREATE TABLE t (a int NOT NULL); CREATE UNIQUE INDEX i ON t (a); ALTER TABLE t"
+                    + " REPLICA IDENTITY USING INDEX i",
+                "-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int NOT NULL); CREATE"
+                    + " UNIQUE INDEX j ON t (a); ALTER TABLE t REPLICA IDENTITY USING INDEX j",
+                "i", "j", undefined],
+        ] as const) {
+            const ns = await namespace();
+            const oid = async (index: string) => {
+                const c = await ds.connect();
+                try {
+                    return (await c.query<{ oid: string }>(
+                            `SELECT '"${ns}".${index}'::regclass::oid::text AS oid`))[0]!.oid;
+                } finally {
+                    await c.close();
+                }
+            };
+            try {
+                await reconciler(ns, before).build().reconcile();
+                const index = await oid(from);
+                const { applied } = await reconciler(ns, after).build().reconcile();
+                assert.equal(await oid(to), index, applied.map(c => c.statements).join("\n"));
+                assert.equal(applied.length, changes ?? applied.length);
+                assert.equal((await reconciler(ns, after).build().reconcile()).outcome,
+                        ReconcileOutcome.UP_TO_DATE);
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
     it("comments and grants move with what is renamed, and prune drops them there", async () => {
         const renamed = "-- @reconciler rename TABLE a -> b\n"
                 + "-- @reconciler rename COLUMN a.v -> b.w\nCREATE TABLE b (id int, w int); CREATE INDEX i ON b (id);";
