@@ -255,7 +255,17 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
     describe("DialectConformanceTest (C-01…C-68)", {
         skip: options?.skip ?? false,
     }, () => {
+        const dropNamespace = async () => {
+            const last = namespace;
+            namespace = "";
+            if (last !== "") {
+                await hooks.dropNamespace(last);
+            }
+        };
+
         beforeEach(async () => {
+            // Node 22 does not run afterEach for a scenario that skips itself
+            await dropNamespace();
             namespace = await hooks.createNamespace();
         });
 
@@ -263,9 +273,7 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
             try {
                 await noScratchLeft();
             } finally {
-                if (namespace !== "") {
-                    await hooks.dropNamespace(namespace);
-                }
+                await dropNamespace();
             }
         });
 
