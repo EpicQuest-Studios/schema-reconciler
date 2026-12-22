@@ -258,6 +258,11 @@ class PostgreSqlConformanceTest extends DialectConformanceTest {
 
     @Override
     protected String publicationDdl() throws Exception {
+        // C-56 changes a row filter, which PostgreSQL 14 does not have; the
+        // binding alone is tested on every version below
+        if (PgTestDatabase.serverMajor(scratch) < 15) {
+            return null;
+        }
         try (Connection c = scratch.getConnection(); final var s = c.createStatement()) {
             final var rs = s.executeQuery(
                     "SELECT has_database_privilege(current_user, current_database(), 'CREATE')");
@@ -852,8 +857,24 @@ class PostgreSqlConformanceTest extends DialectConformanceTest {
     }
 
     @Test
+    @DisplayName("a publication binding converges on every version")
+    void publicationBindingConverges() throws Exception {
+        final var pub = dialect.quoteIdentifier("pub_" + namespace());
+        final var script = "CREATE TABLE t (a int); ALTER PUBLICATION " + pub + " ADD TABLE t";
+        PgTestDatabase.execute(scratch, "CREATE PUBLICATION " + pub);
+        try {
+            assertEquals(ReconcileOutcome.RECONCILED, reconciler(script).reconcile().outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(script).reconcile().outcome());
+        } finally {
+            PgTestDatabase.execute(scratch, "DROP PUBLICATION " + pub);
+        }
+    }
+
+    @Test
     @DisplayName("an unlogged sequence keeps its persistence and drifts in place")
     void unloggedSequenceConverges() throws Exception {
+        assumeTrue(PgTestDatabase.serverMajor(scratch) >= 15,
+                "unlogged sequences need PostgreSQL 15");
         assertEquals(ReconcileOutcome.RECONCILED,
                 reconciler("CREATE UNLOGGED SEQUENCE s").reconcile().outcome());
         assertEquals(ReconcileOutcome.UP_TO_DATE,
@@ -878,8 +899,8 @@ class PostgreSqlConformanceTest extends DialectConformanceTest {
     @Test
     @DisplayName("column storage and compression parameters converge and drift back")
     void columnStorageParametersConverge() throws Exception {
-        final var declared = "CREATE TABLE t (id int, body text"
-                + " STORAGE EXTERNAL COMPRESSION pglz)";
+        final var declared = "CREATE TABLE t (id int, body text COMPRESSION pglz);"
+                + " ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL";
         assertEquals(ReconcileOutcome.RECONCILED,
                 reconciler(declared).reconcile().outcome());
         assertEquals(ReconcileOutcome.UP_TO_DATE,

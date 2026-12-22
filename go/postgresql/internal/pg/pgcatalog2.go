@@ -1672,7 +1672,19 @@ func (d *catalogData) foreignTableDumpStatements(id model.ObjectId, table *objDa
 	if options := table.attrs[AttrFtOptions]; options != "" {
 		b.WriteString(" OPTIONS (" + options + ")")
 	}
-	return []string{b.String()}, nil
+	return append([]string{b.String()}, storageDumpStatements(columns)...), nil
+}
+
+// storageDumpStatements lists the SET STORAGE of each column that deviates
+// from its type's default.
+func storageDumpStatements(columns []*objData) []string {
+	var out []string
+	for _, c := range columns {
+		if sql, ok := c.attrs[AttrStorageSQL]; ok {
+			out = append(out, sql)
+		}
+	}
+	return out
 }
 
 func attnumStr(o *objData) int {
@@ -1743,10 +1755,14 @@ func (d *catalogData) tableDumpStatements(id model.ObjectId, table *objData) ([]
 		b.WriteString("    " + c.attrs[AttrColumnSQL])
 	}
 	b.WriteString("\n)")
+	if partkey, ok := table.attrs[AttrPartkey]; ok {
+		b.WriteString(" PARTITION BY " + partkey)
+	}
 	if options := table.attrs[AttrTableOptions]; options != "" {
 		b.WriteString(" WITH (" + options + ")")
 	}
 	statements = append(statements, b.String())
+	statements = append(statements, storageDumpStatements(columns)...)
 	var replident string
 	switch table.attrs[AttrReplident] {
 	case "f":

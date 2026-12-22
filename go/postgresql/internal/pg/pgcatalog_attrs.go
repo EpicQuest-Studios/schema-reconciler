@@ -10,6 +10,9 @@ const (
 	AttrOwnedSQL   = "ownedSql"
 	AttrOptionsSQL = "optionsSql"
 	AttrColumnSQL  = "columnSql"
+	// AttrStorageSQL is the SET STORAGE of a column whose storage is not its
+	// type's default.
+	AttrStorageSQL = "storageSql"
 	AttrAttnum     = "attnum"
 	AttrNotnull    = "notnull"
 	AttrDefault    = "default"

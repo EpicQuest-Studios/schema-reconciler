@@ -58,6 +58,26 @@ const pool = new Pool();
 
 const dbUp = await available();
 
+async function extensionDdl(): Promise<string | undefined> {
+    // pick an extension available on this server but not yet installed —
+    // CREATE EXTENSION ... IF NOT EXISTS no-ops on an installed one
+    const c = await scratch.connect();
+    try {
+        const rows = await c.query<{ name: string }>(
+                "SELECT a.name FROM pg_available_extensions a"
+                + " WHERE a.name IN ('btree_gist', 'citext', 'hstore',"
+                + " 'pg_trgm', 'unaccent', 'uuid-ossp')"
+                + " AND NOT EXISTS (SELECT 1 FROM pg_extension e"
+                + " WHERE e.extname = a.name) ORDER BY a.name LIMIT 1");
+        return rows.length === 0 ? undefined
+                : "CREATE EXTENSION IF NOT EXISTS "
+                + dialect.quoteIdentifier(rows[0]!.name)
+                + " WITH SCHEMA ${namespace}";
+    } finally {
+        await c.close();
+    }
+}
+
 dialectConformanceSuite({
     dataSource: () => pool,
     scratchDataSource: () => scratch,
@@ -131,25 +151,7 @@ dialectConformanceSuite({
     identityColumnDdl: () => "bigint GENERATED ALWAYS AS IDENTITY",
     serialColumnDdl: () => "bigserial",
 
-    async extensionDdl() {
-        // pick an extension available on this server but not yet installed —
-        // CREATE EXTENSION ... IF NOT EXISTS no-ops on an installed one
-        const c = await scratch.connect();
-        try {
-            const rows = await c.query<{ name: string }>(
-                    "SELECT a.name FROM pg_available_extensions a"
-                    + " WHERE a.name IN ('btree_gist', 'citext', 'hstore',"
-                    + " 'pg_trgm', 'unaccent', 'uuid-ossp')"
-                    + " AND NOT EXISTS (SELECT 1 FROM pg_extension e"
-                    + " WHERE e.extname = a.name) ORDER BY a.name LIMIT 1");
-            return rows.length === 0 ? undefined
-                    : "CREATE EXTENSION IF NOT EXISTS "
-                    + dialect.quoteIdentifier(rows[0]!.name)
-                    + " WITH SCHEMA ${namespace}";
-        } finally {
-            await c.close();
-        }
-    },
+    extensionDdl,
 
     async foreignServerDdl() {
         // no built-in FDW: postgres_fdw must be installable — superuser only
@@ -171,6 +173,11 @@ dialectConformanceSuite({
     foreignServerTeardownDdl: () => "DROP SERVER IF EXISTS tck_srv CASCADE",
 
     async publicationDdl() {
+        // C-56 changes a row filter, which PostgreSQL 14 does not have; the
+        // binding alone is tested on every version below
+        if (await serverMajor(scratch) < 15) {
+            return undefined;
+        }
         const c = await scratch.connect();
         try {
             const rows = await c.query<{ ok: boolean }>(
@@ -225,20 +232,7 @@ describe("PostgreSqlConformanceTest extras", {
 }, () => {
     it("a scratch-created extension leaves no pg_extension row behind",
             async (t) => {
-        const c = await scratch.connect();
-        let ddl: string | undefined;
-        try {
-            const rows = await c.query<{ name: string }>(
-                    "SELECT a.name FROM pg_available_extensions a"
-                    + " WHERE a.name NOT IN (SELECT extname FROM pg_extension)"
-                    + " ORDER BY a.name LIMIT 1");
-            ddl = rows.length === 0 ? undefined
-                    : "CREATE EXTENSION IF NOT EXISTS "
-                    + dialect.quoteIdentifier(rows[0]!.name)
-                    + " WITH SCHEMA ${namespace}";
-        } finally {
-            await c.close();
-        }
+        const ddl = await extensionDdl();
         if (ddl === undefined) {
             t.skip("no free extension on this server");
             return;
@@ -797,8 +791,27 @@ describe("PostgreSqlConformanceTest PostgreSQL extras", {
                 ReconcileOutcome.UP_TO_DATE);
     });
 
+    it("a publication binding converges on every version", async () => {
+        const pub = "pub_" + ns;
+        const script = "CREATE TABLE t (a int); ALTER PUBLICATION "
+                + dialect.quoteIdentifier(pub) + " ADD TABLE t";
+        await execute(scratch, "CREATE PUBLICATION " + dialect.quoteIdentifier(pub));
+        try {
+            assert.equal((await reconciler(script).reconcile()).outcome,
+                    ReconcileOutcome.RECONCILED);
+            assert.equal((await reconciler(script).reconcile()).outcome,
+                    ReconcileOutcome.UP_TO_DATE);
+        } finally {
+            await execute(scratch, "DROP PUBLICATION " + dialect.quoteIdentifier(pub));
+        }
+    });
+
     it("an unlogged sequence keeps its persistence and drifts in place",
-            async () => {
+            async (t) => {
+        if (await serverMajor(scratch) < 15) {
+            t.skip("unlogged sequences need PostgreSQL 15");
+            return;
+        }
         assert.equal((await reconciler("CREATE UNLOGGED SEQUENCE s").reconcile())
                 .outcome, ReconcileOutcome.RECONCILED);
         assert.equal((await reconciler("CREATE UNLOGGED SEQUENCE s").reconcile())
@@ -824,8 +837,8 @@ describe("PostgreSqlConformanceTest PostgreSQL extras", {
 
     it("column storage and compression parameters converge and drift back",
             async () => {
-        const declared = "CREATE TABLE t (id int, body text"
-                + " STORAGE EXTERNAL COMPRESSION pglz)";
+        const declared = "CREATE TABLE t (id int, body text COMPRESSION pglz);"
+                + " ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL";
         assert.equal((await reconciler(declared).reconcile()).outcome,
                 ReconcileOutcome.RECONCILED);
         assert.equal((await reconciler(declared).reconcile()).outcome,

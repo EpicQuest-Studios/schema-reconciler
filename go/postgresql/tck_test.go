@@ -172,6 +172,11 @@ func TestDialectConformance(t *testing.T) {
 		},
 
 		PublicationDdl: func(ctx context.Context) (string, bool, error) {
+			// C-56 changes a row filter, which PostgreSQL 14 does not have; the
+			// binding alone is tested on every version in changes_e2e_test.go
+			if major, err := serverMajor(ctx); err != nil || major < 15 {
+				return "", false, err
+			}
 			c, err := scratchPool.Conn(ctx)
 			if err != nil {
 				return "", false, err

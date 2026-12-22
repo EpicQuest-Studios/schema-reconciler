@@ -1487,4 +1487,21 @@ describe("FeatureE2ETest", {
             await connection.close();
         }
     }));
+
+    it("a dump keeps column storage and partitioning", () => inNamespace(async ns => {
+        const script = "CREATE TABLE t (id int, body text COMPRESSION pglz);"
+                + " ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL;"
+                + " CREATE TABLE p (id int, d int) PARTITION BY RANGE (id);"
+                + " CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)";
+        await converges(ns, script);
+        const dump = await reconciler(ns, script).build().dump();
+        await inNamespace(async copy => {
+            await converges(copy, dump);
+            assert.deepEqual((await rows(copy, "SELECT attstorage AS storage FROM pg_attribute"
+                    + " WHERE attrelid = '$ns.t'::regclass AND attname = 'body'"))
+                    .map(r => r.storage), ["e"]);
+            assert.deepEqual((await rows(copy, "SELECT relkind AS kind FROM pg_class"
+                    + " WHERE oid = '$ns.p'::regclass")).map(r => r.kind), ["p"]);
+        });
+    }));
 });

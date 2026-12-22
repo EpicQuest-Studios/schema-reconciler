@@ -170,7 +170,7 @@ function createTableStatements(table: ObjectId, desired: SchemaSnapshot,
     if (options !== "") {
         create += " WITH (" + options + ")";
     }
-    statements.push(bind(create, ns));
+    statements.push(bind(create, ns), ...storageStatements(columns, ns));
     // 'i' (USING INDEX) is applied after the index exists, see PgCatalog POST_SQL
     const replident = tableAttrs.get(PgCatalog.REPLIDENT) === "f" ? "FULL"
             : tableAttrs.get(PgCatalog.REPLIDENT) === "n" ? "NOTHING" : null;
@@ -218,7 +218,15 @@ function createForeignTableStatements(table: ObjectId,
     if (options !== "") {
         create += " OPTIONS (" + options + ")";
     }
-    return [bind(create, ns)];
+    return [bind(create, ns), ...storageStatements(columns, ns)];
+}
+
+/** `SET STORAGE` for each column that deviates from its type's default. */
+function storageStatements(columns: SchemaObject[], ns: string): string[] {
+    return columns.flatMap(c => {
+        const sql = c.attributes.get(PgCatalog.STORAGE_SQL);
+        return sql === undefined ? [] : [bind(sql, ns)];
+    });
 }
 
 /**
@@ -255,7 +263,7 @@ function missingColumn(id: ObjectId, want: SchemaObject,
             + PgIdentifiers.quote(routed ?? parent)
             + " ADD COLUMN IF NOT EXISTS "
             + want.attributes.get(PgCatalog.COLUMN_SQL);
-    const statements = [bind(alter, ns)];
+    const statements = [bind(alter, ns), ...storageStatements([want], ns)];
     // a sequence the column owns has to exist before it and be tied to it after
     for (const seq of ownedSequences(id, desired)) {
         statements.unshift(bindObj(seq, PgCatalog.CREATE_SQL, ns));

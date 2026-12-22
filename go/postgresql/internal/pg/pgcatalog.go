@@ -837,9 +837,14 @@ func (d *catalogData) loadColumns(ctx context.Context, conn spi.Conn) error {
 			return err
 		}
 		sql := qName + " " + typ
-		// storage/compression precede COLLATE in the column-def
-		// grammar; emitted only when they deviate from the
-		// type default (like a custom collation)
+		attrs := map[string]string{
+			AttrAttnum:  str(r["attnum"]),
+			AttrNotnull: strconv.FormatBool(notnull),
+		}
+		// storage and compression are emitted only when they deviate
+		// from the type default (like a custom collation). STORAGE in
+		// a column definition needs PostgreSQL 16, so it is set apart;
+		// compression precedes COLLATE in the column-def grammar
 		typstorage, _ := strOrNull(r["typstorage"])
 		if storage != typstorage {
 			word := "EXTENDED"
@@ -851,7 +856,12 @@ func (d *catalogData) loadColumns(ctx context.Context, conn spi.Conn) error {
 			case "p":
 				word = "PLAIN"
 			}
-			sql += " STORAGE " + word
+			ref, err := d.tableRef(parent)
+			if err != nil {
+				return err
+			}
+			attrs[AttrStorageSQL] = "ALTER TABLE " + ref + " ALTER COLUMN " + qName +
+				" SET STORAGE " + word
 		}
 		if len(compression) > 0 {
 			method := ""
@@ -870,10 +880,6 @@ func (d *catalogData) loadColumns(ctx context.Context, conn spi.Conn) error {
 		if customCollation && hasCollation {
 			canonical += ";collation=" + collation
 			sql += " COLLATE " + collation
-		}
-		attrs := map[string]string{
-			AttrAttnum:  str(r["attnum"]),
-			AttrNotnull: strconv.FormatBool(notnull),
 		}
 		if len(generated) > 0 {
 			canonical += ";generated=" + generated + ":" + defexpr

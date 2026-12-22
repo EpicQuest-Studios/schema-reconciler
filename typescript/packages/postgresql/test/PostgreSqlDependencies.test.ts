@@ -185,6 +185,28 @@ CREATE TABLE \${namespace}.b (a_tenant int NOT NULL, a_id int NOT NULL,
         }
     });
 
+    it("an external generated column on a recreated routine fails planning"
+            + " (5.8.3)", async () => {
+        const ns = await namespace();
+        const table = "ext_t_" + RUN_ID + "_" + (++sequence).toString(16);
+        try {
+            await execute(ds, "CREATE FUNCTION " + dialect.quoteIdentifier(ns)
+                    + ".f(int) RETURNS int LANGUAGE sql IMMUTABLE"
+                    + " AS $$SELECT $1$$");
+            await execute(ds, "CREATE TABLE public." + table
+                    + " (x int, g int GENERATED ALWAYS AS ("
+                    + dialect.quoteIdentifier(ns) + ".f(x)) STORED)");
+            // PostgreSQL 14 would drop the column with the function
+            const e = await rejects(reconciler(ns,
+                    `CREATE FUNCTION \${namespace}.f(int) RETURNS bigint
+    LANGUAGE sql IMMUTABLE AS $$SELECT 1::bigint$$;`).plan(), PlanningException);
+            assert.ok(e.message.includes("public." + table + ".g"), e.message);
+        } finally {
+            await execute(ds, "DROP TABLE IF EXISTS public." + table);
+            await drop(ns);
+        }
+    });
+
     it("an external trigger dependent on a recreated routine fails planning"
             + " (5.8.3)", async () => {
         const ns = await namespace();

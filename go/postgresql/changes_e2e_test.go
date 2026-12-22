@@ -576,3 +576,73 @@ func TestSnapshotDoesNotDependOnTheSessionsSettings(t *testing.T) {
 		t.Errorf("settings after the read = %s", after)
 	}
 }
+
+// PostgreSQL 14 would drop the other schema's column with the function (5.8.3).
+func TestExternalGeneratedColumnBlocksRoutineRecreate(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1'")
+	other := newChangeRun(t)
+	ns := quoteID(t, postgresql.Dialect{}, r.ns)
+	other.setup("CREATE TABLE t (x int, g int GENERATED ALWAYS AS (" + ns + ".f(x)) STORED)")
+	_, err := r.reconcile(r.builder("CREATE FUNCTION f(int) RETURNS bigint IMMUTABLE"+
+		" LANGUAGE sql AS 'SELECT 1::bigint'", approveAll()))
+	var planning *core.PlanningError
+	if !errors.As(err, &planning) || !strings.Contains(err.Error(), other.ns+".t.g") {
+		t.Fatalf("err = %v, want a PlanningError naming %s.t.g", err, other.ns)
+	}
+	other.wantValue("2", "SELECT count(*)::text FROM pg_attribute WHERE attrelid = '$ns.t'::regclass"+
+		" AND attnum > 0 AND NOT attisdropped")
+}
+
+func TestPublicationBindingConvergesOnEveryVersion(t *testing.T) {
+	r := newChangeRun(t)
+	pub := quoteID(t, postgresql.Dialect{}, "pub_"+r.ns)
+	if err := execute(context.Background(), "CREATE PUBLICATION "+pub); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := execute(context.Background(), "DROP PUBLICATION "+pub); err != nil {
+			t.Error(err)
+		}
+	}()
+	r.converges("CREATE TABLE t (a int); ALTER PUBLICATION "+pub+" ADD TABLE t", core.DefaultPolicy())
+}
+
+// A dump has to load on the version it came from: PostgreSQL 14 and 15 have no
+// STORAGE in CREATE TABLE.
+func TestDumpKeepsColumnStorage(t *testing.T) {
+	r := newChangeRun(t)
+	script := "CREATE TABLE t (id int, body text COMPRESSION pglz);" +
+		" ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL"
+	r.converges(script, core.DefaultPolicy())
+	built, err := r.builder(script, core.DefaultPolicy()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump, err := built.Dump(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := newChangeRun(t)
+	copied.converges(dump, core.DefaultPolicy())
+	copied.wantValue("e", "SELECT attstorage::text FROM pg_attribute"+
+		" WHERE attrelid = '$ns.t'::regclass AND attname = 'body'")
+}
+
+func TestDumpKeepsPartitioning(t *testing.T) {
+	r := newChangeRun(t)
+	script := "CREATE TABLE p (id int, d int) PARTITION BY RANGE (id);" +
+		" CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)"
+	r.converges(script, core.DefaultPolicy())
+	built, err := r.builder(script, core.DefaultPolicy()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump, err := built.Dump(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := newChangeRun(t)
+	copied.converges(dump, core.DefaultPolicy())
+	copied.wantValue("p", "SELECT relkind::text FROM pg_class WHERE oid = '$ns.p'::regclass")
+}

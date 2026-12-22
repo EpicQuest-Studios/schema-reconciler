@@ -249,6 +249,7 @@ func createTableStatements(table model.ObjectId, desired model.SchemaSnapshot,
 		b.WriteString(" WITH (" + options + ")")
 	}
 	statements = append(statements, bind(b.String(), qns))
+	statements = append(statements, storageStatements(columns, qns)...)
 	// 'i' (USING INDEX) is applied after the index exists, see POST_SQL
 	var replident string
 	switch tableAttrs[AttrReplident] {
@@ -313,7 +314,19 @@ func createForeignTableStatements(table model.ObjectId,
 	if options := attrs[AttrFtOptions]; options != "" {
 		b.WriteString(" OPTIONS (" + options + ")")
 	}
-	return []string{bind(b.String(), qns)}, nil
+	return append([]string{bind(b.String(), qns)}, storageStatements(columns, qns)...), nil
+}
+
+// storageStatements renders SET STORAGE for each column that deviates from
+// its type's default.
+func storageStatements(columns []model.SchemaObject, qns string) []string {
+	var out []string
+	for _, c := range columns {
+		if sql, ok := c.Attributes[AttrStorageSQL]; ok {
+			out = append(out, bind(sql, qns))
+		}
+	}
+	return out
 }
 
 func attnum(o model.SchemaObject) int {
@@ -376,7 +389,9 @@ func missingColumn(id model.ObjectId, want model.SchemaObject,
 		before = append(before, create)
 		after = append(after, bind(seq.Attributes[AttrOwnedSQL], qns))
 	}
-	statements := append(append(before, bind(alter, qns)), after...)
+	statements := append(before, bind(alter, qns))
+	statements = append(statements, storageStatements([]model.SchemaObject{want}, qns)...)
+	statements = append(statements, after...)
 	add := func(safety model.ChangeSafety, reason string, hazard model.ChangeHazard) []model.PlannedChange {
 		return []model.PlannedChange{pc(0, id, model.ChangeCreate, safety, statements,
 			defOf(want), reason, false, hazard)}

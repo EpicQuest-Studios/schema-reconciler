@@ -381,3 +381,25 @@ CREATE TABLE t (id int);
 CREATE FUNCTION g() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT max(id) FROM t; SELECT 1; END;
 CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (CASE WHEN true THEN 1 END); END;
 CREATE VIEW v AS SELECT id FROM t;
+
+-- case: a pruned routine and the generated column that calls it
+-- actual
+CREATE FUNCTION f(int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT $1';
+CREATE TABLE t (id int, a int, g int GENERATED ALWAYS AS (f(a)) STORED);
+-- desired
+CREATE TABLE t (id int, a int);
+
+-- case: a table created with a column storage
+-- actual
+CREATE TABLE u (id int);
+-- desired
+CREATE TABLE u (id int);
+CREATE TABLE t (id int, body text COMPRESSION pglz NOT NULL);
+ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL;
+
+-- case: a column added with a storage
+-- actual
+CREATE TABLE t (id int);
+-- desired
+CREATE TABLE t (id int, body text);
+ALTER TABLE t ALTER COLUMN body SET STORAGE MAIN;

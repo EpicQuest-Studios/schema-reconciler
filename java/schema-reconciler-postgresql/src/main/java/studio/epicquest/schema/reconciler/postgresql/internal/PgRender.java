@@ -184,6 +184,7 @@ public final class PgRender {
             create.append(" WITH (").append(options).append(')');
         }
         statements.add(bind(create.toString(), ns));
+        statements.addAll(storageStatements(columns, ns));
         // 'i' (USING INDEX) is applied after the index exists, see PgCatalog POST_SQL
         final var replident = switch (tableAttrs.getOrDefault(PgCatalog.REPLIDENT, "d")) {
             case "f" -> "FULL";
@@ -235,7 +236,19 @@ public final class PgRender {
         if (!options.isEmpty()) {
             create.append(" OPTIONS (").append(options).append(')');
         }
-        return List.of(bind(create.toString(), ns));
+        final var statements = new ArrayList<String>();
+        statements.add(bind(create.toString(), ns));
+        statements.addAll(storageStatements(columns, ns));
+        return statements;
+    }
+
+    /** {@code SET STORAGE} for each column that deviates from its type's default. */
+    private static List<String> storageStatements(List<SchemaObject> columns, String ns) {
+        return columns.stream()
+                .map(c -> c.attributes().get(PgCatalog.STORAGE_SQL))
+                .filter(Objects::nonNull)
+                .map(sql -> bind(sql, ns))
+                .toList();
     }
 
     /**
@@ -281,6 +294,7 @@ public final class PgRender {
         final var statements = new ArrayList<String>();
         owned.forEach(seq -> statements.add(bind(seq, PgCatalog.CREATE_SQL, ns)));
         statements.add(bind(alter, ns));
+        statements.addAll(storageStatements(List.of(want), ns));
         owned.forEach(seq -> statements.add(bind(seq, PgCatalog.OWNED_SQL, ns)));
         final var defexpr = want.attributes().get(PgCatalog.DEFAULT);
         var safety = ChangeSafety.ADDITIVE;

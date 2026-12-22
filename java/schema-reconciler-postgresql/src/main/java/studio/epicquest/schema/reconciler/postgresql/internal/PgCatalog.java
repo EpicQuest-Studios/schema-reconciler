@@ -45,6 +45,8 @@ public final class PgCatalog {
     public static final String OWNED_SQL = "ownedSql";
     public static final String OPTIONS_SQL = "optionsSql";
     public static final String COLUMN_SQL = "columnSql";
+    /** {@code SET STORAGE} for a column whose storage is not its type's default. */
+    public static final String STORAGE_SQL = "storageSql";
     public static final String ATTNUM = "attnum";
     public static final String NOTNULL = "notnull";
     public static final String DEFAULT = "default";
@@ -496,16 +498,20 @@ public final class PgCatalog {
                                 .append(";notnull=").append(notnull);
                         final var sql = new StringBuilder()
                                 .append(PgIdentifiers.quote(name)).append(' ').append(type);
-                        // storage/compression precede COLLATE in the column-def
-                        // grammar; emitted only when they deviate from the
-                        // type default (like a custom collation)
+                        final var attrs = new LinkedHashMap<String, String>();
+                        // storage and compression are emitted only when they deviate
+                        // from the type default (like a custom collation). STORAGE in
+                        // a column definition needs PostgreSQL 16, so it is set apart;
+                        // compression precedes COLLATE in the column-def grammar
                         if (!storage.equals(rs.getString("typstorage"))) {
-                            sql.append(" STORAGE ").append(switch (storage) {
-                                case "e" -> "EXTERNAL";
-                                case "m" -> "MAIN";
-                                case "p" -> "PLAIN";
-                                default -> "EXTENDED";
-                            });
+                            attrs.put(STORAGE_SQL, "ALTER TABLE " + tableRef(parent)
+                                    + " ALTER COLUMN " + PgIdentifiers.quote(name)
+                                    + " SET STORAGE " + switch (storage) {
+                                        case "e" -> "EXTERNAL";
+                                        case "m" -> "MAIN";
+                                        case "p" -> "PLAIN";
+                                        default -> "EXTENDED";
+                                    });
                         }
                         if (!compression.isEmpty()) {
                             final var method = switch (compression) {
@@ -522,7 +528,6 @@ public final class PgCatalog {
                             canonical.append(";collation=").append(collation);
                             sql.append(" COLLATE ").append(collation);
                         }
-                        final var attrs = new LinkedHashMap<String, String>();
                         attrs.put(ATTNUM, rs.getString("attnum"));
                         attrs.put(NOTNULL, Boolean.toString(notnull));
                         if (!generated.isEmpty()) {
@@ -3034,7 +3039,10 @@ public final class PgCatalog {
             if (!options.isEmpty()) {
                 create.append(" OPTIONS (").append(options).append(')');
             }
-            return List.of(create.toString());
+            final var statements = new ArrayList<String>();
+            statements.add(create.toString());
+            columns.forEach(c -> statements.addAll(fragments(c.getValue(), STORAGE_SQL)));
+            return statements;
         }
 
         /**
@@ -3121,11 +3129,16 @@ public final class PgCatalog {
                             .map(c -> "    " + c.getValue().attrs.get(COLUMN_SQL))
                             .collect(Collectors.joining(",\n")))
                     .append("\n)");
+            final var partkey = table.attrs.get(PARTKEY);
+            if (partkey != null) {
+                create.append(" PARTITION BY ").append(partkey);
+            }
             final var options = table.attrs.getOrDefault(TABLE_OPTIONS, "");
             if (!options.isEmpty()) {
                 create.append(" WITH (").append(options).append(')');
             }
             statements.add(create.toString());
+            columns.forEach(c -> statements.addAll(fragments(c.getValue(), STORAGE_SQL)));
             final var replident = switch (table.attrs.getOrDefault(REPLIDENT, "d")) {
                 case "f" -> "FULL";
                 case "n" -> "NOTHING";

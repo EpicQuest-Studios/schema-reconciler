@@ -53,6 +53,7 @@ Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) 
 - Java: `mvn -f java/pom.xml -DskipTests deploy -DaltDeploymentRepository=pages::default::file:///<gh-pages>/maven`
 - TypeScript: `cd typescript && npm run build && node scripts/publish-pages.ts --pages <gh-pages>`; the script publishes core, PostgreSQL, SQLite and TCK packages. Pass `--override` (alias `--force`) only when intentionally replacing an already-published version in place.
 - Go: `cd go && scripts/publish-pages.sh --pages <gh-pages> --version v<x.y.z>` from a clean checkout of the release commit; after pushing `gh-pages`, push the tag `go/v<x.y.z>` on that commit next to `v<x.y.z>`. `go get` needs the prefixed tag, and its contents must match the published zip.
+- Java, TypeScript and Go are always released together: the same version, built from the same commit, even when a change touches only one of them. The tags `v<x.y.z>` and `go/v<x.y.z>` both point to that commit.
 - Versioning: the SPEC.md version sets the implementation version — `0.9.x` patch bumps for small spec changes, bump minor (`0.10.0`) for bigger spec changes (new API surface, newly modeled catalog state, new features).
 
 ## Key Invariants

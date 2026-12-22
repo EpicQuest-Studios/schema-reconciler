@@ -452,4 +452,20 @@ class ChangesE2ETest {
                     + " SET LOCAL extra_float_digits = -15; SET LOCAL quote_all_identifiers = on"));
         }
     }
+
+    @Test
+    void aDumpKeepsColumnStorageAndPartitioning() throws Exception {
+        final var script = "CREATE TABLE t (id int, body text COMPRESSION pglz);"
+                + " ALTER TABLE t ALTER COLUMN body SET STORAGE EXTERNAL;"
+                + " CREATE TABLE p (id int, d int) PARTITION BY RANGE (id);"
+                + " CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)";
+        converges(script, DEFAULTS);
+        final var dump = reconciler(script, DEFAULTS).build().dump();
+        dropNamespace();
+        createNamespace();
+        converges(dump, DEFAULTS);
+        assertEquals("e", value("SELECT attstorage FROM pg_attribute"
+                + " WHERE attrelid = '$ns.t'::regclass AND attname = 'body'"));
+        assertEquals("p", value("SELECT relkind FROM pg_class WHERE oid = '$ns.p'::regclass"));
+    }
 }

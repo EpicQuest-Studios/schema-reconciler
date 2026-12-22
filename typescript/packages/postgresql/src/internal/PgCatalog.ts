@@ -23,6 +23,8 @@ export const POST_SQL = "postSql";
 export const OWNED_SQL = "ownedSql";
 export const OPTIONS_SQL = "optionsSql";
 export const COLUMN_SQL = "columnSql";
+/** `SET STORAGE` for a column whose storage is not its type's default. */
+export const STORAGE_SQL = "storageSql";
 export const ATTNUM = "attnum";
 export const NOTNULL = "notnull";
 export const DEFAULT = "default";
@@ -720,13 +722,17 @@ class Data {
 
             let canonical = "type=" + type + ";notnull=" + notnull;
             let sql = PgIdentifiers.quote(name) + " " + type;
-            // storage/compression precede COLLATE in the column-def
-            // grammar; emitted only when they deviate from the
-            // type default (like a custom collation)
+            const attrs = new Map<string, string>();
+            // storage and compression are emitted only when they deviate
+            // from the type default (like a custom collation). STORAGE in
+            // a column definition needs PostgreSQL 16, so it is set apart;
+            // compression precedes COLLATE in the column-def grammar
             if (storage !== strOrNull(row.typstorage)) {
-                sql += " STORAGE " + (storage === "e" ? "EXTERNAL"
+                attrs.set(STORAGE_SQL, "ALTER TABLE " + this.tableRef(parent)
+                        + " ALTER COLUMN " + PgIdentifiers.quote(name)
+                        + " SET STORAGE " + (storage === "e" ? "EXTERNAL"
                         : storage === "m" ? "MAIN"
-                        : storage === "p" ? "PLAIN" : "EXTENDED");
+                        : storage === "p" ? "PLAIN" : "EXTENDED"));
             }
             if (compression.length > 0) {
                 const method = compression === "p" ? "pglz"
@@ -740,7 +746,6 @@ class Data {
                 canonical += ";collation=" + collation;
                 sql += " COLLATE " + collation;
             }
-            const attrs = new Map<string, string>();
             attrs.set(ATTNUM, str(row.attnum));
             attrs.set(NOTNULL, String(notnull));
             if (generated.length > 0) {
@@ -2842,7 +2847,7 @@ class Data {
         if (options !== "") {
             create += " OPTIONS (" + options + ")";
         }
-        return [create];
+        return [create, ...columns.flatMap(c => fragments(c[1], STORAGE_SQL))];
     }
 
     /** A sequence folded into its owner table's create fragment (A.5). */
@@ -2889,11 +2894,16 @@ class Data {
                 + columns.map(c => "    " + c.attrs.get(COLUMN_SQL))
                         .join(",\n")
                 + "\n)";
+        const partkey = table.attrs.get(PARTKEY);
+        if (partkey !== undefined) {
+            create += " PARTITION BY " + partkey;
+        }
         const options = table.attrs.get(TABLE_OPTIONS) ?? "";
         if (options !== "") {
             create += " WITH (" + options + ")";
         }
-        statements.push(create);
+        statements.push(create,
+                ...columns.flatMap(c => fragments(c, STORAGE_SQL)));
         const replident = table.attrs.get(REPLIDENT) === "f" ? "FULL"
                 : table.attrs.get(REPLIDENT) === "n" ? "NOTHING" : null;
         if (replident !== null) {

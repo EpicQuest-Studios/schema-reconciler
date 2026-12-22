@@ -46,15 +46,24 @@ JOIN pg_namespace pn ON pn.oid = p.pronamespace AND pn.nspname = ?
 WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_proc'::regclass
 
 -- name: dep_attrdef
-SELECT ad.adrelid AS tbl, a.attname AS col, d.refobjid AS dep
-FROM pg_depend d
-JOIN pg_attrdef ad ON ad.oid = d.objid
-JOIN pg_class tc ON tc.oid = ad.adrelid
+-- PostgreSQL 14 records what a generated column uses on the column itself and
+-- as an automatic dependency: dropping the used object drops the column.
+-- Later versions record it on the column's pg_attrdef row, like a default
+SELECT d.adrelid AS tbl, a.attname AS col, d.refobjid AS dep
+FROM (SELECT ad.adrelid, ad.adnum, d.refclassid, d.refobjid
+      FROM pg_depend d JOIN pg_attrdef ad ON ad.oid = d.objid
+      WHERE d.classid = 'pg_attrdef'::regclass AND d.deptype = 'n'
+      UNION ALL
+      SELECT d.objid, d.objsubid, d.refclassid, d.refobjid
+      FROM pg_depend d JOIN pg_attribute g ON g.attrelid = d.objid
+          AND g.attnum = d.objsubid AND g.attgenerated <> ''
+      WHERE d.classid = 'pg_class'::regclass AND d.objsubid > 0
+        AND d.deptype = 'a') d
+JOIN pg_class tc ON tc.oid = d.adrelid
 JOIN pg_namespace tn ON tn.oid = tc.relnamespace AND tn.nspname = ?
-JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
     AND NOT a.attisdropped
-WHERE d.classid = 'pg_attrdef'::regclass AND d.deptype = 'n'
-  AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass,
+WHERE d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass,
                        'pg_type'::regclass,
                        'pg_ts_config'::regclass,'pg_ts_dict'::regclass,
                        'pg_ts_parser'::regclass,'pg_ts_template'::regclass,
@@ -124,9 +133,11 @@ WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'n'
 
 -- name: dep_column
 -- what uses one column of a table. A sequence owned by the column is left
--- out: the column's default already depends on the sequence
-SELECT d.classid::regclass::text AS cls, d.objid, d.refobjid AS tbl,
-       a.attname AS col, r.ev_class AS viewer, g.attname AS gencol
+-- out: the column's default already depends on the sequence. A generated
+-- column is reported as pg_attrdef on PostgreSQL 14 too (see dep_attrdef)
+SELECT CASE WHEN d.classid = 'pg_class'::regclass AND g.attgenerated <> ''
+            THEN 'pg_attrdef' ELSE d.classid::regclass::text END AS cls,
+       d.objid, d.refobjid AS tbl, a.attname AS col, r.ev_class AS viewer, g.attname AS gencol
 FROM pg_depend d
 JOIN pg_class rc ON rc.oid = d.refobjid
 JOIN pg_namespace rn ON rn.oid = rc.relnamespace AND rn.nspname = ?
@@ -136,7 +147,9 @@ LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass
     AND r.oid = d.objid AND r.rulename = '_RETURN'
 LEFT JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass
     AND ad.oid = d.objid
-LEFT JOIN pg_attribute g ON g.attrelid = ad.adrelid AND g.attnum = ad.adnum
+LEFT JOIN pg_attribute g ON g.attrelid = COALESCE(ad.adrelid,
+        CASE WHEN d.classid = 'pg_class'::regclass THEN d.objid END)
+    AND g.attnum = COALESCE(ad.adnum, d.objsubid)
 WHERE d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0
   AND d.classid IN ('pg_class'::regclass, 'pg_constraint'::regclass,
                     'pg_statistic_ext'::regclass, 'pg_trigger'::regclass,
@@ -228,14 +241,20 @@ WHERE d.classid = 'pg_trigger'::regclass
   AND d.refclassid = 'pg_proc'::regclass AND rn.nspname <> ?
 UNION
 SELECT DISTINCT d.refobjid, rn.nspname, rc.relname || '.' || a.attname
-FROM pg_depend d
-JOIN pg_attrdef ad ON ad.oid = d.objid
-JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+FROM (SELECT ad.adrelid, ad.adnum, d.refclassid, d.refobjid
+      FROM pg_depend d JOIN pg_attrdef ad ON ad.oid = d.objid
+      WHERE d.classid = 'pg_attrdef'::regclass AND d.deptype = 'n'
+      UNION ALL
+      SELECT d.objid, d.objsubid, d.refclassid, d.refobjid
+      FROM pg_depend d JOIN pg_attribute g ON g.attrelid = d.objid
+          AND g.attnum = d.objsubid AND g.attgenerated <> ''
+      WHERE d.classid = 'pg_class'::regclass AND d.objsubid > 0
+        AND d.deptype = 'a') d
+JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
     AND NOT a.attisdropped
-JOIN pg_class rc ON rc.oid = ad.adrelid
+JOIN pg_class rc ON rc.oid = d.adrelid
 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-WHERE d.classid = 'pg_attrdef'::regclass AND d.deptype = 'n'
-  AND d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass,
+WHERE d.refclassid IN ('pg_class'::regclass, 'pg_proc'::regclass,
                        'pg_type'::regclass)
   AND rn.nspname <> ?
 UNION
@@ -322,14 +341,20 @@ WHERE d.classid = 'pg_rewrite'::regclass
 UNION
 SELECT DISTINCT d.refobjid, rn.nspname,
        rc.relname || '.' || a.attname
-FROM pg_depend d
-JOIN pg_attrdef ad ON ad.oid = d.objid
-JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+FROM (SELECT ad.adrelid, ad.adnum, d.refclassid, d.refobjid
+      FROM pg_depend d JOIN pg_attrdef ad ON ad.oid = d.objid
+      WHERE d.classid = 'pg_attrdef'::regclass AND d.deptype = 'n'
+      UNION ALL
+      SELECT d.objid, d.objsubid, d.refclassid, d.refobjid
+      FROM pg_depend d JOIN pg_attribute g ON g.attrelid = d.objid
+          AND g.attnum = d.objsubid AND g.attgenerated <> ''
+      WHERE d.classid = 'pg_class'::regclass AND d.objsubid > 0
+        AND d.deptype = 'a') d
+JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
     AND NOT a.attisdropped
-JOIN pg_class rc ON rc.oid = ad.adrelid
+JOIN pg_class rc ON rc.oid = d.adrelid
 JOIN pg_namespace rn ON rn.oid = rc.relnamespace AND rn.nspname <> ?
-WHERE d.classid = 'pg_attrdef'::regclass AND d.deptype = 'n'
-  AND d.refclassid IN ('pg_ts_config'::regclass,'pg_ts_dict'::regclass,
+WHERE d.refclassid IN ('pg_ts_config'::regclass,'pg_ts_dict'::regclass,
                        'pg_ts_parser'::regclass,'pg_ts_template'::regclass,
                        'pg_operator'::regclass,'pg_opclass'::regclass,
                        'pg_opfamily'::regclass)

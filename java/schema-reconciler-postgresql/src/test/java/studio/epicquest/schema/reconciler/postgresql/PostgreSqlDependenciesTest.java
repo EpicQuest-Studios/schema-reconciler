@@ -210,6 +210,30 @@ class PostgreSqlDependenciesTest {
     }
 
     @Test
+    @DisplayName("an external generated column on a recreated routine fails planning (5.8.3)")
+    void externalGeneratedColumnOnRecreatedRoutine() throws Exception {
+        final var ns = namespace();
+        final var table = "ext_t_" + Long.toHexString(RUN_ID) + "_" + SEQUENCE.incrementAndGet();
+        try {
+            PgTestDatabase.execute(ds, "CREATE FUNCTION " + dialect.quoteIdentifier(ns)
+                    + ".f(int) RETURNS int LANGUAGE sql IMMUTABLE AS $$SELECT $1$$");
+            PgTestDatabase.execute(ds, "CREATE TABLE public." + table
+                    + " (x int, g int GENERATED ALWAYS AS ("
+                    + dialect.quoteIdentifier(ns) + ".f(x)) STORED)");
+            // PostgreSQL 14 would drop the column with the function
+            final var r = reconciler(ns, """
+                    CREATE FUNCTION ${namespace}.f(int) RETURNS bigint
+                        LANGUAGE sql IMMUTABLE AS $$SELECT 1::bigint$$;
+                    """);
+            final var e = assertThrows(PlanningException.class, r::plan);
+            assertTrue(e.getMessage().contains("public." + table + ".g"), e.getMessage());
+        } finally {
+            PgTestDatabase.execute(ds, "DROP TABLE IF EXISTS public." + table);
+            drop(ns);
+        }
+    }
+
+    @Test
     @DisplayName("an external trigger dependent on a recreated routine fails planning (5.8.3)")
     void externalTriggerOnRecreatedRoutine() throws Exception {
         final var ns = namespace();
