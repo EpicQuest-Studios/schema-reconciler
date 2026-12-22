@@ -66,8 +66,8 @@ version metadata is absent and accepts SQLite 3.37.0 or later.
 
 On SQLite 3.53.0 and later, supported column-nullability changes render
 natively as `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL`, and
-named `CHECK` constraints can be added or dropped with native constraint
-DDL. On older supported engines — and for type, collation, default,
+on SQLite 3.53.1 and later named `CHECK` constraints can be added or
+dropped with native constraint DDL. On older supported engines — and for type, collation, default,
 primary-key, unique, foreign-key and table-option changes — the dialect
 uses the generalized data-copying table rebuild defined by Appendix D. On SQLite 3.54.0 and later, direct column add/drop/rename involving `ROWID`, `_ROWID_` or `OID` is never rendered.
 That rebuild is `DESTRUCTIVE` and remains policy-gated even though it is

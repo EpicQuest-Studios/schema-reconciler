@@ -277,7 +277,7 @@ func (st *state) needsRebuild(table string) bool {
 }
 
 func nativeCheck(o model.SchemaObject) bool {
-	return o.ID.Kind == model.KindCheck && Alter353Runtime() && namedConstraint(o)
+	return o.ID.Kind == model.KindCheck && AlterCheckRuntime() && namedConstraint(o)
 }
 
 // comesWithColumn reports whether ADD COLUMN creates this constraint: it is a

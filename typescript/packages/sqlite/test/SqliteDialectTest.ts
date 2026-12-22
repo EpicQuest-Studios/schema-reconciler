@@ -15,6 +15,15 @@ import { scratchName } from "../src/internal/SqliteIdentifiers.ts";
 import { replaceNamespaceRefs } from "../src/internal/SqliteSql.ts";
 
 const dialect = new SqliteDialect();
+const engine = new DatabaseSync(":memory:");
+const VERSION = (engine.prepare("SELECT sqlite_version() AS v").get() as { v: string }).v;
+engine.close();
+
+function engineAtLeast(...wanted: number[]): boolean {
+    const have = VERSION.split(".").map(Number);
+    const i = wanted.findIndex((n, at) => n !== (have[at] ?? 0));
+    return i < 0 || (have[i] ?? 0) > wanted[i]!;
+}
 const reconciler = (script: string) => SchemaReconciler.builder()
         .dataSource(SqliteDataSource.memory()).namespace("main").dialect(dialect)
         .desiredState(DesiredState.ofScript(script)).build();
@@ -27,6 +36,11 @@ async function thrown<T>(promise: Promise<T>): Promise<Error> {
     }
     throw new Error("expected the operation to fail");
 }
+
+const EXPECTED_VERSION = process.env.RECONCILER_SQLITE_VERSION ?? "";
+test("runs on the SQLite version CI asked for", { skip: EXPECTED_VERSION === "" }, () => {
+    assert.equal(VERSION, EXPECTED_VERSION);
+});
 
 test("script check rejects connection and transaction control", () => {
     assert.throws(() => sqliteScriptCheck("ATTACH ':memory:' AS x", "s"), DesiredStateException);
@@ -49,7 +63,7 @@ test("reconciles a table and index into an in-memory database", async () => {
     assert.equal(report.applied.length, 2);
 });
 
-test("native ALTER COLUMN DROP NOT NULL converges on SQLite 3.53+", async () => {
+test("DROP NOT NULL converges, in place on SQLite 3.53+", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
     const ds = new SqliteDataSource(join(dir, "test.db"));
     const seed = await ds.connect();
@@ -59,9 +73,12 @@ test("native ALTER COLUMN DROP NOT NULL converges on SQLite 3.53+", async () => 
     const report = await SchemaReconciler.builder().dataSource(ds).namespace("main")
             .dialect(dialect).desiredState(DesiredState.ofScript(
                     "CREATE TABLE ${namespace}.users(id integer primary key, name text)"))
+            .policy(engineAtLeast(3, 53) ? ReconcilePolicy.defaults()
+                    : ReconcilePolicy.defaults().withDestructive(Decision.APPLY))
             .build().reconcile();
     assert.equal(report.outcome, "RECONCILED");
-    assert.ok(report.applied.some(c => c.statements.some(s => s.includes("DROP NOT NULL"))));
+    assert.equal(report.applied.some(c => c.statements.some(s => s.includes("DROP NOT NULL"))),
+            engineAtLeast(3, 53));
 });
 
 test("column type drift renders the documented rebuild order", async () => {
@@ -314,7 +331,7 @@ test("long scratch names truncate cleanly at 200 characters", () => {
 });
 
 
-test("SQLite 3.54 rowid-alias column add and drop use a table rebuild", async () => {
+test("rowid-alias column add and drop converge, with a table rebuild on SQLite 3.54+", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
     const file = join(dir, "test.db");
     const seed = new DatabaseSync(file);
@@ -328,13 +345,15 @@ test("SQLite 3.54 rowid-alias column add and drop use a table rebuild", async ()
                     "CREATE TABLE t(x INTEGER, rowid TEXT)"))
             .policy(policy).build().reconcile();
     assert.equal(add.outcome, "RECONCILED");
-    assert.ok(add.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t"))),
+    assert.ok(!engineAtLeast(3, 54)
+            || add.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t"))),
             "ADD COLUMN rowid must not render on SQLite 3.54+");
     const drop = await SchemaReconciler.builder().dataSource(ds).namespace("main")
             .dialect(dialect).desiredState(DesiredState.ofScript("CREATE TABLE t(x INTEGER)"))
             .policy(policy).build().reconcile();
     assert.equal(drop.outcome, "RECONCILED");
-    assert.ok(drop.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t"))),
+    assert.ok(!engineAtLeast(3, 54)
+            || drop.applied.some(c => c.statements.some(sql => sql.includes("__rcl_new_t"))),
             "DROP COLUMN rowid must not render on SQLite 3.54+");
     const check = new DatabaseSync(file);
     assert.deepEqual(check.prepare("SELECT x FROM t").all().map(r => (r as {x:number}).x), [7]);
@@ -359,8 +378,9 @@ test("unnamed CHECK constraints use rebuilds; only declared names use native DRO
     const named = report.applied.find(c => c.target.parent === "u");
     assert.ok(unnamed?.statements.some(sql => sql.includes("__rcl_new_t")),
             "an unnamed CHECK has no catalog name SQLite can drop natively");
-    assert.ok(named?.statements.some(sql => sql.includes("DROP CONSTRAINT")),
-            "a declared CHECK name uses SQLite 3.53+ native DDL");
+    assert.equal(named?.statements.some(sql => sql.includes("DROP CONSTRAINT")),
+            engineAtLeast(3, 53, 1),
+            "a declared CHECK name uses native DDL from SQLite 3.53.1 on");
 });
 
 test("schema-wide foreign_key_check catches incoming-reference mismatch after rebuild", async () => {

@@ -46,6 +46,7 @@ go test ./...
 - Core: pure unit tests (fake DB/dialect), no DB required.
 - PostgreSQL: needs PostgreSQL 14+ (skips if unreachable). `RECONCILER_TEST_URL=postgres://rcl:rcl@localhost:55999/rcl?sslmode=disable go test ./...`.
 - SQLite (`go/sqlite`): runs through `database/sql` with `modernc.org/sqlite` imported only by tests, so no external database service is required; `go test ./...` includes it (`go test ./sqlite` for the package alone).
+- The SQLite version is the one built into Node or the Go driver. CI runs several of each (`.github/workflows/test.yml`); set `RECONCILER_SQLITE_VERSION` to make the suites fail on any other version.
 
 ## Releases
 

@@ -31,6 +31,9 @@ function sqliteVersion(): number[] {
 }
 const VERSION = sqliteVersion();
 const ALTER_353 = VERSION[0]! > 3 || (VERSION[0] === 3 && VERSION[1]! >= 53);
+// SQLite 3.53.0 does not recognise a quoted name in DROP CONSTRAINT, and
+// rendered names are always quoted
+const ALTER_CHECK = ALTER_353 && !(VERSION[0] === 3 && VERSION[1] === 53 && VERSION[2] === 0);
 const ALTER_354 = VERSION[0]! > 3 || (VERSION[0] === 3 && VERSION[1]! >= 54);
 const ROWID_ALIASES = new Set(["ROWID", "_ROWID_", "OID"]);
 
@@ -158,7 +161,7 @@ function needsRebuild(table: string, state: State): boolean {
 }
 
 function nativeCheck(o: SchemaObject): boolean {
-    return o.id.kind === ObjectKind.CHECK && ALTER_353
+    return o.id.kind === ObjectKind.CHECK && ALTER_CHECK
             && o.attributes.get(Catalog.CONSTRAINT_NAMED) === "true";
 }
 

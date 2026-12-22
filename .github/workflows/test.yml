@@ -111,15 +111,27 @@ jobs:
           head -10 failures.txt | sed 's/%/%25/g; s/^/::error::/'
 
   # SQLite is embedded in both test suites, so there is no server to start.
-  # Java has no SQLite dialect.
+  # Java has no SQLite dialect. The version comes with Node or with the Go
+  # driver: the oldest one available to each, 3.53.0 (the first with
+  # ALTER TABLE for constraints, and with a bug in it), and the current one.
   sqlite:
-    name: ${{ matrix.language }} / SQLite
+    name: ${{ matrix.language }} / SQLite ${{ matrix.sqlite }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        language: [typescript, go]
+        include:
+          - { language: typescript, sqlite: 3.50.2, node: 22.18.0 }
+          - { language: typescript, sqlite: 3.53.0, node: 24.17.0 }
+          - { language: typescript, sqlite: 3.54.1, node: 24.24.0 }
+          - { language: go, sqlite: 3.37.2, driver: v1.14.4 }
+          - { language: go, sqlite: 3.45.1, driver: v1.29.0 }
+          - { language: go, sqlite: 3.53.0, driver: v1.50.0 }
+          - { language: go, sqlite: 3.54.1, driver: v1.62.0 }
+    env:
+      # The suites fail when they run on any other version.
+      RECONCILER_SQLITE_VERSION: ${{ matrix.sqlite }}
     defaults:
       run:
         shell: bash
@@ -131,7 +143,7 @@ jobs:
       - if: matrix.language == 'typescript'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: typescript/package-lock.json
 
@@ -152,7 +164,11 @@ jobs:
       - if: matrix.language == 'go'
         name: Go SQLite suite
         working-directory: go
-        run: go test -count=1 ./sqlite/... 2>&1 | tee ../test.log
+        env:
+          DRIVER: ${{ matrix.driver }}
+        run: |
+          go get "modernc.org/sqlite@$DRIVER"
+          go test -count=1 ./sqlite/... 2>&1 | tee ../test.log
 
       - if: failure()
         name: List the failures

@@ -80,7 +80,7 @@ func MetadataProbe(ctx context.Context, conn spi.Executor) (spi.DatabaseMetadata
 	if len(parts) > 2 {
 		patch, _ = strconv.Atoi(parts[2])
 	}
-	sl.SetSQLiteRuntimeVersion(major, minor)
+	sl.SetSQLiteRuntimeVersion(major, minor, patch)
 	return spi.DatabaseMetadata{DatabaseProductName: "SQLite", DatabaseMajorVersion: major,
 		DatabaseMinorVersion: minor, DatabasePatchVersion: patch, SQLiteVersion: version}, nil
 }

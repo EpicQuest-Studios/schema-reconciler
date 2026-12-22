@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -226,6 +227,20 @@ func TestSQLite354RowidAliasColumnAddAndDropUseRebuild(t *testing.T) {
 	}
 	if x != 7 {
 		t.Fatalf("rebuild lost row: x=%d", x)
+	}
+}
+
+func TestEngineIsTheVersionCIAskedFor(t *testing.T) {
+	want := os.Getenv("RECONCILER_SQLITE_VERSION")
+	if want == "" {
+		t.Skip("RECONCILER_SQLITE_VERSION is not set")
+	}
+	var have string
+	if err := openFileDB(t).QueryRow("SELECT sqlite_version()").Scan(&have); err != nil {
+		t.Fatal(err)
+	}
+	if have != want {
+		t.Fatalf("SQLite %s, want %s", have, want)
 	}
 }
 

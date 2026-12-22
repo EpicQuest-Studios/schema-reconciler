@@ -105,8 +105,8 @@ await sqliteReconciler.reconcile();
 
 `SqliteDialect` supports SQLite 3.37.0 and later and requires the exact
 engine version reported by `node:sqlite`. On SQLite 3.53.0 and later,
-supported `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named
-`CHECK` constraint additions/drops render in place; older supported
+supported `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` changes
+render in place, as do named `CHECK` constraint additions/drops on SQLite 3.53.1 and later; older supported
 engines use the generalized table rebuild of [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile). On SQLite 3.54.0+, direct column add/drop/rename involving `ROWID`, `_ROWID_` or `OID` is avoided as required by SQLite.
 
 ### Common operations
