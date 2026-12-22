@@ -1,0 +1,108 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.language }} / PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [java, typescript, go]
+        postgres: [14, 15, 16, 17, 18]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start PostgreSQL ${{ matrix.postgres }}
+        env:
+          PG_VERSION: ${{ matrix.postgres }}
+        run: |
+          docker run -d --name pg -p 55999:5432 \
+            -e POSTGRES_USER=rcl -e POSTGRES_PASSWORD=rcl -e POSTGRES_DB=rcl \
+            "postgres:$PG_VERSION" \
+            -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c max_connections=200
+          for _ in $(seq 1 60); do
+            docker exec pg pg_isready -h 127.0.0.1 -U rcl -q && break
+            sleep 1
+          done
+          # The suites skip their PostgreSQL tests when no server answers,
+          # so a missing or wrong server has to fail here.
+          actual=$(PGPASSWORD=rcl psql -h localhost -p 55999 -U rcl -d rcl -Atc 'SHOW server_version_num')
+          echo "server_version_num=$actual"
+          test "$((actual / 10000))" = "$PG_VERSION"
+
+      - if: matrix.language == 'java'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          cache-dependency-path: java/**/pom.xml
+
+      - if: matrix.language == 'java'
+        name: Java suites
+        env:
+          RECONCILER_TEST_URL: jdbc:postgresql://localhost:55999/rcl
+          RECONCILER_TEST_USER: rcl
+          RECONCILER_TEST_PASSWORD: rcl
+        run: mvn -B -ntp -f java/pom.xml verify 2>&1 | tee test.log
+
+      - if: matrix.language == 'typescript'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+
+      - if: matrix.language == 'typescript'
+        name: TypeScript suites
+        working-directory: typescript
+        env:
+          RECONCILER_TEST_URL: postgresql://rcl:rcl@localhost:55999/rcl
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test 2>&1 | tee ../test.log
+
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - if: matrix.language == 'go'
+        name: Go suites
+        working-directory: go
+        env:
+          RECONCILER_TEST_URL: postgres://rcl:rcl@localhost:55999/rcl?sslmode=disable
+        run: |
+          diff -r ../sql/postgresql postgresql/internal/queries/sql
+          go vet ./...
+          # -count=1: a cached result may come from another PostgreSQL version.
+          go test -count=1 -timeout 25m ./... 2>&1 | tee ../test.log
+
+      - if: failure()
+        name: List the failures
+        run: |
+          [ -f test.log ] || exit 0
+          grep -E '^ *✖|^ *--- FAIL|^FAIL|^\[ERROR\]|AssertionError|_test\.go:[0-9]+:' test.log | cut -c1-300 | head -60 > failures.txt || true
+          { echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          head -10 failures.txt | sed 's/%/%25/g; s/^/::error::/'
