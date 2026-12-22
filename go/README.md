@@ -28,7 +28,7 @@ database:
 
 ```bash
 go env -w GOPRIVATE='github.com/EpicQuest-Studios/*'   # add to an existing value, if any
-go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.2
+go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.3
 ```
 
 Or through the **static GOPROXY on GitHub Pages** — the same mechanism
@@ -38,7 +38,7 @@ bypasses the proxy):
 ```bash
 export GOPROXY=https://epicquest-studios.github.io/schema-reconciler/go,https://proxy.golang.org,direct
 export GONOSUMDB='github.com/EpicQuest-Studios/*'
-go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.2
+go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.3
 ```
 
 Implementing a dialect for another database? Depend on `…/go/core` +

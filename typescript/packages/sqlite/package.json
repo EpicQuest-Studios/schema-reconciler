@@ -1,6 +1,6 @@
 {
     "name": "@epicquest-studios/schema-reconciler-sqlite",
-    "version": "0.12.2",
+    "version": "0.12.3",
     "description": "SQLite 3.37+ dialect for the schema reconciler (TypeScript binding of SPEC.md).",
     "license": "Apache-2.0",
     "type": "module",
@@ -20,7 +20,7 @@
         "node": ">=22.18"
     },
     "dependencies": {
-        "@epicquest-studios/schema-reconciler-core": "0.12.2"
+        "@epicquest-studios/schema-reconciler-core": "0.12.3"
     },
     "scripts": {
         "build": "tsc -p tsconfig.build.json",
@@ -28,7 +28,7 @@
         "typecheck": "tsc --noEmit -p tsconfig.json"
     },
     "devDependencies": {
-        "@epicquest-studios/schema-reconciler-tck": "0.12.2"
+        "@epicquest-studios/schema-reconciler-tck": "0.12.3"
     },
     "repository": {
         "type": "git",
