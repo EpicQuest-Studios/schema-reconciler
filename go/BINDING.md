@@ -20,7 +20,7 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 | `github.com/EpicQuest-Studios/schema-reconciler/go/core/spi` | `spi` | Dialect SPI, connection abstraction and `database/sql` adapters |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/postgresql` | `postgresql` | PostgreSQL 14+ reference dialect |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/sqlite` | `sqlite` | SQLite 3.37+ dialect and specialized `database/sql` adapters |
-| `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-67 conformance-suite runner |
+| `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-68 conformance-suite runner |
 
 The core and dialects have zero non-standard runtime dependencies. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are test-only dependencies used by the live PostgreSQL and SQLite tests; applications supply the `database/sql` driver appropriate to their database.
 
@@ -102,4 +102,4 @@ The PostgreSQL dialect is `postgresql.Dialect`. Its hook store is constructed wi
 
 ## Conformance
 
-`tck.RunConformanceSuite(t, hooks)` registers scenarios C-01 through C-67 as subtests using the standard `testing` package. `tck.Hooks` supplies the data source, dialect, namespace lifecycle and optional capability hooks. Skips are allowed only for undeclared kinds/capabilities and must be visible as test skips.
+`tck.RunConformanceSuite(t, hooks)` registers scenarios C-01 through C-68 as subtests using the standard `testing` package. `tck.Hooks` supplies the data source, dialect, namespace lifecycle and optional capability hooks. Skips are allowed only for undeclared kinds/capabilities and must be visible as test skips.

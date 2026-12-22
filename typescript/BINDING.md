@@ -86,4 +86,4 @@ The package additionally exports `sqliteScriptCheck` and `anchorSqliteScript`, t
 
 ## Conformance
 
-`@epicquest-studios/schema-reconciler-tck` exposes `dialectConformanceSuite(spec)`, the same C-01 through C-67 scenario identifiers defined by the root specification, executed under `node:test`. Fixture files, PostgreSQL script-check rule lists, fuzz templates and expected behaviour are shared with the other implementations. Skips are allowed only for undeclared kinds/capabilities and must be reported.
+`@epicquest-studios/schema-reconciler-tck` exposes `dialectConformanceSuite(spec)`, the same C-01 through C-68 scenario identifiers defined by the root specification, executed under `node:test`. Fixture files, PostgreSQL script-check rule lists, fuzz templates and expected behaviour are shared with the other implementations. Skips are allowed only for undeclared kinds/capabilities and must be reported.

@@ -379,16 +379,22 @@ public final class Engine {
             if (!externalPartitionMatchers.isEmpty()) {
                 verifyPlan(plan, session.dialect, effectiveActual);
             }
+            final var meta = metaOf(plan);
+            final Map<ObjectId, Map<ObjectId, Definition>> covered;
+            if (meta != null) {
+                covered = meta.coveredByParent();
+            } else {
+                t = clock.now();
+                try {
+                    covered = recompute(plan, session, effectiveActual, desired);
+                } finally {
+                    clock.plan = clock.since(t);
+                }
+            }
             notifyPlanned(plan, List.of());
             PolicyEvaluator.Evaluation evaluation =
                     new PolicyEvaluator(session.dialect, policy)
                             .evaluate(plan, effectiveActual, desired);
-            Map<ObjectId, Map<ObjectId, Definition>> covered =
-                    Optional.ofNullable(metaOf(plan))
-                            .map(PlanMeta::coveredByParent)
-                            .orElseGet(() -> PlanBuilder.coverageOf(
-                                    session.dialect, namespace, plan.differences(),
-                                    plan.changes(), desired));
             final var outcome = applyAndVerify(session, plan, evaluation, covered, clock,
                     desired, attempt);
             session.commit();
@@ -729,6 +735,35 @@ public final class Engine {
                     + "': the desired state differs from the one this plan was issued for", plan);
         }
         return desired;
+    }
+
+    /**
+     * Refuses a plan this reconciler did not issue unless it is the one it
+     * computes for the same state (5.7): the fingerprints bind the two states,
+     * not the statements and safety classes the plan carries. Returns the
+     * covered children of the computed plan.
+     */
+    private Map<ObjectId, Map<ObjectId, Definition>> recompute(ReconcilePlan plan,
+            Session session, SchemaSnapshot actual, SchemaSnapshot desired) {
+        final var computed = buildPlan(session, actual, desired);
+        if (!plan.equals(computed.plan())) {
+            throw new StalePlanException("namespace '" + namespace + "': the plan is not the one"
+                    + " this reconciler computes for the same state, starting at "
+                    + firstMismatch(plan.changes(), computed.plan().changes())
+                    + ": it was edited, or issued with other planning settings"
+                    + " or another library version", plan);
+        }
+        return computed.coveredByParent();
+    }
+
+    private static String firstMismatch(List<PlannedChange> given, List<PlannedChange> computed) {
+        for (var i = 0; i < Math.max(given.size(), computed.size()); i++) {
+            final var change = i < given.size() ? given.get(i) : computed.get(i);
+            if (i >= computed.size() || !change.equals(computed.get(i)) || i >= given.size()) {
+                return "change " + (i + 1) + " (" + change.target() + ")";
+            }
+        }
+        return "its differences";
     }
 
     private List<Difference> unexpected(ReconcilePlan plan) {

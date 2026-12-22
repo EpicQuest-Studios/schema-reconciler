@@ -1041,3 +1041,52 @@ func TestFeatureFingerprintMatchesTheCrossLanguageFixture(t *testing.T) {
 		t.Fatalf("fingerprint = %s, want %s", plan.DesiredFingerprint, want)
 	}
 }
+
+func TestFeatureSavedPlanWithRenameRetirementKeptGrantAndLatePhasesApplies(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	before := "CREATE TABLE r (id int CONSTRAINT r_pk PRIMARY KEY);" +
+		"CREATE TABLE old_name (id int CONSTRAINT u_pk PRIMARY KEY, email text, r_id int);" +
+		"CREATE VIEW v AS SELECT id FROM old_name; GRANT SELECT ON v TO PUBLIC;" +
+		"CREATE TABLE gone (id int)"
+	after := "-- @reconciler rename TABLE old_name -> users\n" +
+		"-- @reconciler retire TABLE gone\n" +
+		"CREATE TABLE r (id int CONSTRAINT r_pk PRIMARY KEY);" +
+		"CREATE TABLE users (id int CONSTRAINT u_pk PRIMARY KEY, email text, r_id int," +
+		" CONSTRAINT users_r_fk FOREIGN KEY (r_id) REFERENCES r (id));" +
+		"CREATE INDEX users_email_idx ON users (email);" +
+		"CREATE VIEW v AS SELECT id, email FROM users WHERE id > 0"
+	if _, err := featureReconciler(t, ns, before, false).Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	build := func() *core.SchemaReconciler {
+		r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).
+			DesiredState(core.DesiredStateOfScript(after)).Dialect(postgresql.Dialect{}).
+			Policy(core.DefaultPolicy().WithDestructive(core.DecisionApply)).
+			ConcurrentIndexes(true).StagedConstraints(true).Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	plan, err := build().Plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := build().ApplyJSON(ctx, string(plan.ToJSON()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != core.OutcomeReconciled {
+		t.Fatalf("outcome = %s", report.Outcome)
+	}
+	again, err := build().Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Outcome != core.OutcomeUpToDate {
+		t.Fatalf("second run = %s", again.Outcome)
+	}
+}

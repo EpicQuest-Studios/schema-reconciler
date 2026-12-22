@@ -546,22 +546,7 @@ export class PlanBuilder {
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
     private coverage(differences: Difference[]): Coverage {
-        return PlanBuilder.coverageOf(this.dialect, this.targetNamespace, differences,
-                this.desired, [], this.actual);
-    }
-
-    /**
-     * The covered-children map of 5.8.4 for a given difference list and desired
-     * snapshot; used both at plan time and by {@code apply()} when the plan
-     * was issued by another engine instance. A recreated object's CREATE half
-     * covers the same children a MISSING create does.
-     */
-    static coverageOf(dialect: Dialect, targetNamespace: string,
-                      differences: readonly Difference[], desired: SchemaSnapshot,
-                      changes: readonly PlannedChange[] = [],
-                      actual: SchemaSnapshot = desired,
-                      renameHints: readonly RenameHint[] = [])
-            : Coverage {
+        const { dialect, targetNamespace, desired } = this;
         const covered = new ObjectMap<ObjectMap<Definition | undefined>>();
         for (const d of differences) {
             if (d.type !== DifferenceType.MISSING) {
@@ -584,26 +569,6 @@ export class PlanBuilder {
                     covered.set(d.id, m);
                 }
                 m.set(child, object.definition);
-            }
-        }
-        for (const c of changes) {
-            if (c.action === ChangeAction.DROP && desired.objects.has(c.target)
-                    && dialect.keepsObject?.(c) !== true) {
-                coverRecreatedChildren(dialect, c.target, desired, covered);
-            }
-        }
-        if (dialect.coveredByCompoundChange !== undefined) {
-            const compound = compoundCoverage(dialect, desired, actual,
-                    renameHints.filter(hint => isActive(hint, actual, desired)));
-            for (const c of changes) {
-                for (const child of compound(c)) {
-                    let m = covered.get(c.target);
-                    if (m === undefined) {
-                        m = new ObjectMap();
-                        covered.set(c.target, m);
-                    }
-                    m.set(child, desired.objects.get(child)?.definition);
-                }
             }
         }
         return covered;

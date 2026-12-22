@@ -4,16 +4,16 @@ import type { TestContext } from "node:test";
 import {
         ChangeAction, ChangeSafety, Decision, DesiredState,
         DesiredStateException, DifferenceType, Duration, IllegalArgumentError,
-        LockTimeoutException, ObjectId, ObjectKind, PlanningException,
+        LockTimeoutException, ObjectId, ObjectKind, PlannedChange, PlanningException,
         PolicyViolationException, ReconcileOutcome, ReconcilePlan,
         ReconcilePolicy, SchemaReconciler, StalePlanException }
         from "@epicquest-studios/schema-reconciler-core";
-import type { Dialect, PlannedChange, SchemaSnapshot, SqlDataSource }
+import type { Dialect, SchemaSnapshot, SqlDataSource }
         from "@epicquest-studios/schema-reconciler-core";
 import { TrackingDataSource } from "./TrackingDataSource.ts";
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-67.
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-68.
  * Where Java subclasses {@code DialectConformanceTest}, TypeScript calls
  * {@link dialectConformanceSuite} with the same hooks: a disposable
  * database plus per-test namespaces. Skips are permitted only for kinds
@@ -86,7 +86,7 @@ export interface ConformanceHooks {
     ownershipRoleTeardownDdl?(): MaybePromise<string | undefined>;
 }
 
-/** Registers the C-01…C-67 scenarios under one {@link describe} block. */
+/** Registers the C-01…C-68 scenarios under one {@link describe} block. */
 export function dialectConformanceSuite(hooks: ConformanceHooks,
         options?: { skip?: boolean | string }): void {
     let namespace = "";
@@ -252,7 +252,7 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
                 + JSON.stringify(changes.map(c => c.target + " "
                         + c.action + "/" + c.safety)));
 
-    describe("DialectConformanceTest (C-01…C-67)", {
+    describe("DialectConformanceTest (C-01…C-68)", {
         skip: options?.skip ?? false,
     }, () => {
         beforeEach(async () => {
@@ -1712,6 +1712,37 @@ CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY fam
                     "expected a drop+create for the drifted class");
             assert.equal((await reconciler(changed).reconcile()).outcome,
                     ReconcileOutcome.UP_TO_DATE);
+        });
+
+        it("C-68 a plan whose content was edited is refused", async () => {
+            const script = "CREATE TABLE a68 (id bigint); CREATE TABLE b68 (id bigint)";
+            const issuer = reconciler(script);
+            const plan = await issuer.plan();
+            const before = (await snapshot()).fingerprint;
+            const [first, ...rest] = plan.changes;
+            assert.ok(first !== undefined && rest.length > 0);
+            const change = (c: PlannedChange, order: number, safety = c.safety,
+                            statements = c.statements) => new PlannedChange(order, c.target,
+                    c.action, safety, statements, c.expected, c.reason,
+                    c.nonTransactional, c.hazard);
+            const edits: Record<string, PlannedChange[]> = {
+                "SQL added": [change(first, 1, first.safety, [...first.statements,
+                        "CREATE TABLE " + qualified("smuggled") + " (id bigint)"]), ...rest],
+                "a change removed": rest.map((c, i) => change(c, i + 1)),
+                "every change removed": [],
+                "a safety class changed": [change(first, 1, ChangeSafety.REBUILD), ...rest],
+            };
+            for (const [name, changes] of Object.entries(edits)) {
+                const edited = new ReconcilePlan(plan.targetNamespace, plan.dialectId,
+                        plan.actualFingerprint, plan.desiredFingerprint,
+                        plan.differences, changes);
+                await assert.rejects(reconciler(script).applyJson(edited.toJson()),
+                        StalePlanException, name);
+                await assert.rejects(issuer.apply(edited), StalePlanException, name);
+                assert.equal((await snapshot()).fingerprint, before, name);
+            }
+            assert.equal((await reconciler(script).applyJson(plan.toJson())).outcome,
+                    ReconcileOutcome.RECONCILED);
         });
     });
 }

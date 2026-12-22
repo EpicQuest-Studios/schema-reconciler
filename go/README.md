@@ -13,7 +13,7 @@ for what schema reconciliation is and how the engine works.
 | `…/go/core/spi` | Dialect SPI + the `database/sql` adapter (`spi.NewDB`) |
 | `…/go/postgresql` | PostgreSQL 14+ dialect |
 | `…/go/sqlite` | SQLite 3.37+ dialect and `database/sql` session adapters |
-| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-67) |
+| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-68) |
 
 Zero runtime dependencies — the core and dialects build on `database/sql`
 alone. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are **test-only**
@@ -135,6 +135,22 @@ Dry run for review:
 plan, _ := reconciler.Plan(context.Background())
 os.WriteFile("schema-plan.sql", []byte(plan.ToSQL()), 0o644)
 ```
+
+Save a plan and apply it later:
+
+```go
+plan, _ := reconciler.Plan(context.Background())
+os.WriteFile("schema-plan.json", plan.ToJSON(), 0o644)
+// later, with a reconciler configured the same way
+saved, _ := os.ReadFile("schema-plan.json")
+report, err := reconciler.ApplyJSON(context.Background(), string(saved))
+```
+
+The two sides may run in different processes, for example a review step and a deployment. The applying
+side computes the plan itself and refuses the saved one with `ErrStalePlan` unless both are identical,
+so an edited file never reaches the database. Use the same desired script, library version and planning
+settings (`WithPrune`, `Rename`, `Retire`, `ConcurrentIndexes` and so on) on both sides. What the
+policy approves may differ.
 
 Bootstrap a desired-state script from an existing schema (no `DesiredState` needed):
 

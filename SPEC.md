@@ -7,7 +7,7 @@
 | **Version** | 0.12, Draft |
 | **Date** | 2026-12-22 |
 | **Reference profile** | PostgreSQL 14+ (Appendix A) |
-| **Conformance scenarios** | C-01 through C-67 (section 9.2) |
+| **Conformance scenarios** | C-01 through C-68 (section 9.2) |
 | **Language bindings** | [Java](java/BINDING.md), [TypeScript](typescript/BINDING.md), [Go](go/BINDING.md) |
 
 This document is the working specification of the schema-reconciler project: the language-neutral contract that cores, database dialects and conformance suites in every implementation language are held to, plus background appendices. It is a draft and may change until version 1.0.
@@ -238,8 +238,8 @@ The definitions below are the logical API surface. Bindings may use idiomatic ca
 | `plan` | none beyond configuration | `ReconcilePlan` | Computes a plan without changing the target namespace. Requires `desiredState`. |
 | `planTimed` | none beyond configuration | `TimedPlan` | Like `plan`, also returning the phase timings of the planning run (3.5). |
 | `reconcile` | none beyond configuration | `ReconcileReport` | Plans and applies under the configured policy, holding one namespace lock. Requires `desiredState`. |
-| `apply` | `plan: ReconcilePlan` | `ReconcileReport` | Applies a plan previously returned by `plan`; fails if the target has changed since. Requires `desiredState`. |
-| `applyJson` | `serializedPlan: string` | `ReconcileReport` | Deserialises a JSON plan produced by `ReconcilePlan.toJson` and applies it (4.4). Requires `desiredState`, which must produce the plan's desired fingerprint (5.7). |
+| `apply` | `plan: ReconcilePlan` | `ReconcileReport` | Applies a plan previously returned by `plan`; fails if the target has changed since, or if another reconciler issued the plan and this one would not compute the same (5.7). Requires `desiredState`. |
+| `applyJson` | `serializedPlan: string` | `ReconcileReport` | Deserialises a JSON plan produced by `ReconcilePlan.toJson` and applies it (4.4). Requires `desiredState` and the planning settings the plan was made with: the plan must be identical to the one this reconciler computes (5.7). |
 | `dump` | none beyond configuration | UTF-8 `string` | Reads the target namespace under the lock and returns an equivalent namespace-neutral desired-state script. Does not require `desiredState` and never mutates the target. |
 
 A reconciler is assembled through a builder or idiomatic equivalent. The configuration properties are:
@@ -591,7 +591,7 @@ A plan must be serialisable as plain text for review via `toSql`. The output mus
 
 ### 5.1 Algorithm
 
-`reconcile()` must behave as the following steps. `plan()` performs steps 1 to 6 and then releases the lock without changing the target; before releasing it must roll back (transactional dialects) or clean up (non-transactional dialects) so the returned connection carries no session state (C-21). `apply(plan)` performs steps 1 to 3, checks the fingerprint (5.7), then performs steps 7 to 10 with the given plan. `reconcile()` holds one lock throughout and may skip the fingerprint recheck.
+`reconcile()` must behave as the following steps. `plan()` performs steps 1 to 6 and then releases the lock without changing the target; before releasing it must roll back (transactional dialects) or clean up (non-transactional dialects) so the returned connection carries no session state (C-21). `apply(plan)` performs steps 1 to 3, checks the fingerprint (5.7), then performs steps 7 to 10 with the given plan; for a plan this reconciler did not issue it also performs steps 4 to 6 and compares the result with the given plan (5.7) before step 7. `reconcile()` holds one lock throughout and may skip the fingerprint recheck.
 
 1. **Connect.** Obtain one dedicated session from the configured data source. Call `Dialect.checkAccess` to verify the session's privileges on the target namespace — a missing namespace or insufficient privileges must fail the run before any lock is taken. If `capabilities.transactionalDdl` is true, disable auto-commit. The core must restore the connection's original auto-commit setting on every exit path, before closing the session and returning it to its pool (C-21).
 2. **Lock.** Acquire the namespace lock (6.2) within `lockTimeout`, or fail with `LockTimeoutError`. If `statementTimeout` is configured, the dialect applies it now (for example `SET LOCAL statement_timeout`), so it bounds applied statements and catalog reads but never the lock wait itself.
@@ -665,11 +665,15 @@ A `MISSING` table and the children its create covers (5.8.4) are created as one 
 
 A snapshot fingerprint is the lowercase hex SHA-256 of the following byte sequence. For each object, in the deterministic `ObjectId` order of 5.2, four fields are written: the `ObjectKind` constant name, the parent (the empty string when absent), the name, and the canonical definition. Each field is encoded as its UTF-8 byte length in ASCII decimal, a colon (`:`), and then its UTF-8 bytes. Nothing separates objects. Because every field carries its length, no two different snapshots serialise to the same bytes.
 
-With this format, a fingerprint depends only on the snapshot's content. Plans can therefore be checked across processes and library versions, as long as the dialect's normalisation rules have not changed (10.4).
+With this format, a fingerprint depends only on the snapshot's content. A state can therefore be compared across processes and library versions, as long as the dialect's normalisation rules have not changed (10.4).
 
 `apply(plan)` must first reject the plan as an invalid-argument failure if its target namespace or dialect id does not match this reconciler's configuration — the statements are already bound to a namespace, so a foreign plan would execute against the wrong namespace. It must then re-read the actual snapshot after acquiring the lock and throw `StalePlanError` if its fingerprint differs from the plan's actual fingerprint. With `externalPartitions` configured, both fingerprints are fingerprints of the effective actual snapshot after external-partition suppression.
 
 A plan is also bound to the desired state it was issued for. When a reconciler applies a plan it did not issue, for example through `applyJson`, it must load its own desired state and throw `StalePlanError`, before executing any change, if that snapshot's fingerprint differs from the plan's desired fingerprint.
+
+The fingerprints bind a plan to two states, not to its own content: statements, safety classes or whole changes could be edited in a serialised plan while both fingerprints still match. For a plan it did not issue, the reconciler must therefore also compute the plan for the two snapshots itself (steps 5 and 6 of 5.1) and throw `StalePlanError` unless the given plan is identical, that is, unless `toJson` returns the same bytes for both. This happens before listeners, policy evaluation, hooks and any change. The error must name the first change that differs and must not quote its statements. A plan object that a caller can modify after it was issued counts as not issued once modified.
+
+It follows that both sides must use the same settings wherever a setting shapes the plan: the desired script, `prune`, `pruneFilter`, rename hints, retirements, `filter`, `externalPartitions`, `concurrentIndexes` and `stagedConstraints`. Policy decisions do not shape the plan, so the applying side may, for example, approve destructive changes that the planning side did not. A library version that plans differently refuses the plan as well; the remedy is to plan again.
 
 All implementations must compute the same fingerprint for the same database state. `java/fixtures/fingerprint` holds a script and its expected desired fingerprint for PostgreSQL (`schema.sql`, `expected.txt`) and for SQLite (`sqlite-schema.sql`, `sqlite-expected.txt`); every test suite of a dialect must check its own. A definition must therefore not depend on the session it is read in (A.5).
 
@@ -788,7 +792,7 @@ ReconcileError (abstract)
 ├── PlanningError            dependency cycle, external or unexpected dependent, name collision, or unrenderable difference
 ├── UnsafePlanError (abstract)  a plan must not execute
 │   ├── PolicyViolationError    plan contains changes or unsupported differences mapped to FAIL; carries the plan
-│   └── StalePlanError          target or desired state changed between plan and apply
+│   └── StalePlanError          target or desired state changed between plan and apply, or the plan is not the one this reconciler computes
 ├── ApplyError               a statement, listener, hook or hook store failed; carries applied changes and the failed one when known
 └── VerificationError        applied objects did not converge; carries remaining differences
 ```
@@ -889,6 +893,7 @@ Every language binding of this project must provide a conformance suite executab
 | C-65 | Window function missing; body drifted | `MISSING` `ROUTINE` (`prokind` `w`) is `ADDITIVE` `CREATE FUNCTION … WINDOW`; a `DRIFTED` body with an unchanged return type is an in-place `CREATE OR REPLACE` `REBUILD` |
 | C-66 | Text-search dictionary/configuration with a token mapping missing; dictionary option drifted | `MISSING` `TEXT_SEARCH_DICTIONARY`/`TEXT_SEARCH_CONFIGURATION` is `ADDITIVE` (`CREATE TEXT SEARCH …`, the mapping as `ALTER … ADD MAPPING` in `POST_SQL`); a `DRIFTED` dictionary option is a `DROP`+`CREATE` `REBUILD` |
 | C-67 | Operator, operator family and operator class missing; class member drift | `MISSING` `OPERATOR`/`OPERATOR_FAMILY`/`OPERATOR_CLASS` is `ADDITIVE` (`CREATE OPERATOR …`, member specs inside `CREATE OPERATOR CLASS`); a `DRIFTED` class member list is a `DROP`+`CREATE` `REBUILD` |
+| C-68 | `applyJson` or `apply(plan)` with an edited plan: a statement added, a change removed, every change removed, or a safety class changed | `StalePlanError`; target untouched; the unedited plan still applies |
 
 ### 9.3 Implementation conformance
 

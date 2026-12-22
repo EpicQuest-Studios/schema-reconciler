@@ -11,6 +11,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
@@ -38,12 +39,13 @@ import studio.epicquest.schema.reconciler.model.ChangeSafety;
 import studio.epicquest.schema.reconciler.model.DifferenceType;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
+import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.ReconcilePlan;
 import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-67. A dialect
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-68. A dialect
  * is run by subclassing this class and providing a disposable database plus
  * per-test namespaces via the hooks below. Skips are permitted only for kinds
  * absent from {@code supportedKinds()} or undeclared capabilities, and every
@@ -2083,5 +2085,59 @@ public abstract class DialectConformanceTest {
                         + drifted.applied());
         assertEquals(ReconcileOutcome.UP_TO_DATE,
                 reconciler(changed).reconcile().outcome());
+    }
+
+    @Test
+    @DisplayName("C-68 a plan whose content was edited is refused")
+    void c68EditedPlan() throws Exception {
+        final var script = "CREATE TABLE a68 (id bigint); CREATE TABLE b68 (id bigint)";
+        final var issuer = reconciler(script);
+        final var plan = issuer.plan();
+        final var before = snapshot().fingerprint();
+        final var first = plan.changes().getFirst();
+        final var rest = plan.changes().subList(1, plan.changes().size());
+        assertFalse(rest.isEmpty());
+
+        final var smuggled = new ArrayList<>(first.statements());
+        smuggled.add("CREATE TABLE " + qualified("smuggled") + " (id bigint)");
+        final var edits = new LinkedHashMap<String, List<PlannedChange>>();
+        edits.put("SQL added", renumbered(edited(first, first.safety(), smuggled), rest));
+        edits.put("a change removed", renumbered(null, rest));
+        edits.put("every change removed", List.of());
+        edits.put("a safety class changed", renumbered(
+                edited(first, ChangeSafety.REBUILD, first.statements()), rest));
+        for (final var edit : edits.entrySet()) {
+            final var changed = new ReconcilePlan(plan.targetNamespace(), plan.dialectId(),
+                    plan.actualFingerprint(), plan.desiredFingerprint(),
+                    plan.differences(), edit.getValue());
+            final var other = reconciler(script);
+            assertThrows(StalePlanException.class,
+                    () -> other.applyJson(changed.toJson()), edit.getKey());
+            assertThrows(StalePlanException.class,
+                    () -> issuer.apply(changed), edit.getKey());
+            assertEquals(before, snapshot().fingerprint(), edit.getKey());
+        }
+        assertEquals(ReconcileOutcome.RECONCILED,
+                reconciler(script).applyJson(plan.toJson()).outcome());
+    }
+
+    private static PlannedChange edited(PlannedChange c, ChangeSafety safety,
+                                        List<String> statements) {
+        return new PlannedChange(c.order(), c.target(), c.action(), safety, statements,
+                c.expected(), c.reason(), c.nonTransactional(), c.hazard());
+    }
+
+    /** The changes with orders 1..n: a parsed plan must have no gaps. */
+    private static List<PlannedChange> renumbered(PlannedChange first,
+                                                  List<PlannedChange> rest) {
+        final var out = new ArrayList<PlannedChange>();
+        if (first != null) {
+            out.add(first);
+        }
+        for (final var c : rest) {
+            out.add(new PlannedChange(out.size() + 1, c.target(), c.action(), c.safety(),
+                    c.statements(), c.expected(), c.reason(), c.nonTransactional(), c.hazard()));
+        }
+        return out;
     }
 }

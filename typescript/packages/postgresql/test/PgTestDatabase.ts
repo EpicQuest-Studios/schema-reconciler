@@ -154,7 +154,9 @@ export async function serverMajor(ds: SqlDataSource): Promise<number> {
  */
 export async function ensureUuidv7(ds: SqlDataSource): Promise<void> {
     if (await serverMajor(ds) < 18) {
-        await execute(ds, "CREATE OR REPLACE FUNCTION pg_catalog.uuidv7()"
+        // test files run in parallel, and two of these at once collide
+        await execute(ds, "SELECT pg_advisory_xact_lock(hashtext('rcl test uuidv7'));"
+                + " CREATE OR REPLACE FUNCTION pg_catalog.uuidv7()"
                 + " RETURNS uuid LANGUAGE sql"
                 + " AS $$ SELECT gen_random_uuid() $$");
     }

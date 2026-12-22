@@ -1177,4 +1177,31 @@ class FeatureE2ETest {
             drop(ns);
         }
     }
+
+    @Test
+    void aSavedPlanWithARenameARetirementAKeptGrantAndLatePhasesApplies() throws Exception {
+        final var ns = namespace();
+        try {
+            final var before = "CREATE TABLE r (id int CONSTRAINT r_pk PRIMARY KEY);"
+                    + "CREATE TABLE old_name (id int CONSTRAINT u_pk PRIMARY KEY, email text, r_id int);"
+                    + "CREATE VIEW v AS SELECT id FROM old_name; GRANT SELECT ON v TO PUBLIC;"
+                    + "CREATE TABLE gone (id int)";
+            final var after = "-- @reconciler rename TABLE old_name -> users\n"
+                    + "-- @reconciler retire TABLE gone\n"
+                    + "CREATE TABLE r (id int CONSTRAINT r_pk PRIMARY KEY);"
+                    + "CREATE TABLE users (id int CONSTRAINT u_pk PRIMARY KEY, email text, r_id int,"
+                    + " CONSTRAINT users_r_fk FOREIGN KEY (r_id) REFERENCES r (id));"
+                    + "CREATE INDEX users_email_idx ON users (email);"
+                    + "CREATE VIEW v AS SELECT id, email FROM users WHERE id > 0";
+            reconciler(ns, before).build().reconcile();
+            final var builder = reconciler(ns, after,
+                    ReconcilePolicy.defaults().withDestructive(Decision.APPLY))
+                    .concurrentIndexes(true).stagedConstraints(true);
+            final var json = builder.build().plan().toJson();
+            assertEquals(ReconcileOutcome.RECONCILED, builder.build().applyJson(json).outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, builder.build().reconcile().outcome());
+        } finally {
+            drop(ns);
+        }
+    }
 }

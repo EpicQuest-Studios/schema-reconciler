@@ -255,7 +255,8 @@ func (e *PolicyViolationError) WithTimings(t RunTimings) *PolicyViolationError {
 	return e
 }
 
-// StalePlanError is raised when the target changed between Plan() and Apply
+// StalePlanError is raised when the target or the desired state changed between
+// Plan and Apply, or when the plan is not the one this reconciler computes
 // (spec 7).
 type StalePlanError struct {
 	SchemaReconcilerError

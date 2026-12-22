@@ -167,7 +167,7 @@ func newPlanBuilder(d spi.Dialect, targetNamespace string,
 }
 
 func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error) {
-	coveredByParent, err := coverageOf(pb.dialect, pb.targetNamespace, differences, pb.desired, nil, pb.actual, nil)
+	coveredByParent, err := coverageOf(pb.dialect, pb.targetNamespace, differences, pb.desired)
 	if err != nil {
 		return nil, err
 	}
@@ -1345,12 +1345,9 @@ func coverRecreatedChildren(d spi.Dialect, dropped model.ObjectId,
 }
 
 // coverageOf is the covered-children map of spec 5.8.4 for a difference
-// list and desired snapshot; used at plan time and by Apply when the plan
-// was issued by another engine instance. A recreated object's CREATE half
-// covers the same children a MISSING create does.
+// list and desired snapshot.
 func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Difference,
-	desired model.SchemaSnapshot, changes []model.PlannedChange, actual model.SchemaSnapshot,
-	renameHints []model.RenameHint) (coverage, error) {
+	desired model.SchemaSnapshot) (coverage, error) {
 	covered := coverage{}
 	for _, diff := range differences {
 		if diff.Type != model.DifferenceMissing {
@@ -1366,18 +1363,6 @@ func coverageOf(d spi.Dialect, targetNamespace string, differences []model.Diffe
 					targetNamespace, diff.ID, child)
 			}
 			covered.set(diff.ID, child, expected)
-		}
-	}
-	active := slices.DeleteFunc(slices.Clone(renameHints), func(hint model.RenameHint) bool {
-		return !isActiveRename(hint, actual, desired)
-	})
-	compound := compoundCoverage(d, desired, actual, active)
-	for _, c := range changes {
-		if c.Action == model.ChangeDrop && contains(desired, c.Target) && !spi.KeepsObject(d, c) {
-			coverRecreatedChildren(d, c.Target, desired, covered)
-		}
-		for _, child := range compound(c) {
-			covered.set(c.Target, child, definitionIn(desired, child))
 		}
 	}
 	return covered, nil

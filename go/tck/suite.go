@@ -91,7 +91,7 @@ type Hooks struct {
 	OwnershipRoleTeardownDdl func(ctx context.Context) (ddl string, ok bool, err error)
 }
 
-// RunConformanceSuite registers the C-01…C-67 scenarios as subtests.
+// RunConformanceSuite registers the C-01…C-68 scenarios as subtests.
 func RunConformanceSuite(t *testing.T, hooks Hooks) {
 	scenarios := []struct {
 		name string
@@ -164,6 +164,7 @@ func RunConformanceSuite(t *testing.T, hooks Hooks) {
 		{"C-65 window function missing: ADDITIVE; body drift: in-place CREATE OR REPLACE REBUILD", c65},
 		{"C-66 text-search dictionary/config with mapping: ADDITIVE; option drift: DROP+CREATE REBUILD", c66},
 		{"C-67 operator, family and class missing: ADDITIVE; class option drift: DROP+CREATE REBUILD", c67},
+		{"C-68 a plan whose content was edited is refused", c68},
 	}
 	for _, s := range scenarios {
 		s := s

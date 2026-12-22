@@ -530,24 +530,6 @@ final class PlanBuilder {
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
     private Map<ObjectId, Map<ObjectId, Definition>> coverage(List<Difference> differences) {
-        return coverageOf(dialect, targetNamespace, differences, desired);
-    }
-
-    /**
-     * The covered-children map of 5.8.4 for a given difference list, change
-     * list and desired snapshot; used both at plan time and by {@code apply()}
-     * when the plan was issued by another engine instance. A recreated
-     * object's CREATE half covers the same children a MISSING create does.
-     */
-    static Map<ObjectId, Map<ObjectId, Definition>> coverageOf(Dialect dialect,
-            String targetNamespace, List<Difference> differences,
-            SchemaSnapshot desired) {
-        return coverageOf(dialect, targetNamespace, differences, List.of(), desired);
-    }
-
-    static Map<ObjectId, Map<ObjectId, Definition>> coverageOf(Dialect dialect,
-            String targetNamespace, List<Difference> differences,
-            List<PlannedChange> changes, SchemaSnapshot desired) {
         final var covered = new LinkedHashMap<ObjectId, Map<ObjectId, Definition>>();
         for (final var d : differences) {
             if (d.type() != DifferenceType.MISSING) {
@@ -566,12 +548,6 @@ final class PlanBuilder {
                 }
                 covered.computeIfAbsent(d.id(), k -> new LinkedHashMap<>())
                         .put(child, object.definition());
-            }
-        }
-        for (final var c : changes) {
-            if (c.action() == ChangeAction.DROP
-                    && desired.objects().containsKey(c.target()) && !dialect.keepsObject(c)) {
-                coverRecreatedChildren(dialect, c.target(), desired, covered);
             }
         }
         return covered;

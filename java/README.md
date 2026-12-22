@@ -64,6 +64,20 @@ var plan = reconciler.plan();
 Files.writeString(Path.of("schema-plan.sql"), plan.toSql());
 ```
 
+Save a plan and apply it later:
+
+```java
+Files.writeString(Path.of("schema-plan.json"), reconciler.plan().toJson());
+// later, with a reconciler configured the same way
+reconciler.applyJson(Files.readString(Path.of("schema-plan.json")));
+```
+
+The two sides may run in different processes, for example a review step and a deployment. The applying
+side computes the plan itself and refuses the saved one with `StalePlanException` unless both are identical,
+so an edited file never reaches the database. Use the same desired script, library version and planning
+settings (`prune`, `rename`, `retire`, `concurrentIndexes` and so on) on both sides. What the
+policy approves may differ.
+
 Bootstrap a desired-state script from an existing schema (no `desiredState` needed):
 
 ```java

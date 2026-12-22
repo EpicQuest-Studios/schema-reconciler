@@ -62,7 +62,9 @@ export class SchemaReconciler {
     /**
      * Applies a plan serialised by {@link ReconcilePlan.toJson} — the
      * machine-readable counterpart of {@link apply}. Fails on invalid
-     * JSON or when the target changed since the plan was issued.
+     * JSON, when the target or the desired state changed since the plan was
+     * issued, and when the plan is not the one this reconciler computes: it
+     * was edited, or made with other planning settings (spec 5.7).
      */
     applyJson(serializedPlan: string): Promise<ReconcileReport> {
         if (serializedPlan == null) {

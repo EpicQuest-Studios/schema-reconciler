@@ -1,6 +1,7 @@
 package tck
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -8,7 +9,7 @@ import (
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
 )
 
-// ---- C-34 … C-67 -------------------------------------------------------
+// ---- C-34 … C-68 -------------------------------------------------------
 
 func c34(s *suite) {
 	if !s.assumeKind(model.KindColumn) {
@@ -1322,5 +1323,67 @@ CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY fam
 	}, "expected a drop+create for the drifted class")
 	if got := s.reconcile(changed).Outcome; got != core.OutcomeUpToDate {
 		t.Errorf("re-run = %v", got)
+	}
+}
+
+func c68(s *suite) {
+	t := s.t
+	script := "CREATE TABLE a68 (id bigint); CREATE TABLE b68 (id bigint)"
+	issuer := s.reconciler(script, core.DefaultPolicy())
+	plan, err := issuer.Plan(s.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) < 2 {
+		t.Fatalf("changes = %v", plan.Changes)
+	}
+	before := s.snapshot().Fingerprint
+	for _, edit := range []struct {
+		name  string
+		apply func(changes []model.PlannedChange) []model.PlannedChange
+	}{
+		{"SQL added", func(changes []model.PlannedChange) []model.PlannedChange {
+			changes[0].Statements = append(slices.Clone(changes[0].Statements),
+				"CREATE TABLE "+s.qualified("smuggled")+" (id bigint)")
+			return changes
+		}},
+		{"a change removed", func(changes []model.PlannedChange) []model.PlannedChange {
+			changes = changes[1:]
+			for i := range changes {
+				changes[i].Order = i + 1
+			}
+			return changes
+		}},
+		{"every change removed", func([]model.PlannedChange) []model.PlannedChange {
+			return nil
+		}},
+		{"a safety class changed", func(changes []model.PlannedChange) []model.PlannedChange {
+			changes[0].Safety = model.SafetyRebuild
+			return changes
+		}},
+	} {
+		edited := *plan
+		edited.Changes = edit.apply(slices.Clone(plan.Changes))
+		t.Log(edit.name)
+		s.rejects(core.ErrStalePlan, func() error {
+			_, err := s.reconciler(script, core.DefaultPolicy()).
+				ApplyJSON(s.ctx, string(edited.ToJSON()))
+			return err
+		})
+		s.rejects(core.ErrStalePlan, func() error {
+			_, err := issuer.Apply(s.ctx, &edited)
+			return err
+		})
+		if after := s.snapshot().Fingerprint; after != before {
+			t.Errorf("%s: the target changed", edit.name)
+		}
+	}
+	report, err := s.reconciler(script, core.DefaultPolicy()).
+		ApplyJSON(s.ctx, string(plan.ToJSON()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != core.OutcomeReconciled {
+		t.Errorf("the unedited plan = %v", report.Outcome)
 	}
 }

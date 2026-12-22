@@ -346,14 +346,16 @@ export class Engine {
             if (this.externalPartitionMatchers.length !== 0) {
                 this.verifyPlan(plan, session.dialect, effectiveActual);
             }
+            let covered = this.planMeta.get(plan)?.coveredByParent;
+            if (covered === undefined) {
+                t = clock.now();
+                try {
+                    covered = this.recompute(plan, session, effectiveActual, desired);
+                } finally {
+                    clock.plan = clock.since(t);
+                }
+            }
             await this.notifyPlanned(plan, []);
-            const meta = this.planMeta.get(plan);
-            const covered = meta !== undefined
-                    ? meta.coveredByParent
-                    : PlanBuilder.coverageOf(
-                            session.dialect, this.namespace, plan.differences, desired,
-                            plan.changes, effectiveActual,
-                            [...this.renameHints, ...this.scriptHints]);
             const evaluation =
                     new PolicyEvaluator(session.dialect, this.policy)
                             .evaluate(plan, effectiveActual, desired, covered);
@@ -681,6 +683,25 @@ export class Engine {
                     + "': the desired state differs from the one this plan was issued for", plan);
         }
         return desired;
+    }
+
+    /**
+     * Refuses a plan this reconciler did not issue unless it is the one it
+     * computes for the same state (5.7): the fingerprints bind the two states,
+     * not the statements and safety classes the plan carries. Returns the
+     * covered children of the computed plan.
+     */
+    private recompute(plan: ReconcilePlan, session: Session,
+                      actual: SchemaSnapshot, desired: SchemaSnapshot): Built["coveredByParent"] {
+        const computed = this.buildPlan(session, actual, desired);
+        if (plan.toJson() !== computed.plan.toJson()) {
+            throw new StalePlanException("namespace '" + this.namespace + "': the plan is not the one"
+                    + " this reconciler computes for the same state, starting at "
+                    + firstMismatch(plan, computed.plan)
+                    + ": it was edited, or issued with other planning settings"
+                    + " or another library version", plan);
+        }
+        return computed.coveredByParent;
     }
 
     private unexpected(plan: ReconcilePlan): Difference[] {
@@ -1195,4 +1216,15 @@ class Session {
             }
         }
     }
+}
+
+/** Names the first change in which two plans differ. */
+function firstMismatch(given: ReconcilePlan, computed: ReconcilePlan): string {
+    for (let i = 0; i < Math.max(given.changes.length, computed.changes.length); i++) {
+        const [one, two] = [given.changes[i], computed.changes[i]];
+        if (JSON.stringify(one) !== JSON.stringify(two)) {
+            return "change " + (i + 1) + " (" + (one ?? two)!.target + ")";
+        }
+    }
+    return "its differences";
 }

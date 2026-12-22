@@ -1,6 +1,7 @@
 package reconciler
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -413,19 +414,19 @@ func (e *engine) applyOnce(ctx context.Context, plan *model.ReconcilePlan,
 				return ReconcileReport{}, err
 			}
 		}
-		if err := e.notifyPlanned(plan, nil); err != nil {
-			return ReconcileReport{}, err
-		}
 		var covered coverage
 		if meta, ok := e.planMeta.get(plan); ok {
 			covered = meta.coveredByParent
 		} else {
-			covered, err = coverageOf(session.dialect, e.namespace,
-				plan.Differences, desired.snapshot, plan.Changes, effectiveActual,
-				append(slices.Clone(e.renameHints), desired.hints...))
+			covered, err = timed(clock, &clock.plan, func() (coverage, error) {
+				return e.recompute(plan, session, effectiveActual, desired)
+			})
 			if err != nil {
 				return ReconcileReport{}, err
 			}
+		}
+		if err := e.notifyPlanned(plan, nil); err != nil {
+			return ReconcileReport{}, err
 		}
 		eval, err := evaluatePolicy(session.dialect, e.policy, plan, effectiveActual, desired.snapshot, covered)
 		if err != nil {
@@ -879,6 +880,46 @@ func (e *engine) desiredFor(ctx context.Context, plan *model.ReconcilePlan,
 			e.namespace), plan)
 	}
 	return desired, nil
+}
+
+// recompute refuses a plan this reconciler did not issue unless it is the one
+// it computes for the same state (spec 5.7): the fingerprints bind the two
+// states, not the statements and safety classes the plan carries. It returns
+// the covered children of the computed plan.
+func (e *engine) recompute(plan *model.ReconcilePlan, session *engineSession,
+	actual model.SchemaSnapshot, desired desiredAndHints) (coverage, error) {
+	computed, err := e.buildPlan(session, actual, desired.snapshot, desired.hints, desired.retires)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(plan.ToJSON(), computed.plan.ToJSON()) {
+		return nil, NewStalePlanError(fmt.Sprintf(
+			"namespace '%s': the plan is not the one this reconciler computes for the same state,"+
+				" starting at %s: it was edited, or issued with other planning settings"+
+				" or another library version",
+			e.namespace, firstMismatch(plan.Changes, computed.plan.Changes)), plan)
+	}
+	return computed.coveredByParent, nil
+}
+
+func firstMismatch(given, computed []model.PlannedChange) string {
+	for i := range max(len(given), len(computed)) {
+		if i < len(given) && i < len(computed) && sameChange(given[i], computed[i]) {
+			continue
+		}
+		change := computed
+		if i < len(given) {
+			change = given
+		}
+		return fmt.Sprintf("change %d (%s)", i+1, change[i].Target)
+	}
+	return "its differences"
+}
+
+func sameChange(a, b model.PlannedChange) bool {
+	one, _ := a.MarshalJSON()
+	two, _ := b.MarshalJSON()
+	return bytes.Equal(one, two)
 }
 
 func unexpectedDifferences(plan *model.ReconcilePlan) []model.Difference {

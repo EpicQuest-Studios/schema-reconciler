@@ -357,8 +357,10 @@ func (r *SchemaReconciler) Apply(ctx context.Context, plan *model.ReconcilePlan)
 }
 
 // ApplyJSON applies a plan serialised by ReconcilePlan.ToJSON — the
-// machine-readable counterpart of Apply. It fails on invalid JSON or when
-// the target changed since the plan was issued.
+// machine-readable counterpart of Apply. It fails on invalid JSON,
+// when the target or the desired state changed since the plan was issued, and
+// when the plan is not the one this reconciler computes: it was edited, or
+// made with other planning settings (spec 5.7).
 func (r *SchemaReconciler) ApplyJSON(ctx context.Context, serializedPlan string) (ReconcileReport, error) {
 	return r.engine.ApplyJSON(ctx, serializedPlan)
 }

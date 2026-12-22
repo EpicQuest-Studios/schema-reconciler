@@ -89,7 +89,7 @@ public final class SchemaReconciler {
     /** Applies a plan previously returned by plan(); fails if the target has changed since. */
     public ReconcileReport apply(ReconcilePlan plan) { ... }
 
-    /** Deserialises a JSON plan produced by ReconcilePlan.toJson() and applies it (4.4). */
+    /** Deserialises a JSON plan produced by ReconcilePlan.toJson() and applies it if it is the plan this reconciler computes (4.4, 5.7). */
     public ReconcileReport applyJson(String serializedPlan) { ... }
 
     /** Reads the target namespace under the lock and returns an equivalent desired-state script. */
@@ -559,7 +559,7 @@ The PostgreSQL implementation is `studio.epicquest.schema.reconciler.postgresql.
 
 ## Conformance suite
 
-`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-67 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
+`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-68 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
 
 ## Compatibility
 

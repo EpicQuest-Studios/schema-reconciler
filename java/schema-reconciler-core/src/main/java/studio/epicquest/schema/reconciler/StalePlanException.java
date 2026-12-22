@@ -3,7 +3,10 @@ package studio.epicquest.schema.reconciler;
 import java.util.Optional;
 import studio.epicquest.schema.reconciler.model.ReconcilePlan;
 
-/** The target changed between {@code plan()} and {@code apply()} (spec 7). */
+/**
+ * The target or the desired state changed between {@code plan()} and
+ * {@code apply()}, or the plan is not the one this reconciler computes (spec 7).
+ */
 public class StalePlanException extends SchemaReconcilerException {
 
     private final ReconcilePlan plan;

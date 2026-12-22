@@ -37,7 +37,7 @@ adapter for its driver (see `@epicquest-studios/schema-reconciler-postgresql` fo
   for automatic dialect selection
 
 Dialect authors implement the `Dialect` SPI and validate against
-`@epicquest-studios/schema-reconciler-tck` (scenarios C-01…C-67).
+`@epicquest-studios/schema-reconciler-tck` (scenarios C-01…C-68).
 
 Requires Node ≥ 22.18 (packages ship compiled ESM + `.d.ts`; the
 workspace itself runs sources under native type stripping).

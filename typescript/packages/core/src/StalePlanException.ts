@@ -1,7 +1,10 @@
 import { SchemaReconcilerException } from "./SchemaReconcilerException.ts";
 import type { ReconcilePlan } from "./model/ReconcilePlan.ts";
 
-/** The target changed between {@code plan()} and {@code apply()} (spec 7). */
+/**
+ * The target or the desired state changed between {@code plan()} and
+ * {@code apply()}, or the plan is not the one this reconciler computes (spec 7).
+ */
 export class StalePlanException extends SchemaReconcilerException {
 
     /** The stale plan, when the failure is bound to one. */

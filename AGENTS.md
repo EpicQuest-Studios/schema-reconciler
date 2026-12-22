@@ -4,7 +4,7 @@ Vendor-neutral, language-neutral, declarative, data-safe schema reconciler (spec
 
 ## Layout
 
-- `java/` — Maven aggregator (Java 25, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-67+, automatic module).
+- `java/` — Maven aggregator (Java 25, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-68+, automatic module).
 - `typescript/` — npm workspaces (Node ≥ 22.18) implementing `@epicquest-studios/schema-reconciler-{core,postgresql,sqlite,tck}` under `typescript/BINDING.md`. `pg` is a PostgreSQL test-only devDep and SQLite uses built-in `node:sqlite` — third-party runtime deps are zero.
 - `go/` — Go module `github.com/EpicQuest-Studios/schema-reconciler/go` (Go ≥ 1.26) implementing `core`, `core/model`, `core/spi`, `postgresql`, `sqlite` and `tck` under `go/BINDING.md`. `pgx` and `modernc.org/sqlite` are test-only — runtime deps are zero; `go/sqlite` uses the standard-library `database/sql` surface with a caller-supplied driver.
 - `sql/postgresql/` — shared PostgreSQL catalog SQL queries loaded by Java (Maven resource), TypeScript (`dist/sql/postgresql`) and Go (`//go:embed` copy synced into `go/postgresql/internal/queries/sql/`).
