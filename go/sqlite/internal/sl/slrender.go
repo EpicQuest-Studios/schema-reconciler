@@ -9,6 +9,8 @@ import (
 )
 
 var rebuildLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true}
+var tableRebuildHazard = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true,
+	Notes: []string{"run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions"}}
 var validatesLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true, ValidatesRows: true}
 
 func mkchange(target model.ObjectId, action model.ChangeAction, safety model.ChangeSafety,
@@ -319,7 +321,7 @@ func renderUnexpected(id model.ObjectId, have model.SchemaObject, desired, actua
 				return nil, err
 			}
 			return mkchange(id, model.ChangeDrop, safety, stmts, nil,
-				reason+" (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", rebuildLock)
+				reason+" (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", tableRebuildHazard)
 		}
 	}
 	if id.Kind == model.KindCheck && Alter353Runtime() && namedConstraint(have) {
@@ -340,7 +342,7 @@ func renderUnexpected(id model.ObjectId, have model.SchemaObject, desired, actua
 			if err != nil {
 				return nil, err
 			}
-			return mkchange(id, model.ChangeDrop, model.SafetyDestructive, stmts, nil, reason, rebuildLock)
+			return mkchange(id, model.ChangeDrop, model.SafetyDestructive, stmts, nil, reason, tableRebuildHazard)
 		}
 	}
 	drop := have.Attributes[DropSQL]
@@ -362,7 +364,7 @@ func rebuild(id model.ObjectId, want model.SchemaObject, desired, actual model.S
 	}
 	expected := want.Definition
 	return onechange(id, model.ChangeAlter, model.SafetyDestructive, stmts, &expected,
-		reason+" (atomic table rebuild)", rebuildLock), nil
+		reason+" (atomic table rebuild)", tableRebuildHazard), nil
 }
 
 // TableRebuildStatements implements SQLite's documented replacement-table ordering,
@@ -404,6 +406,15 @@ func TableRebuildStatements(table string, desired, actual model.SchemaSnapshot,
 		stmts = append(stmts, "INSERT INTO "+NamespaceToken+"."+QuoteIdentifier(temp)+
 			" ("+list+") SELECT "+list+" FROM "+NamespaceToken+"."+QuoteIdentifier(table))
 	}
+	if isAutoincrement(table, desired) && isAutoincrement(table, actual) {
+		// the copy only knows the surviving rows; keep the old high-water mark
+		// so that ids of deleted rows are never handed out again
+		sequence := NamespaceToken + ".sqlite_sequence"
+		stmts = append(stmts,
+			"DELETE FROM "+sequence+" WHERE name = "+StringLiteral(temp),
+			"INSERT INTO "+sequence+" (name, seq) SELECT "+StringLiteral(temp)+
+				", seq FROM "+sequence+" WHERE name = "+StringLiteral(table))
+	}
 	recreation, err := recreationDependents(table, desired)
 	if err != nil {
 		return nil, err
@@ -429,6 +440,15 @@ func TableRebuildStatements(table string, desired, actual model.SchemaSnapshot,
 		stmts[i] = bindSQL(stmts[i], namespace)
 	}
 	return stmts, nil
+}
+
+func isAutoincrement(table string, snapshot model.SchemaSnapshot) bool {
+	for id, obj := range snapshot.Objects {
+		if id.Kind == model.KindColumn && id.Parent == table && obj.Attributes[Autoincrement] == "true" {
+			return true
+		}
+	}
+	return false
 }
 
 func commonColumns(table string, desired, actual model.SchemaSnapshot) []string {

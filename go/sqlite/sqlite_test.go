@@ -6,7 +6,9 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	core "github.com/EpicQuest-Studios/schema-reconciler/go/core"
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
@@ -309,5 +311,268 @@ func TestUniqueConstraintNameContainingCheckUsesScratchRebuild(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("unique constraint was not created; count=%d", count)
+	}
+}
+
+const (
+	fkParent        = "CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);"
+	fkParentRebuilt = "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER);"
+)
+
+func fkChild(onDelete string) string {
+	return "CREATE TABLE c(id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id) " + onDelete + ");"
+}
+
+// openPooledDB pins the pool to one connection, so a setting a run leaves
+// behind is visible to the next statement.
+func openPooledDB(t *testing.T, setup string) *sql.DB {
+	t.Helper()
+	db := openFileDB(t)
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(setup); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func queryInt(t *testing.T, db *sql.DB, query string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
+func applyAll() core.ReconcilePolicy {
+	return core.DefaultPolicy().WithDestructive(core.DecisionApply)
+}
+
+func reconcileWithHook(t *testing.T, db *sql.DB, script string, phase core.HookPhase,
+	run func(context.Context, core.HookContext) error) error {
+	t.Helper()
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+		DesiredState(core.DesiredStateOfScript(script)).Policy(applyAll()).
+		Hook(core.SchemaHook{ID: "hook", Phase: phase, Run: run}).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Reconcile(context.Background())
+	return err
+}
+
+func TestRebuildingAParentKeepsChildRows(t *testing.T) {
+	for _, action := range []string{"ON DELETE CASCADE", "ON DELETE SET NULL", "ON DELETE SET DEFAULT", ""} {
+		t.Run("action "+action, func(t *testing.T) {
+			db := openPooledDB(t, "PRAGMA foreign_keys = ON;"+fkParent+fkChild(action)+
+				"INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);")
+			if err := reconcileScript(t, db, fkParentRebuilt+fkChild(action), applyAll()); err != nil {
+				t.Fatal(err)
+			}
+			if n := queryInt(t, db, "SELECT count(*) FROM c WHERE id = 10 AND p_id = 1"); n != 1 {
+				t.Fatal("the child row was changed or deleted")
+			}
+			if queryInt(t, db, "PRAGMA foreign_keys") != 1 {
+				t.Fatal("enforcement must be restored")
+			}
+		})
+	}
+}
+
+func TestForeignKeyEnforcementIsRestoredAfterAFailedRun(t *testing.T) {
+	db := openPooledDB(t, "PRAGMA foreign_keys = ON;"+fkParent)
+	if err := reconcileScript(t, db, "CREATE TABLE broken(", applyAll()); err == nil {
+		t.Fatal("a broken script must fail")
+	}
+	if queryInt(t, db, "PRAGMA foreign_keys") != 1 {
+		t.Fatal("enforcement must be restored")
+	}
+}
+
+func TestDisabledForeignKeysStayDisabled(t *testing.T) {
+	db := openPooledDB(t, "PRAGMA foreign_keys = OFF;"+fkParent)
+	if err := reconcileScript(t, db, fkParentRebuilt, applyAll()); err != nil {
+		t.Fatal(err)
+	}
+	if queryInt(t, db, "PRAGMA foreign_keys") != 0 {
+		t.Fatal("the caller's setting must not change")
+	}
+}
+
+func TestPostCommitHooksRunWithForeignKeysEnforcedAgain(t *testing.T) {
+	db := openPooledDB(t, "PRAGMA foreign_keys = ON;"+fkParent)
+	enforced := -1
+	if err := reconcileWithHook(t, db, fkParentRebuilt, core.HookPostCommit,
+		func(ctx context.Context, hc core.HookContext) error {
+			return hc.Conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enforced)
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if enforced != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", enforced)
+	}
+}
+
+func TestHookThatOrphansChildRowsFailsAndRollsBack(t *testing.T) {
+	script := fkParent + fkChild("ON DELETE CASCADE")
+	db := openPooledDB(t, "PRAGMA foreign_keys = ON;"+script+
+		"INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);")
+	err := reconcileWithHook(t, db, script, core.HookPreApply,
+		func(ctx context.Context, hc core.HookContext) error {
+			_, err := hc.Conn.ExecContext(ctx, "DELETE FROM p")
+			return err
+		})
+	if err == nil || !strings.Contains(strings.ToLower(errors.Unwrap(err).Error()), "foreign key") {
+		t.Fatalf("err = %v, want a foreign key failure", err)
+	}
+	if queryInt(t, db, "SELECT count(*) FROM p") != 1 {
+		t.Fatal("the hook's delete must be rolled back")
+	}
+	if queryInt(t, db, "PRAGMA foreign_keys") != 1 {
+		t.Fatal("enforcement must be restored")
+	}
+}
+
+func TestRebuildKeepsTheAutoincrementHighWaterMark(t *testing.T) {
+	db := openPooledDB(t, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);"+
+		"INSERT INTO t(v) VALUES('1'), ('2'); DELETE FROM t;")
+	if err := reconcileScript(t, db,
+		"CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER);", applyAll()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO t(v) VALUES(3)"); err != nil {
+		t.Fatal(err)
+	}
+	if id := queryInt(t, db, "SELECT id FROM t"); id != 3 {
+		t.Fatalf("id = %d, want 3: a deleted id was reused", id)
+	}
+}
+
+func TestPruningAReferencedParentFailsAndRollsBack(t *testing.T) {
+	db := openPooledDB(t, "PRAGMA foreign_keys = ON;"+fkParent+fkChild("ON DELETE CASCADE")+
+		"INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);")
+	if err := reconcileScript(t, db, fkChild("ON DELETE CASCADE"), applyAll().WithPrune(true)); err == nil {
+		t.Fatal("pruning a parent with child rows must fail")
+	}
+	if queryInt(t, db, "SELECT count(*) FROM c JOIN p ON p.id = c.p_id") != 1 {
+		t.Fatal("the run must be rolled back")
+	}
+	if queryInt(t, db, "PRAGMA foreign_keys") != 1 {
+		t.Fatal("enforcement must be restored")
+	}
+}
+
+// plainConn hides the adapter's optional methods, like a caller's own wrapper.
+type plainConn struct{ spi.Conn }
+
+type plainDB struct{ spi.DB }
+
+func (d plainDB) Conn(ctx context.Context) (spi.Conn, error) {
+	c, err := d.DB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return plainConn{c}, nil
+}
+
+func TestWrapperWithoutSuspendForeignKeysStillKeepsChildRows(t *testing.T) {
+	db := openPooledDB(t, "PRAGMA foreign_keys = ON;"+fkParent+fkChild("ON DELETE CASCADE")+
+		"INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);")
+	scratch := openFileDB(t)
+	r, err := core.NewBuilder().DataSource(plainDB{sqlite.NewDB(db)}).
+		ScratchDataSource(sqlite.NewDB(scratch)).Namespace("main").Dialect(sqlite.New()).
+		DesiredState(core.DesiredStateOfScript(fkParentRebuilt + fkChild("ON DELETE CASCADE"))).
+		Policy(applyAll()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queryInt(t, db, "SELECT count(*) FROM c") != 1 {
+		t.Fatal("the child row was deleted")
+	}
+	if queryInt(t, db, "PRAGMA foreign_keys") != 1 {
+		t.Fatal("enforcement must be restored")
+	}
+}
+
+// holdReader opens a read transaction on the database file from another
+// connection; COMMIT must wait for it in rollback-journal mode.
+func holdReader(t *testing.T, path string) (release func()) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("BEGIN; SELECT count(*) FROM sqlite_schema"); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release = func() { once.Do(func() { db.Close() }) }
+	t.Cleanup(release)
+	return release
+}
+
+func openBusyDB(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "busy.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("CREATE TABLE seed(id integer); PRAGMA busy_timeout = 7"); err != nil {
+		t.Fatal(err)
+	}
+	return db, path
+}
+
+func reconcileWithin(t *testing.T, db *sql.DB, timeout time.Duration) error {
+	t.Helper()
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+		DesiredState(core.DesiredStateOfScript("CREATE TABLE seed(id integer); CREATE TABLE t(id integer)")).
+		LockTimeout(timeout).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Reconcile(context.Background())
+	return err
+}
+
+func TestCommitWaitsForAnotherConnectionsReader(t *testing.T) {
+	db, path := openBusyDB(t)
+	release := holdReader(t, path)
+	time.AfterFunc(300*time.Millisecond, release)
+	if err := reconcileWithin(t, db, 10*time.Second); err != nil {
+		t.Fatalf("%v (cause %v)", err, errors.Unwrap(err))
+	}
+	if queryInt(t, db, "SELECT count(*) FROM sqlite_schema WHERE name = 't'") != 1 {
+		t.Fatal("t was not created")
+	}
+	if n := queryInt(t, db, "PRAGMA busy_timeout"); n != 7 {
+		t.Fatalf("busy_timeout = %d, want the caller's 7", n)
+	}
+}
+
+func TestCommitGivesUpAfterTheLockTimeout(t *testing.T) {
+	db, path := openBusyDB(t)
+	release := holdReader(t, path)
+	start := time.Now()
+	err := reconcileWithin(t, db, 300*time.Millisecond)
+	if err == nil || !strings.Contains(errors.Unwrap(err).Error(), "locked") {
+		t.Fatalf("err = %v, want a locked database", err)
+	}
+	if waited := time.Since(start); waited < 250*time.Millisecond {
+		t.Fatalf("gave up after %s, before the lock timeout", waited)
+	}
+	release()
+	if queryInt(t, db, "SELECT count(*) FROM sqlite_schema WHERE name = 't'") != 0 {
+		t.Fatal("the run must be rolled back")
+	}
+	if n := queryInt(t, db, "PRAGMA busy_timeout"); n != 7 {
+		t.Fatalf("busy_timeout = %d, want the caller's 7", n)
 	}
 }

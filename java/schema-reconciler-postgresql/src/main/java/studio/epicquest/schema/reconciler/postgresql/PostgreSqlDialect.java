@@ -119,7 +119,19 @@ public final class PostgreSqlDialect implements Dialect {
     public void bindSessionNamespace(Connection connection, String namespace) throws SQLException {
         try (Statement s = connection.createStatement()) {
             s.execute("SET LOCAL search_path = " + PgIdentifiers.quote(namespace));
+            if (!PgIdentifiers.isScratchName(namespace)) {
+                // a string-body SQL function may call one the plan creates
+                // later, and records no dependency to order by; the scratch
+                // load has already validated every body
+                s.execute("SET LOCAL check_function_bodies = off");
+            }
         }
+    }
+
+    /** An enum label another change uses must be committed first (A.6). */
+    @Override
+    public boolean commitsFirst(PlannedChange change, List<PlannedChange> applying) {
+        return PgRender.addsUsedLabel(change, applying);
     }
 
     @Override

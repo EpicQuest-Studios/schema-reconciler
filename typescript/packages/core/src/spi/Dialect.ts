@@ -130,6 +130,18 @@ export interface Dialect {
                     targetNamespace: string): Promise<void>;
 
     /**
+     * Whether this change must commit before the other changes of the run can
+     * use its result (for example a PostgreSQL enum label, which stays unusable
+     * until the transaction that added it commits). The core then executes such
+     * changes first, in plan order, commits them, and applies the rest in a new
+     * transaction; a later failure leaves them applied. `applying` holds the
+     * transactional changes this run applies, `change` included. Only a dialect
+     * whose namespace lock survives a commit may return true. The default is
+     * false.
+     */
+    commitsFirst?(change: PlannedChange, applying: readonly PlannedChange[]): boolean;
+
+    /**
      * Renders an explicit rename (spec 5.5.1): {@code from} exists in
      * {@code actual}, {@code to} is its desired identity. The default
      * implementation throws {@link PlanningException} — dialects without a

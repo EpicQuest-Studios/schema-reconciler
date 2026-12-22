@@ -408,6 +408,37 @@ func driftedMatview(id model.ObjectId, want model.SchemaObject,
 			statements, defOf(want), reason, false, lockExclusive)}, nil
 }
 
+var addValue = regexp.MustCompile(`(?s)^ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')$`)
+
+// AddsUsedLabel reports whether applying[index] appends an enum label whose
+// literal another applied change mentions. PostgreSQL rejects a new label
+// until it is committed. A type the same run renames keeps its transaction:
+// the label cannot precede the rename.
+func AddsUsedLabel(index int, applying []model.PlannedChange) bool {
+	change := applying[index]
+	if change.Target.Kind != model.KindType || change.Action != model.ChangeAlter {
+		return false
+	}
+	var others strings.Builder
+	for i, other := range applying {
+		if i == index {
+			continue
+		}
+		if other.Target == change.Target {
+			return false
+		}
+		others.WriteString(strings.Join(other.Statements, "\n"))
+	}
+	for _, statement := range change.Statements {
+		m := addValue.FindStringSubmatch(statement)
+		if m != nil && (strings.Contains(others.String(), m[1]) ||
+			strings.Contains(others.String(), strings.ReplaceAll(m[1], `\`, `\\`))) {
+			return true
+		}
+	}
+	return false
+}
+
 // driftedEnum — A.6: an enum's labels append in place — a pure in-order
 // suffix addition renders one `ALTER TYPE ... ADD VALUE` per new label
 // (`ADDITIVE`); a removed or reordered label cannot be altered

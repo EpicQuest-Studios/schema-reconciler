@@ -25,7 +25,7 @@ The packages have zero runtime dependencies. Published packages ship compiled ES
 
 Every API or SPI operation that performs I/O returns a `Promise` and is awaited at the same point at which a synchronous implementation would block. This applies to `SqlConnection` operations, dialect catalog/script methods, `plan()`, `planTimed()`, `reconcile()`, `apply()`, `applyJson()` and `dump()`. Phase order, error types and listener callbacks are unchanged.
 
-`Dialect.supports`, `coreMajorVersion`, `capabilities`, `render`, `renderWithActual`, `coveredByCompoundChange`, `renderRename`, `dumpStatements`, `quoteIdentifier`, `coveredChildren` and `nameScopes` are synchronous, matching their non-I/O character. `ReconcileListener` callbacks may return `void` or `Promise<void>` and are always awaited before the run continues.
+`Dialect.supports`, `coreMajorVersion`, `capabilities`, `render`, `renderWithActual`, `coveredByCompoundChange`, `commitsFirst`, `renderRename`, `dumpStatements`, `quoteIdentifier`, `coveredChildren` and `nameScopes` are synchronous, matching their non-I/O character. `ReconcileListener` callbacks may return `void` or `Promise<void>` and are always awaited before the run continues.
 
 ## Platform type mapping
 
@@ -77,7 +77,7 @@ The dialect is driver-agnostic and operates against `SqlDataSource`/`SqlConnecti
 
 ## SQLite driver integration
 
-`SqliteDialect` implements the SQLite profile of [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile). Applications do not need to write a driver adapter: `SqliteDataSource` and `SqliteConnection` adapt Node's built-in `DatabaseSync` from `node:sqlite` and add no third-party runtime dependency. `SqliteDataSource` is constructed with a database file path or a `() => DatabaseSync` factory; `SqliteDataSource.memory()` is the in-memory form, with each connection owning a distinct database. `SqliteConnection.memory()` and `SqliteConnection.file(path)` wrap individual sessions.
+`SqliteDialect` implements the SQLite profile of [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile). Applications do not need to write a driver adapter: `SqliteDataSource` and `SqliteConnection` adapt Node's built-in `DatabaseSync` from `node:sqlite` and add no third-party runtime dependency. `SqliteDataSource` is constructed with a database file path or a `() => DatabaseSync` factory; `SqliteDataSource.memory()` is the in-memory form, with each connection owning a distinct database. `SqliteConnection.memory()` and `SqliteConnection.file(path)` wrap individual sessions. A custom `SqlConnection` that wraps a `SqliteConnection` should forward its `deferDetach`, `suspendForeignKeys` and `waitOnCommit` methods (SPEC.md D.3).
 
 The ordinary SQLite target namespace is `main` and is passed explicitly to the builder. An attached database's schema name may also be reconciled when the application attaches the same database under the same name on every connection. `SqliteDatabaseMetadata` extends `DatabaseMetadata` with the exact `sqliteVersion`; `SqliteDialect.supports` fails closed when that version is absent or below 3.37.0. The engine version also gates native SQLite 3.53.0 `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` and named `CHECK` constraint rendering; older supported engines use the generalized table rebuild. SQLite 3.54.0+ rowid-alias column prohibitions are runtime-gated as well: direct add/drop/rename column DDL for `ROWID`, `_ROWID_` and `OID` is avoided.
 

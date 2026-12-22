@@ -355,10 +355,14 @@ export class Engine {
         const hooksEligible = plan.changes.length === 0 || anyApply;
         const applyStart = clock.now();
         try {
+            const committed = await this.applyCommitsFirst(session, plan, evaluation, applied);
             if (hooksEligible) {
                 await this.runHooks(session, "PRE_APPLY", plan, applied);
             }
             for (let change of plan.changes) {
+                if (committed.has(change)) {
+                    continue;
+                }
                 if (evaluation.decisions.get(change) === Decision.APPLY) {
                     if (change.nonTransactional) {
                         deferred.push(change);
@@ -423,6 +427,29 @@ export class Engine {
                         : ReconcileOutcome.REPORTED_ONLY)
                 : ReconcileOutcome.RECONCILED;
         return { outcome, applied, reported };
+    }
+
+    /**
+     * Applies and commits the changes whose result the rest of the run could
+     * not use before a commit, then continues in a new transaction (5.1).
+     */
+    private async applyCommitsFirst(session: Session, plan: ReconcilePlan,
+                                    evaluation: Evaluation,
+                                    applied: PlannedChange[]): Promise<Set<PlannedChange>> {
+        const dialect = session.dialect;
+        if (dialect.commitsFirst === undefined || !dialect.capabilities().transactionalDdl) {
+            return new Set();
+        }
+        const applying = plan.changes.filter(change => !change.nonTransactional
+                && evaluation.decisions.get(change) === Decision.APPLY);
+        const first = new Set(applying.filter(change => dialect.commitsFirst!(change, applying)));
+        for (const change of first) {
+            await this.executeChange(session, change, applied);
+        }
+        if (first.size > 0) {
+            await session.commitAndContinue();
+        }
+        return first;
     }
 
     /** Runs the deterministic hook slice of one phase, including run-once bookkeeping. */
@@ -550,7 +577,12 @@ export class Engine {
         if (meta !== undefined) {
             return meta.desired;
         }
-        return this.loadDesired(session);
+        const desired = await this.loadDesired(session);
+        if (desired.fingerprint !== plan.desiredFingerprint) {
+            throw new StalePlanException("namespace '" + this.namespace
+                    + "': the desired state differs from the one this plan was issued for", plan);
+        }
+        return desired;
     }
 
     private unexpected(plan: ReconcilePlan): Difference[] {
@@ -884,15 +916,19 @@ class Session {
         const namespace = this.config.namespace;
         try {
             await this.dialect.acquireLock(this.conn, namespace, this.config.lockTimeout);
-            if (this.config.statementTimeout !== undefined) {
-                await this.dialect.statementTimeout?.(this.conn, this.config.statementTimeout);
-            }
+            await this.boundStatements();
         } catch (e) {
             if (e instanceof LockTimeoutException) {
                 throw e;
             }
             throw new SchemaReconcilerException(
                     "namespace '" + namespace + "': could not acquire the reconcile lock", e);
+        }
+    }
+
+    private async boundStatements(): Promise<void> {
+        if (this.config.statementTimeout !== undefined) {
+            await this.dialect.statementTimeout?.(this.conn, this.config.statementTimeout);
         }
     }
 
@@ -934,6 +970,23 @@ class Session {
             throw new SchemaReconcilerException(
                     "namespace '" + this.config.namespace + "': commit failed", e);
         }
+    }
+
+    /**
+     * Commits and opens a new transaction with the same transaction-scoped
+     * settings. The auto-commit round trip begins it on every adapter.
+     */
+    async commitAndContinue(): Promise<void> {
+        await this.commit();
+        await this.autoCommit(true);
+        await this.autoCommit(false);
+        try {
+            await this.boundStatements();
+        } catch (e) {
+            throw new SchemaReconcilerException("namespace '" + this.config.namespace
+                    + "': could not bound the statement time", e);
+        }
+        await this.bindNamespace();
     }
 
     /** Switches the connection's auto-commit mode for the non-transactional phase. */

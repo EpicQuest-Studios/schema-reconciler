@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	core "github.com/EpicQuest-Studios/schema-reconciler/go/core"
@@ -91,35 +93,82 @@ func sqliteBusy(err error) bool {
 		strings.Contains(s, "IS LOCKED")
 }
 
-func (Dialect) AcquireLock(ctx context.Context, conn spi.Conn, namespace string, timeout time.Duration) error {
-	if timeout < 0 {
-		timeout = 0
+type foreignKeySuspender interface {
+	SuspendForeignKeys(ctx context.Context, namespace string) error
+}
+
+// lockState is what AcquireLock changed on a connection and ReleaseLock
+// restores.
+type lockState struct {
+	busyTimeout int
+	// foreignKeys is set for a connection whose adapter cannot restore
+	// foreign-key enforcement itself.
+	foreignKeys bool
+}
+
+var lockStates sync.Map // spi.Conn -> lockState
+
+// suspendForeignKeys switches enforcement off for the run. A table rebuild
+// drops the old table, which would fire ON DELETE actions on its children.
+// The pragma is a no-op inside a transaction, so this must happen before
+// BEGIN, when it is not yet known whether the plan rebuilds.
+func suspendForeignKeys(ctx context.Context, conn spi.Conn, namespace string) (restore bool, err error) {
+	if s, ok := conn.(foreignKeySuspender); ok {
+		return false, s.SuspendForeignKeys(ctx, namespace)
 	}
-	row := conn.QueryRowContext(ctx, "PRAGMA busy_timeout")
-	previous := 0
-	_ = row.Scan(&previous)
-	restore := func() {
-		_, _ = conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.Itoa(previous))
+	enforced := 0
+	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enforced); err != nil {
+		return false, err
 	}
-	millis := timeout.Milliseconds()
-	if millis > 2147483647 {
-		millis = 2147483647
+	if enforced != 1 {
+		return false, nil
 	}
-	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(millis, 10)); err != nil {
+	_, err = conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	return err == nil, err
+}
+
+func (d Dialect) AcquireLock(ctx context.Context, conn spi.Conn, namespace string, timeout time.Duration) error {
+	foreignKeys, err := suspendForeignKeys(ctx, conn, namespace)
+	if err != nil {
 		return err
 	}
-	_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-	restore()
+	previous := 0
+	_ = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&previous)
+	// the timeout stays raised until ReleaseLock: COMMIT waits for other
+	// connections' readers as BEGIN IMMEDIATE waits for their writers
+	lockStates.Store(conn, lockState{busyTimeout: previous, foreignKeys: foreignKeys})
+	millis := min(max(timeout.Milliseconds(), 0), 2147483647)
+	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.FormatInt(millis, 10)); err == nil {
+		_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	}
 	if err == nil {
 		return nil
 	}
+	_ = d.ReleaseLock(ctx, conn, namespace)
 	if sqliteBusy(err) {
 		return core.NewLockTimeoutErrorf("timeout acquiring SQLite write lock on namespace %s", namespace).WithCause(err)
 	}
 	return err
 }
 
-func (Dialect) ReleaseLock(ctx context.Context, conn spi.Conn, namespace string) error { return nil }
+// ReleaseLock restores the settings AcquireLock changed. There is no lock to
+// release: SQLite's are transaction-scoped.
+func (Dialect) ReleaseLock(ctx context.Context, conn spi.Conn, namespace string) error {
+	value, ok := lockStates.LoadAndDelete(conn)
+	if !ok {
+		return nil
+	}
+	state := value.(lockState)
+	// the caller's context may be cancelled; settings must not leak into a
+	// pooled connection
+	ctx = context.WithoutCancel(ctx)
+	_, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.Itoa(state.busyTimeout))
+	if state.foreignKeys {
+		_, fkErr := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+		err = errors.Join(err, fkErr)
+	}
+	return err
+}
 
 func (Dialect) CreateScratchNamespace(ctx context.Context, conn spi.Conn, targetNamespace string) (string, error) {
 	var seed [8]byte
@@ -272,7 +321,15 @@ type Conn struct {
 	autoCommit bool
 	inTx       bool
 	detach     []string
+	suspended  *suspension
 	closed     bool
+}
+
+// suspension records a run with foreign-key enforcement switched off.
+type suspension struct {
+	namespace    string
+	changes      int64
+	droppedTable bool
 }
 
 func NewConn(c *sql.Conn) spi.Conn { return &Conn{conn: c, autoCommit: true} }
@@ -297,11 +354,16 @@ func (c *Conn) QueryRowContext(ctx context.Context, q string, args ...any) spi.R
 	return c.conn.QueryRowContext(ctx, q, args...)
 }
 
+var dropTableRE = regexp.MustCompile(`(?i)\bDROP\s+TABLE\b`)
+
 var beginImmediateRE = regexp.MustCompile(`^\s*BEGIN\s+IMMEDIATE\b`)
 
 func (c *Conn) trackBefore(q string) {}
 func (c *Conn) trackAfter(q string, err error) {
 	u := strings.ToUpper(strings.TrimSpace(q))
+	if c.suspended != nil && dropTableRE.MatchString(q) {
+		c.suspended.droppedTable = true
+	}
 	if err == nil && beginImmediateRE.MatchString(q) {
 		c.inTx = true
 	}
@@ -328,15 +390,18 @@ func (c *Conn) SetAutoCommit(ctx context.Context, on bool) error {
 }
 func (c *Conn) Commit(ctx context.Context) error {
 	if !c.inTx {
-		if err := c.flushDetach(ctx); err != nil {
+		if err := c.afterTransaction(ctx); err != nil {
 			return err
 		}
 		return nil
 	}
+	if err := c.checkForeignKeys(ctx); err != nil {
+		return err
+	}
 	_, err := c.conn.ExecContext(ctx, "COMMIT")
 	if err == nil || strings.Contains(strings.ToLower(err.Error()), "no transaction is active") {
 		c.inTx = false
-		if err := c.flushDetach(ctx); err != nil {
+		if err := c.afterTransaction(ctx); err != nil {
 			return err
 		}
 		return nil
@@ -345,7 +410,7 @@ func (c *Conn) Commit(ctx context.Context) error {
 }
 func (c *Conn) Rollback(ctx context.Context) error {
 	if !c.inTx {
-		if err := c.flushDetach(ctx); err != nil {
+		if err := c.afterTransaction(ctx); err != nil {
 			return err
 		}
 		return nil
@@ -353,7 +418,7 @@ func (c *Conn) Rollback(ctx context.Context) error {
 	_, err := c.conn.ExecContext(ctx, "ROLLBACK")
 	if err == nil || strings.Contains(strings.ToLower(err.Error()), "no transaction is active") {
 		c.inTx = false
-		if err := c.flushDetach(ctx); err != nil {
+		if err := c.afterTransaction(ctx); err != nil {
 			return err
 		}
 		return nil
@@ -361,6 +426,90 @@ func (c *Conn) Rollback(ctx context.Context) error {
 	return err
 }
 func (c *Conn) DeferDetach(namespace string) { c.detach = append(c.detach, namespace) }
+
+// SuspendForeignKeys switches foreign-key enforcement off until the
+// transaction the dialect is about to begin ends (SPEC.md D.3). It is a no-op
+// when enforcement is already off.
+func (c *Conn) SuspendForeignKeys(ctx context.Context, namespace string) error {
+	enforced := 0
+	if err := c.conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enforced); err != nil {
+		return err
+	}
+	if c.suspended != nil || enforced != 1 {
+		return nil
+	}
+	changes, err := c.totalChanges(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := c.conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+		return err
+	}
+	c.suspended = &suspension{namespace: namespace, changes: changes}
+	return nil
+}
+
+func (c *Conn) totalChanges(ctx context.Context) (int64, error) {
+	var n int64
+	err := c.conn.QueryRowContext(ctx, "SELECT total_changes()").Scan(&n)
+	return n, err
+}
+
+// checkForeignKeys stands in for the suspended enforcement: nothing orphaned
+// is committed.
+func (c *Conn) checkForeignKeys(ctx context.Context) error {
+	if c.suspended == nil {
+		return nil
+	}
+	if !c.suspended.droppedTable {
+		changes, err := c.totalChanges(ctx)
+		if err != nil || changes == c.suspended.changes {
+			return err
+		}
+	}
+	rows, err := c.conn.QueryContext(ctx,
+		"PRAGMA "+sl.QuoteIdentifier(c.suspended.namespace)+".foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("foreign key check before commit: %w", err)
+	}
+	defer rows.Close()
+	count := 0
+	var table, parent string
+	for rows.Next() {
+		if count++; count == 1 {
+			var rowid, fkid any
+			if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
+				return err
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count > 0 {
+		return fmt.Errorf("foreign key check before commit found %d violation row(s); first: table %s references %s",
+			count, table, parent)
+	}
+	return nil
+}
+
+// afterTransaction undoes what the run did to the connection outside its
+// transaction: suspended enforcement and attached scratch schemas.
+func (c *Conn) afterTransaction(ctx context.Context) error {
+	var restoreErr error
+	if c.suspended != nil {
+		// the caller's context may be cancelled; the setting must not leak
+		// into a pooled connection
+		if _, restoreErr = c.conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys = ON"); restoreErr == nil {
+			c.suspended = nil
+		}
+	}
+	if err := c.flushDetach(ctx); err != nil {
+		return err
+	}
+	return restoreErr
+}
+
 func (c *Conn) flushDetach(ctx context.Context) error {
 	if len(c.detach) == 0 {
 		return nil
@@ -384,7 +533,7 @@ func (c *Conn) Close() error {
 		_, _ = c.conn.ExecContext(context.Background(), "ROLLBACK")
 		c.inTx = false
 	}
-	flushErr := c.flushDetach(context.Background())
+	flushErr := c.afterTransaction(context.Background())
 	closeErr := c.conn.Close()
 	if flushErr != nil {
 		return flushErr

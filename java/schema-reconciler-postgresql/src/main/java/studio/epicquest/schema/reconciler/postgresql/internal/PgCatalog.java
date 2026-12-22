@@ -389,7 +389,7 @@ public final class PgCatalog {
                                 attrs.put(PARTKEY, partkey);
                             }
                             define(id, "relkind=" + kind + ";relpersistence=" + persistence
-                                    + ";options=" + options
+                                    + ";options=" + String.join(",", options)
                                     + ";replident=" + replident
                                     + (replindex != null ? ";replindex=" + replindex : "")
                                     + ";rls=" + rs.getBoolean("relrowsecurity")
@@ -432,7 +432,7 @@ public final class PgCatalog {
                             attrs.put(DROP_SQL, "DROP FOREIGN TABLE " + tableRef(name));
                             define(id, "server=" + server
                                     + ";ftoptions=" + String.join(", ", ftoptions)
-                                    + ";options=" + options,
+                                    + ";options=" + String.join(",", options),
                                     attrs);
                         } else if (id.kind() == ObjectKind.OTHER) {
                             define(id, "relkind=" + kind + (inherited ? ";inherited" : ""),
@@ -693,7 +693,7 @@ public final class PgCatalog {
                             attrs.put(DROP_SQL, "DROP MATERIALIZED VIEW " + qName);
                             attrs.put(POPULATED, Boolean.toString(populated));
                             define(new ObjectId(ObjectKind.MATERIALIZED_VIEW, name),
-                                    "viewdef=" + def + ";cols=" + cols + ";options=" + options
+                                    "viewdef=" + def + ";cols=" + cols + ";options=" + String.join(",", options)
                                             + ";relpersistence=" + rs.getString("relpersistence")
                                             + ";populated=" + populated,
                                     attrs);
@@ -702,7 +702,7 @@ public final class PgCatalog {
                             final var create = "CREATE VIEW " + qName
                                     + (options.isEmpty() ? "" : " WITH (" + String.join(",", options) + ")")
                                     + " AS " + def;
-                            define(id, "viewdef=" + def + ";cols=" + cols + ";options=" + options,
+                            define(id, "viewdef=" + def + ";cols=" + cols + ";options=" + String.join(",", options),
                                     Map.of(CREATE_SQL, create, DROP_SQL, "DROP VIEW " + qName));
                         }
                     }

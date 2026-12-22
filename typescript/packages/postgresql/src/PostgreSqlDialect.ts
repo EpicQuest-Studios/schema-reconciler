@@ -117,6 +117,17 @@ export class PostgreSqlDialect implements Dialect {
     async bindSessionNamespace(connection: SqlConnection, namespace: string): Promise<void> {
         await connection.execute("SET LOCAL search_path = "
                 + PgIdentifiers.quote(namespace));
+        if (!PgIdentifiers.isScratchName(namespace)) {
+            // a string-body SQL function may call one the plan creates later,
+            // and records no dependency to order by; the scratch load has
+            // already validated every body
+            await connection.execute("SET LOCAL check_function_bodies = off");
+        }
+    }
+
+    /** An enum label another change uses must be committed first (A.6). */
+    commitsFirst(change: PlannedChange, applying: readonly PlannedChange[]): boolean {
+        return PgRender.addsUsedLabel(change, applying);
     }
 
     async statementTimeout(connection: SqlConnection, timeout: Duration): Promise<void> {

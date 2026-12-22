@@ -422,10 +422,14 @@ public final class Engine {
         final var hooksEligible = plan.changes().isEmpty() || anyApply;
         final var applyStart = clock.now();
         try {
+            final var committed = applyCommitsFirst(session, plan, evaluation, applied);
             if (hooksEligible) {
                 runHooks(session, HookPhase.PRE_APPLY, plan, applied);
             }
             for (var change : plan.changes()) {
+                if (committed.contains(change)) {
+                    continue;
+                }
                 if (evaluation.decisions().get(change) == Decision.APPLY) {
                     if (change.nonTransactional()) {
                         deferred.add(change);
@@ -535,6 +539,32 @@ public final class Engine {
         }
     }
 
+    /**
+     * Applies and commits the changes whose result the rest of the run could
+     * not use before a commit, then continues in a new transaction (5.1).
+     */
+    private List<PlannedChange> applyCommitsFirst(Session session, ReconcilePlan plan,
+                                                  PolicyEvaluator.Evaluation evaluation,
+                                                  List<PlannedChange> applied) {
+        if (!session.dialect.capabilities().transactionalDdl()) {
+            return List.of();
+        }
+        final var applying = plan.changes().stream()
+                .filter(change -> !change.nonTransactional()
+                        && evaluation.decisions().get(change) == Decision.APPLY)
+                .toList();
+        final var first = applying.stream()
+                .filter(change -> session.dialect.commitsFirst(change, applying))
+                .toList();
+        for (final var change : first) {
+            executeChange(session, change, applied);
+        }
+        if (!first.isEmpty()) {
+            session.commitAndContinue();
+        }
+        return first;
+    }
+
     private void executeChange(Session session, PlannedChange change,
                                List<PlannedChange> applied) {
         notifyApplying(change, applied);
@@ -615,7 +645,12 @@ public final class Engine {
         if (meta != null) {
             return meta.desired();
         }
-        return loadDesired(session);
+        final var desired = loadDesired(session);
+        if (!desired.fingerprint().equals(plan.desiredFingerprint())) {
+            throw new StalePlanException("namespace '" + namespace
+                    + "': the desired state differs from the one this plan was issued for", plan);
+        }
+        return desired;
     }
 
     private List<Difference> unexpected(ReconcilePlan plan) {
@@ -876,14 +911,18 @@ public final class Engine {
         void lock() {
             try {
                 dialect.acquireLock(conn, namespace, lockTimeout);
-                if (statementTimeout != null) {
-                    dialect.statementTimeout(conn, statementTimeout);
-                }
+                boundStatements();
             } catch (LockTimeoutException e) {
                 throw e;
             } catch (SQLException e) {
                 throw new SchemaReconcilerException(
                         "namespace '" + namespace + "': could not acquire the reconcile lock", e);
+            }
+        }
+
+        private void boundStatements() throws SQLException {
+            if (statementTimeout != null) {
+                dialect.statementTimeout(conn, statementTimeout);
             }
         }
 
@@ -921,6 +960,23 @@ public final class Engine {
                 throw new SchemaReconcilerException(
                         "namespace '" + namespace + "': commit failed", e);
             }
+        }
+
+        /**
+         * Commits and opens a new transaction with the same transaction-scoped
+         * settings. The auto-commit round trip begins it on every adapter.
+         */
+        void commitAndContinue() {
+            commit();
+            autoCommit(true);
+            autoCommit(false);
+            try {
+                boundStatements();
+            } catch (SQLException e) {
+                throw new SchemaReconcilerException(
+                        "namespace '" + namespace + "': could not bound the statement time", e);
+            }
+            bindNamespace();
         }
 
         /** Switches the connection's auto-commit mode for the non-transactional phase. */

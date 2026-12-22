@@ -160,3 +160,8 @@ func ScratchName(targetNamespace string, seed uint64) string {
 	}
 	return prefix + suffix
 }
+
+var scratchSuffix = regexp.MustCompile(`__rcl_[0-9a-f]{12}$`)
+
+// IsScratchName reports whether namespace has the form ScratchName renders.
+func IsScratchName(namespace string) bool { return scratchSuffix.MatchString(namespace) }

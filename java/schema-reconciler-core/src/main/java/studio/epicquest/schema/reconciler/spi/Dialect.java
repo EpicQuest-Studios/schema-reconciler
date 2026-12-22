@@ -62,6 +62,18 @@ public interface Dialect {
     default void bindSessionNamespace(Connection connection, String namespace) throws SQLException { }
 
     /**
+     * Whether this change must commit before the other changes of the run can
+     * use its result (for example a PostgreSQL enum label, which stays unusable
+     * until the transaction that added it commits). The core then executes such
+     * changes first, in plan order, commits them, and applies the rest in a new
+     * transaction; a later failure leaves them applied. {@code applying} holds the
+     * transactional changes this run applies, {@code change} included. Only a dialect
+     * whose namespace lock survives a commit may return true. The default is
+     * false.
+     */
+    default boolean commitsFirst(PlannedChange change, List<PlannedChange> applying) { return false; }
+
+    /**
      * Bounds how long any single statement may run during this run (for
      * example {@code SET LOCAL statement_timeout} on PostgreSQL). Called once
      * on the target connection after the namespace lock is acquired, so it

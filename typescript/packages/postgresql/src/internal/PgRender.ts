@@ -318,6 +318,26 @@ function driftedEnum(id: ObjectId, want: SchemaObject,
             "drifted " + id + " (removed or reordered labels) requires a manual change")];
 }
 
+const ADD_VALUE = /^ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')$/s;
+
+/**
+ * Whether `change` appends an enum label whose literal another applied change
+ * mentions. PostgreSQL rejects a new label until it is committed. A type the
+ * same run renames keeps its transaction: the label cannot precede the rename.
+ */
+export function addsUsedLabel(change: PlannedChange,
+        applying: readonly PlannedChange[]): boolean {
+    if (change.target.kind !== ObjectKind.TYPE || change.action !== ChangeAction.ALTER) {
+        return false;
+    }
+    const labels = change.statements.map(s => ADD_VALUE.exec(s)?.[1])
+            .filter(l => l !== undefined);
+    const others = applying.filter(c => c !== change);
+    return !others.some(c => c.target.equals(change.target))
+            && labels.some(l => others.some(c => c.statements.some(s =>
+                    s.includes(l) || s.includes(l.replaceAll("\\", "\\\\")))));
+}
+
 /** A single-quoted SQL literal for an enum label. */
 function literal(value: string): string {
     return "'" + value.replaceAll("'", "''") + "'";

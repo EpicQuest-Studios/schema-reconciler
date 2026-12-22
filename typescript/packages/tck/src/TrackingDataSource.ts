@@ -40,11 +40,24 @@ export class TrackingDataSource implements SqlDataSource {
 class TrackingConnection implements SqlConnection {
     private readonly target: SqlConnection;
     private readonly record: (sql: string, prepared: boolean) => void;
+    /** SQLite's foreign-key suspension (SPEC.md D.3), when the target has it. */
+    readonly suspendForeignKeys?: (namespace: string) => Promise<void>;
+    /** SQLite's commit wait (SPEC.md D.3), when the target has it. */
+    readonly waitOnCommit?: (millis: number) => void;
 
     constructor(target: SqlConnection,
             record: (sql: string, prepared: boolean) => void) {
         this.target = target;
         this.record = record;
+        const sqlite = target as SqlConnection
+                & { suspendForeignKeys?: (namespace: string) => Promise<void>;
+                    waitOnCommit?: (millis: number) => void };
+        if (sqlite.waitOnCommit !== undefined) {
+            this.waitOnCommit = millis => sqlite.waitOnCommit!(millis);
+        }
+        if (sqlite.suspendForeignKeys !== undefined) {
+            this.suspendForeignKeys = namespace => sqlite.suspendForeignKeys!(namespace);
+        }
     }
 
     metadata(): Promise<DatabaseMetadata> {

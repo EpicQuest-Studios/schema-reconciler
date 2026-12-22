@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
-import { Decision, DesiredState, DifferenceType,
+import { Decision, DesiredState, DesiredStateException, DifferenceType, Duration,
         IllegalArgumentError, LockLevel, MultiNamespaceReconciler,
         ObjectId, ObjectKind,
         PlanningException, ApplyException, PolicyViolationException,
@@ -1019,4 +1020,76 @@ describe("FeatureE2ETest", {
         } finally { await drop(ns); }
     });
 
+    // ---- A.6 apply-time ordering -----------------------------------------------
+
+    const moods = (labels: string, column: string) =>
+            "CREATE TYPE mood AS ENUM (" + labels + ");"
+            + " CREATE TABLE t (id int, v int, m mood DEFAULT " + column + ")";
+
+    it("an appended enum label is usable by another change of the same run", async () => {
+        const ns = await namespace();
+        try {
+            await reconciler(ns, moods("'a'", "'a'")).build().reconcile();
+            const next = reconciler(ns, moods("'a', 'it''s'", "'it''s'"))
+                    .statementTimeout(Duration.ofSeconds(30)).build();
+            assert.equal((await next.reconcile()).outcome, ReconcileOutcome.RECONCILED);
+            assert.equal((await next.reconcile()).outcome, ReconcileOutcome.UP_TO_DATE);
+        } finally { await drop(ns); }
+    });
+
+    it("an appended enum label nothing uses rolls back with the run", async () => {
+        const ns = await namespace();
+        try {
+            await reconciler(ns, moods("'a'", "'a'")).build().reconcile();
+            await execute(ds, "INSERT INTO " + dialect.quoteIdentifier(ns) + ".t VALUES (1, -1)");
+            await rejects(reconciler(ns, moods("'a', 'b'", "'a'")
+                    + "; ALTER TABLE t ADD CONSTRAINT positive CHECK (v > 0)")
+                    .build().reconcile(), ApplyException);
+            const plan = await reconciler(ns, moods("'a', 'b'", "'a'")).build().plan();
+            assert.deepEqual(plan.changes.map(c => c.target.toString()), ["TYPE mood"]);
+        } finally { await drop(ns); }
+    });
+
+    it("SQL functions may call functions created later in the plan", async () => {
+        const ns = await namespace();
+        try {
+            const script = "CREATE FUNCTION zz() RETURNS int LANGUAGE sql AS 'SELECT 1';"
+                    + " CREATE FUNCTION aa() RETURNS int LANGUAGE sql AS 'SELECT zz()'";
+            const r = reconciler(ns, script).build();
+            assert.equal((await r.reconcile()).outcome, ReconcileOutcome.RECONCILED);
+            assert.equal((await r.reconcile()).outcome, ReconcileOutcome.UP_TO_DATE);
+        } finally { await drop(ns); }
+    });
+
+    it("an invalid SQL function body is still rejected by the scratch load", async () => {
+        const ns = await namespace();
+        try {
+            await rejects(reconciler(ns, "CREATE FUNCTION f() RETURNS int"
+                    + " LANGUAGE sql AS 'SELECT missing()'").build().reconcile(),
+                    DesiredStateException);
+        } finally { await drop(ns); }
+    });
+
+    it("applyJson rejects a plan made from another desired state", async () => {
+        const ns = await namespace();
+        try {
+            const json = (await reconciler(ns, "CREATE TABLE ${namespace}.a (id int)")
+                    .build().plan()).toJson();
+            const e = await rejects(reconciler(ns, "CREATE TABLE ${namespace}.b (id int)")
+                    .build().applyJson(json), StalePlanException);
+            assert.match(e.message, /desired state/);
+            assert.equal(await tableExists(ns, "a"), false);
+        } finally { await drop(ns); }
+    });
+
+    it("5.7 the fingerprint matches the cross-language fixture", async () => {
+        const ns = await namespace();
+        try {
+            const dir = new URL("../../../../java/fixtures/fingerprint/", import.meta.url);
+            const script = await readFile(new URL("schema.sql", dir), "utf8");
+            const plan = await reconciler(ns, script).build().plan();
+            assert.equal(plan.desiredFingerprint,
+                    (await readFile(new URL("expected.txt", dir), "utf8")).trim());
+        } finally { await drop(ns); }
+    });
 });

@@ -53,6 +53,7 @@ var (
 	_ spi.StatementDumper        = Dialect{}
 	_ spi.ChildrenCoverer        = Dialect{}
 	_ spi.NameScoper             = Dialect{}
+	_ spi.FirstCommitter         = Dialect{}
 )
 
 // init registers the dialect so engine dialect selection finds it on a
@@ -170,8 +171,22 @@ func (Dialect) BindSessionNamespace(ctx context.Context, conn spi.Conn,
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, "SET LOCAL search_path = "+q)
+	if _, err = conn.ExecContext(ctx, "SET LOCAL search_path = "+q); err != nil {
+		return err
+	}
+	if pg.IsScratchName(namespace) {
+		return nil
+	}
+	// a string-body SQL function may call one the plan creates later, and
+	// records no dependency to order by; the scratch load has already
+	// validated every body
+	_, err = conn.ExecContext(ctx, "SET LOCAL check_function_bodies = off")
 	return err
+}
+
+// CommitsFirst: an enum label another change uses must be committed first (A.6).
+func (Dialect) CommitsFirst(index int, applying []model.PlannedChange) bool {
+	return pg.AddsUsedLabel(index, applying)
 }
 
 // SetStatementTimeout bounds single-statement runtime for the rest of

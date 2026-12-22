@@ -7,8 +7,11 @@ package postgresql_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	core "github.com/EpicQuest-Studios/schema-reconciler/go/core"
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
@@ -918,5 +921,123 @@ func TestFeatureMultiNamespaceForwards011Options(t *testing.T) {
 	exists, err = featureTableExists(ctx, ns, "schema_reconciler_hooks")
 	if err != nil || !exists {
 		t.Fatalf("hook table exists=%v err=%v", exists, err)
+	}
+}
+
+// ---- A.6 apply-time ordering -----------------------------------------------
+
+func moodScript(labels, column string) string {
+	return "CREATE TYPE mood AS ENUM (" + labels + ");" +
+		" CREATE TABLE t (id int, v int, m mood DEFAULT " + column + ")"
+}
+
+func mustReconcile(t *testing.T, r *core.SchemaReconciler, want core.ReconcileOutcome) {
+	t.Helper()
+	report, err := r.Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != want {
+		t.Fatalf("outcome = %s, want %s", report.Outcome, want)
+	}
+}
+
+func TestFeatureAppendedEnumLabelIsUsableInTheSameRun(t *testing.T) {
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	mustReconcile(t, featureReconciler(t, ns, moodScript("'a'", "'a'"), false), core.OutcomeReconciled)
+	next, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).
+		DesiredState(core.DesiredStateOfScript(moodScript("'a', 'it''s'", "'it''s'"))).
+		Dialect(postgresql.Dialect{}).StatementTimeout(30 * time.Second).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, next, core.OutcomeReconciled)
+	mustReconcile(t, next, core.OutcomeUpToDate)
+}
+
+func TestFeatureAppendedEnumLabelNothingUsesRollsBackWithTheRun(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	mustReconcile(t, featureReconciler(t, ns, moodScript("'a'", "'a'"), false), core.OutcomeReconciled)
+	if err := execute(ctx, "INSERT INTO "+quoteID(t, postgresql.Dialect{}, ns)+".t VALUES (1, -1)"); err != nil {
+		t.Fatal(err)
+	}
+	grown := moodScript("'a', 'b'", "'a'")
+	if _, err := featureReconciler(t, ns, grown+
+		"; ALTER TABLE t ADD CONSTRAINT positive CHECK (v > 0)", false).Reconcile(ctx); !errors.Is(err, core.ErrApply) {
+		t.Fatalf("err = %v, want ErrApply", err)
+	}
+	plan, err := featureReconciler(t, ns, grown, false).Plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) != 1 || plan.Changes[0].Target.Kind != model.KindType {
+		t.Fatalf("changes = %v, want only the rolled-back label", plan.Changes)
+	}
+}
+
+func TestFeatureSQLFunctionsMayCallFunctionsCreatedLater(t *testing.T) {
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	r := featureReconciler(t, ns, "CREATE FUNCTION zz() RETURNS int LANGUAGE sql AS 'SELECT 1';"+
+		" CREATE FUNCTION aa() RETURNS int LANGUAGE sql AS 'SELECT zz()'", false)
+	mustReconcile(t, r, core.OutcomeReconciled)
+	mustReconcile(t, r, core.OutcomeUpToDate)
+}
+
+func TestFeatureInvalidSQLFunctionBodyIsRejectedByTheScratchLoad(t *testing.T) {
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	_, err := featureReconciler(t, ns, "CREATE FUNCTION f() RETURNS int"+
+		" LANGUAGE sql AS 'SELECT missing()'", false).Reconcile(context.Background())
+	if !errors.Is(err, core.ErrDesiredState) {
+		t.Fatalf("err = %v, want ErrDesiredState", err)
+	}
+}
+
+func TestFeatureApplyJSONRejectsAPlanMadeFromAnotherDesiredState(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	plan, err := featureReconciler(t, ns, "CREATE TABLE ${namespace}.a (id int)", false).Plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = featureReconciler(t, ns, "CREATE TABLE ${namespace}.b (id int)", false).
+		ApplyJSON(ctx, string(plan.ToJSON()))
+	if !errors.Is(err, core.ErrStalePlan) || !strings.Contains(err.Error(), "desired state") {
+		t.Fatalf("err = %v, want ErrStalePlan naming the desired state", err)
+	}
+	if exists, err := featureTableExists(ctx, ns, "a"); err != nil || exists {
+		t.Fatalf("a exists = %v, err = %v", exists, err)
+	}
+}
+
+func TestFeatureFingerprintMatchesTheCrossLanguageFixture(t *testing.T) {
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	dir := filepath.Join("..", "..", "java", "fixtures", "fingerprint")
+	script, err := os.ReadFile(filepath.Join(dir, "schema.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join(dir, "expected.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := featureReconciler(t, ns, string(script), false).Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.DesiredFingerprint != strings.TrimSpace(string(want)) {
+		t.Fatalf("fingerprint = %s, want %s", plan.DesiredFingerprint, want)
 	}
 }

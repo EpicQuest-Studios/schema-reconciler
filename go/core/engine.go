@@ -473,12 +473,19 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 	hooksEligible := len(plan.Changes) == 0 || anyApply
 	applyStart := clock.now()
 	applyErr := func() error {
+		committed, err := e.applyCommitsFirst(ctx, session, plan, eval, &applied)
+		if err != nil {
+			return err
+		}
 		if hooksEligible {
 			if err := e.runHooks(ctx, session, HookPreApply, plan, &applied); err != nil {
 				return err
 			}
 		}
 		for i, change := range plan.Changes {
+			if committed[i] {
+				continue
+			}
 			if eval.decisions[i] == DecisionApply {
 				if change.NonTransactional {
 					deferred = append(deferred, change)
@@ -568,6 +575,40 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 		}
 	}
 	return runOutcome{outcome: outcome, applied: applied, reported: reported}, nil
+}
+
+// applyCommitsFirst applies and commits the changes whose result the rest of
+// the run could not use before a commit, then continues in a new transaction
+// (5.1). It returns their plan indexes.
+func (e *engine) applyCommitsFirst(ctx context.Context, session *engineSession,
+	plan *model.ReconcilePlan, eval *evaluation,
+	applied *[]model.PlannedChange) (map[int]bool, error) {
+	committer, ok := session.dialect.(spi.FirstCommitter)
+	if !ok || !session.dialect.Capabilities().TransactionalDDL {
+		return nil, nil
+	}
+	var applying []model.PlannedChange
+	var planIndex []int
+	for i, change := range plan.Changes {
+		if !change.NonTransactional && eval.decisions[i] == DecisionApply {
+			applying = append(applying, change)
+			planIndex = append(planIndex, i)
+		}
+	}
+	committed := map[int]bool{}
+	for i, change := range applying {
+		if !committer.CommitsFirst(i, applying) {
+			continue
+		}
+		if err := e.executeChange(ctx, session, change, applied); err != nil {
+			return nil, err
+		}
+		committed[planIndex[i]] = true
+	}
+	if len(committed) == 0 {
+		return nil, nil
+	}
+	return committed, session.commitAndContinue(ctx)
 }
 
 func (e *engine) runHooks(ctx context.Context, session *engineSession,
@@ -729,7 +770,16 @@ func (e *engine) desiredFor(ctx context.Context, plan *model.ReconcilePlan,
 	if meta, ok := e.planMeta.get(plan); ok {
 		return desiredAndHints{snapshot: meta.desired}, nil
 	}
-	return e.loadDesired(ctx, session)
+	desired, err := e.loadDesired(ctx, session)
+	if err != nil {
+		return desiredAndHints{}, err
+	}
+	if desired.snapshot.Fingerprint != plan.DesiredFingerprint {
+		return desiredAndHints{}, NewStalePlanError(fmt.Sprintf(
+			"namespace '%s': the desired state differs from the one this plan was issued for",
+			e.namespace), plan)
+	}
+	return desired, nil
 }
 
 func unexpectedDifferences(plan *model.ReconcilePlan) []model.Difference {

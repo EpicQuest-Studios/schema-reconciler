@@ -185,6 +185,18 @@ type ChangeValidator interface {
 	ValidateChange(ctx context.Context, conn Conn, change model.PlannedChange, targetNamespace string) error
 }
 
+// FirstCommitter reports whether a change must commit before the other
+// changes of the run can use its result (for example a PostgreSQL enum label,
+// which stays unusable until the transaction that added it commits). The core
+// then executes such changes first, in plan order, commits them, and applies
+// the rest in a new transaction; a later failure leaves them applied. applying
+// holds the transactional changes this run applies, applying[index] being the
+// change in question. Only a dialect whose namespace lock survives a commit
+// may return true. Default: false.
+type FirstCommitter interface {
+	CommitsFirst(index int, applying []model.PlannedChange) bool
+}
+
 // --- Optional-capability helpers (the spec's default methods) --------------
 
 // CoreMajorVersion returns the dialect's declared core major version, or 1.

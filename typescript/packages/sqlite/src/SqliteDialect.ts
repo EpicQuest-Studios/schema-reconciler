@@ -10,11 +10,23 @@ import * as Render from "./internal/SqliteRender.ts";
 import * as Check from "./internal/SqliteScriptCheck.ts";
 import * as Sql from "./internal/SqliteSql.ts";
 import { rebuildTableConstraint } from "./internal/SqliteConstraintRewrite.ts";
+import { executeWhenFree, isBusy } from "./internal/SqliteBusy.ts";
 import { quoteIdentifier, scratchName } from "./internal/SqliteIdentifiers.ts";
 
 interface Detachable {
     deferDetach(schema: string): void;
 }
+
+interface ForeignKeySuspender {
+    suspendForeignKeys(namespace: string): Promise<void>;
+}
+
+interface CommitWaiter {
+    waitOnCommit(millis: number): void;
+}
+
+/** Connections whose adapter cannot restore enforcement itself; see releaseLock. */
+const SUSPENDED = new WeakSet<SqlConnection>();
 
 /** SQLite 3.37+ dialect (SPEC.md Appendix D). Stateless and safe to share. */
 export class SqliteDialect implements Dialect {
@@ -47,45 +59,24 @@ export class SqliteDialect implements Dialect {
                 ObjectKind.INDEX, ObjectKind.VIEW, ObjectKind.TRIGGER]), true);
     }
 
-    async acquireLock(connection: SqlConnection, _namespace: string,
+    async acquireLock(connection: SqlConnection, namespace: string,
             timeout: Duration): Promise<void> {
+        await suspendForeignKeys(connection, namespace);
         const millis = Math.max(0, Math.ceil(timeout.toMillis()));
-        let previous = 0;
-        const deadline = performance.now() + millis;
         try {
-            const rows = await connection.query<{ busy_timeout: number }>("PRAGMA busy_timeout");
-            previous = Number(rows[0]?.busy_timeout ?? 0);
-            // Do not let SQLite's busy handler sleep synchronously: node:sqlite
-            // runs on the event loop, so a blocking wait would starve the very
-            // in-process connection whose commit releases the file lock. Poll
-            // with real asynchronous sleeps instead; cross-process contention
-            // observes the same lock semantics with a small additional delay.
-            await connection.execute("PRAGMA busy_timeout = 0");
-            for (;;) {
-                try {
-                    await connection.execute("BEGIN IMMEDIATE");
-                    return;
-                } catch (e) {
-                    if (!isBusy(e)) throw e;
-                    const remaining = deadline - performance.now();
-                    if (remaining <= 0) {
-                        throw new LockTimeoutException("SQLite database is busy or locked", e);
-                    }
-                    await new Promise(resolve => setTimeout(resolve,
-                            Math.min(10, Math.max(1, remaining))));
-                }
-            }
-        } finally {
-            try {
-                await connection.execute("PRAGMA busy_timeout = " + previous);
-            } catch {
-                // restoring the timeout must not mask the lock result
-            }
+            await executeWhenFree(connection, "BEGIN IMMEDIATE", millis);
+        } catch (e) {
+            if (!isBusy(e)) throw e;
+            throw new LockTimeoutException("SQLite database is busy or locked", e);
         }
+        (connection as SqlConnection & Partial<CommitWaiter>).waitOnCommit?.(millis);
     }
 
-    async releaseLock(_connection: SqlConnection, _namespace: string): Promise<void> {
+    async releaseLock(connection: SqlConnection, _namespace: string): Promise<void> {
         // SQLite database locks are transaction-scoped; commit/rollback releases them.
+        if (SUSPENDED.delete(connection)) {
+            await connection.execute("PRAGMA foreign_keys = ON");
+        }
     }
 
     async checkAccess(_connection: SqlConnection, namespace: string | undefined,
@@ -252,11 +243,21 @@ export class SqliteDialect implements Dialect {
     }
 }
 
-function isBusy(e: unknown): boolean {
-    const err = e as { errcode?: number; code?: string; message?: string };
-    return err.errcode === 5 || err.errcode === 6
-            || /SQLITE_(BUSY|LOCKED)|database is locked|database table is locked/i
-                    .test(err.message ?? "");
+/**
+ * A table rebuild drops the old table, which would fire ON DELETE actions on
+ * its children. The pragma is a no-op inside a transaction, so enforcement
+ * must be off before BEGIN, when it is not yet known whether the plan rebuilds.
+ */
+async function suspendForeignKeys(connection: SqlConnection, namespace: string): Promise<void> {
+    const suspender = connection as SqlConnection & Partial<ForeignKeySuspender>;
+    if (suspender.suspendForeignKeys !== undefined) {
+        await suspender.suspendForeignKeys(namespace);
+        return;
+    }
+    const rows = await connection.query<{ foreign_keys: number }>("PRAGMA foreign_keys");
+    if (Number(rows[0]?.foreign_keys) !== 1) return;
+    await connection.execute("PRAGMA foreign_keys = OFF");
+    SUSPENDED.add(connection);
 }
 
 function isDetachLocked(e: unknown): boolean {

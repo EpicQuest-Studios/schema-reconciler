@@ -6,8 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import studio.epicquest.schema.reconciler.ApplyException;
 import studio.epicquest.schema.reconciler.Decision;
 import studio.epicquest.schema.reconciler.DesiredState;
+import studio.epicquest.schema.reconciler.DesiredStateException;
 import studio.epicquest.schema.reconciler.MultiNamespaceReconciler;
 import studio.epicquest.schema.reconciler.HookPhase;
 import studio.epicquest.schema.reconciler.PlanningException;
@@ -1082,6 +1086,95 @@ class FeatureE2ETest {
         }
     }
 
+    // ---- A.6 apply-time ordering -----------------------------------------------
 
+    private static String moods(String labels, String column) {
+        return "CREATE TYPE mood AS ENUM (" + labels + ");"
+                + " CREATE TABLE t (id int, v int, m mood DEFAULT " + column + ")";
+    }
 
+    @Test
+    void appendedEnumLabelIsUsableByAnotherChangeOfTheSameRun() throws Exception {
+        final var ns = namespace();
+        try {
+            reconciler(ns, moods("'a'", "'a'")).build().reconcile();
+            final var next = reconciler(ns, moods("'a', 'it''s'", "'it''s'"))
+                    .statementTimeout(Duration.ofSeconds(30)).build();
+            assertEquals(ReconcileOutcome.RECONCILED, next.reconcile().outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, next.reconcile().outcome());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void appendedEnumLabelNothingUsesRollsBackWithTheRun() throws Exception {
+        final var ns = namespace();
+        try {
+            reconciler(ns, moods("'a'", "'a'")).build().reconcile();
+            execute("INSERT INTO " + q(ns, "t") + " VALUES (1, -1)");
+            final var grown = moods("'a', 'b'", "'a'");
+            assertThrows(ApplyException.class, () -> reconciler(ns, grown
+                    + "; ALTER TABLE t ADD CONSTRAINT positive CHECK (v > 0)").build().reconcile());
+            assertEquals(List.of(new ObjectId(ObjectKind.TYPE, "mood")),
+                    reconciler(ns, grown).build().plan().changes().stream()
+                            .map(PlannedChange::target).toList());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void sqlFunctionsMayCallFunctionsCreatedLaterInThePlan() throws Exception {
+        final var ns = namespace();
+        try {
+            final var r = reconciler(ns, "CREATE FUNCTION zz() RETURNS int LANGUAGE sql AS 'SELECT 1';"
+                    + " CREATE FUNCTION aa() RETURNS int LANGUAGE sql AS 'SELECT zz()'").build();
+            assertEquals(ReconcileOutcome.RECONCILED, r.reconcile().outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, r.reconcile().outcome());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void invalidSqlFunctionBodyIsStillRejectedByTheScratchLoad() throws Exception {
+        final var ns = namespace();
+        try {
+            assertThrows(DesiredStateException.class, () -> reconciler(ns,
+                    "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT missing()'")
+                    .build().reconcile());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void applyJsonRejectsAPlanMadeFromAnotherDesiredState() throws Exception {
+        final var ns = namespace();
+        try {
+            final var json = reconciler(ns, "CREATE TABLE ${namespace}.a (id int)")
+                    .build().plan().toJson();
+            final var e = assertThrows(StalePlanException.class, () -> reconciler(ns,
+                    "CREATE TABLE ${namespace}.b (id int)").build().applyJson(json));
+            assertTrue(e.getMessage().contains("desired state"), e.getMessage());
+            assertFalse(tableExists(ns, "a"));
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void fingerprintMatchesTheCrossLanguageFixture() throws Exception {
+        final var ns = namespace();
+        try {
+            final var dir = Path.of("../fixtures/fingerprint");
+            final var plan = reconciler(ns, Files.readString(dir.resolve("schema.sql")))
+                    .build().plan();
+            assertEquals(Files.readString(dir.resolve("expected.txt")).strip(),
+                    plan.desiredFingerprint());
+        } finally {
+            drop(ns);
+        }
+    }
 }

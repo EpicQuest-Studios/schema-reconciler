@@ -138,3 +138,8 @@ export function scratchName(targetNamespace: string, seed: bigint | number): str
     }
     return prefix + suffix;
 }
+
+/** Whether `namespace` has the form {@link scratchName} renders. */
+export function isScratchName(namespace: string): boolean {
+    return /__rcl_[0-9a-f]{12}$/.test(namespace);
+}

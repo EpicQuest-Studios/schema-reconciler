@@ -7,6 +7,8 @@ import java.util.regex.Pattern;
 /** Identifier quoting and the constant-default classification of spec A.6. */
 public final class PgIdentifiers {
 
+    private static final Pattern SCRATCH_SUFFIX = Pattern.compile("__rcl_[0-9a-f]{12}$");
+
     private PgIdentifiers() {
     }
 
@@ -99,6 +101,11 @@ public final class PgIdentifiers {
             prefix = new String(bytes, 0, len, StandardCharsets.UTF_8);
         }
         return prefix + suffix;
+    }
+
+    /** Whether {@code namespace} has the form {@link #scratchName} renders. */
+    public static boolean isScratchName(String namespace) {
+        return SCRATCH_SUFFIX.matcher(namespace).find();
     }
 
     /**

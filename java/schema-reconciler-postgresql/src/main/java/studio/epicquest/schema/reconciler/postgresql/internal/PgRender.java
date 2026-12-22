@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.regex.Matcher;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
 import studio.epicquest.schema.reconciler.model.ChangeHazard;
@@ -308,6 +309,30 @@ public final class PgRender {
                 new PlannedChange(0, id, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
                         statements, Optional.of(want.definition()), reason,
                         false, LOCK_EXCLUSIVE));
+    }
+
+    private static final Pattern ADD_VALUE = Pattern.compile(
+            "ALTER TYPE .* ADD VALUE ('(?:[^']|'')*')", Pattern.DOTALL);
+
+    /**
+     * Whether {@code change} appends an enum label whose literal another
+     * applied change mentions. PostgreSQL rejects a new label until it is
+     * committed. A type the same run renames keeps its transaction: the label
+     * cannot precede the rename.
+     */
+    public static boolean addsUsedLabel(PlannedChange change, List<PlannedChange> applying) {
+        if (change.target().kind() != ObjectKind.TYPE || change.action() != ChangeAction.ALTER) {
+            return false;
+        }
+        final var others = applying.stream().filter(c -> !c.equals(change)).toList();
+        if (others.stream().anyMatch(c -> c.target().equals(change.target()))) {
+            return false;
+        }
+        return change.statements().stream().map(ADD_VALUE::matcher)
+                .filter(Matcher::matches).map(m -> m.group(1))
+                .anyMatch(label -> others.stream().flatMap(c -> c.statements().stream())
+                        .anyMatch(s -> s.contains(label)
+                                || s.contains(label.replace("\\", "\\\\"))));
     }
 
     /**

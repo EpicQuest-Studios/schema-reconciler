@@ -75,12 +75,26 @@ func (d sqliteTestDB) Conn(ctx context.Context) (spi.Conn, error) {
 		}
 	}
 	if current != "" && !attached[current] {
+		// ATTACH reads the file, which another run may be committing
+		if err := execRaw(ctx, raw, "PRAGMA busy_timeout = 5000"); err != nil {
+			raw.Close()
+			return nil, err
+		}
 		if _, err := raw.ExecContext(ctx, "ATTACH DATABASE "+sl.StringLiteral(d.reg.paths[current])+" AS "+sl.QuoteIdentifier(current)); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		if err := execRaw(ctx, raw, "PRAGMA busy_timeout = 0"); err != nil {
 			raw.Close()
 			return nil, err
 		}
 	}
 	return sqlite.NewConn(raw), nil
+}
+
+func execRaw(ctx context.Context, c *sql.Conn, statement string) error {
+	_, err := c.ExecContext(ctx, statement)
+	return err
 }
 
 func openBase(t *testing.T) *sql.DB {

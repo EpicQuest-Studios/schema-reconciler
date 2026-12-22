@@ -10,6 +10,8 @@ import * as Sql from "./SqliteSql.ts";
 
 const TOKEN = "${namespace}";
 const LOCK = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
+const REBUILD = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false,
+        ["run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions"]);
 const VALIDATES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true);
 const DESTRUCTIVE_PRUNE = new Set<ObjectKind>([ObjectKind.TABLE, ObjectKind.COLUMN]);
 
@@ -226,7 +228,7 @@ function unexpected(id: ObjectId, have: SchemaObject, desired: SchemaSnapshot,
         if (desired.objects.has(tableId)) {
             return [new PlannedChange(0, id, ChangeAction.DROP, safety,
                     rebuildStatements(parent!, desired, actual, ns, options), undefined,
-                    reason + " (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", false, LOCK)];
+                    reason + " (SQLite 3.54 prohibits DROP COLUMN for rowid aliases)", false, REBUILD)];
         }
     }
     if (id.kind === ObjectKind.CHECK && ALTER_353 && namedConstraint(have)) {
@@ -247,7 +249,7 @@ function unexpected(id: ObjectId, have: SchemaObject, desired: SchemaSnapshot,
                     ? optionsForRenamedTable(options, id.parent!, parent!, id) : options;
             return [new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
                     rebuildStatements(parent!, desired, rebuildActual, ns, rebuildOptions), undefined,
-                    reason, false, LOCK)];
+                    reason, false, REBUILD)];
         }
     }
     const drop = have.attributes.get(Catalog.DROP_SQL);
@@ -273,7 +275,7 @@ function rebuild(id: ObjectId, want: SchemaObject, desired: SchemaSnapshot,
     const table = id.kind === ObjectKind.TABLE ? id.name : id.parent!;
     return change(id, ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE,
             rebuildStatements(table, desired, actual, ns, options), want.definition,
-            reason + " (atomic table rebuild)", false, LOCK);
+            reason + " (atomic table rebuild)", false, REBUILD);
 }
 
 /** SQLite's documented safe ordering: create replacement, copy, drop old, rename replacement. */
@@ -308,6 +310,14 @@ function rebuildStatements(table: string, desired: SchemaSnapshot,
                 + " (" + cols + ") SELECT " + cols
                 + " FROM " + TOKEN + "." + q(table));
     }
+    if (isAutoincrement(table, desired) && isAutoincrement(table, actual)) {
+        // the copy only knows the surviving rows; keep the old high-water mark
+        // so that ids of deleted rows are never handed out again
+        const sequence = TOKEN + ".sqlite_sequence";
+        statements.push("DELETE FROM " + sequence + " WHERE name = " + Sql.stringLiteral(temp),
+                "INSERT INTO " + sequence + " (name, seq) SELECT " + Sql.stringLiteral(temp)
+                        + ", seq FROM " + sequence + " WHERE name = " + Sql.stringLiteral(table));
+    }
     const recreation = recreationDependents(table, desired);
     const views = recreation.filter(id => id.kind === ObjectKind.VIEW);
     for (const view of [...views].reverse()) {
@@ -328,6 +338,16 @@ function rebuildStatements(table: string, desired: SchemaSnapshot,
     }
     statements.push("PRAGMA " + TOKEN + ".foreign_key_check");
     return statements.map(s => bind(s, ns));
+}
+
+function isAutoincrement(table: string, snapshot: SchemaSnapshot): boolean {
+    for (const o of snapshot.objects.values()) {
+        if (o.id.kind === ObjectKind.COLUMN && o.id.parent === table
+                && o.attributes.get(Catalog.AUTOINCREMENT) === "true") {
+            return true;
+        }
+    }
+    return false;
 }
 
 function commonColumns(table: string, desired: SchemaSnapshot,

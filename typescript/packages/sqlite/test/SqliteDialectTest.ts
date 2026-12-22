@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ApplyException, Decision, DesiredState, DesiredStateException,
+import { ApplyException, Decision, DesiredState, DesiredStateException, Duration,
         ObjectId, ObjectKind, PlanningException, ReconcilePolicy, SchemaReconciler }
         from "@epicquest-studios/schema-reconciler-core";
 import { SqliteConnection, SqliteDataSource, SqliteDialect, sqliteScriptCheck,
@@ -418,4 +418,154 @@ test("SQLite ADD COLUMN restrictions fall back to a rebuild", async () => {
 test("temporary objects are rejected by the SQLite script check", () => {
     assert.throws(() => sqliteScriptCheck("CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END", "s"),
             DesiredStateException);
+});
+
+const PARENT = "CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);";
+const PARENT_REBUILT = "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER);";
+const childOf = (onDelete: string) =>
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES p(id) " + onDelete + ");";
+
+/** One shared database whose connections survive close(), like a pool of one. */
+function pooledDatabase(setup: string, path = ":memory:"): { db: DatabaseSync, ds: SqliteDataSource } {
+    const db = new DatabaseSync(path);
+    db.exec(setup);
+    const ds = new SqliteDataSource(() => db);
+    const connect = ds.connect.bind(ds);
+    ds.connect = async () => {
+        const connection = await connect();
+        connection.close = async () => {};
+        return connection;
+    };
+    return { db, ds };
+}
+
+const destructive = (ds: SqliteDataSource, script: string) => SchemaReconciler.builder()
+        .dataSource(ds).namespace("main").dialect(dialect)
+        .policy(ReconcilePolicy.defaults().withDestructive(Decision.APPLY))
+        .desiredState(DesiredState.ofScript(script));
+
+const foreignKeys = (db: DatabaseSync) =>
+        (db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys;
+
+for (const action of ["ON DELETE CASCADE", "ON DELETE SET NULL", "ON DELETE SET DEFAULT", ""]) {
+    test("rebuilding a parent keeps rows of children declared "
+            + (action === "" ? "without an action" : action), async () => {
+        const { db, ds } = pooledDatabase(PARENT + childOf(action)
+                + "INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);");
+        const report = await destructive(ds, PARENT_REBUILT + childOf(action)).build().reconcile();
+        assert.equal(report.outcome, "RECONCILED");
+        assert.deepEqual({ ...db.prepare("SELECT id, p_id FROM c").get() }, { id: 10, p_id: 1 });
+        assert.equal(foreignKeys(db), 1, "enforcement must be restored");
+    });
+}
+
+test("foreign key enforcement is restored after a failed run", async () => {
+    const { db, ds } = pooledDatabase(PARENT + childOf("ON DELETE CASCADE"));
+    await thrown(destructive(ds, "CREATE TABLE broken(").build().reconcile());
+    assert.equal(foreignKeys(db), 1);
+});
+
+test("a connection with foreign keys disabled stays disabled", async () => {
+    const { db, ds } = pooledDatabase("PRAGMA foreign_keys = OFF;" + PARENT);
+    await destructive(ds, PARENT_REBUILT).build().reconcile();
+    assert.equal(foreignKeys(db), 0);
+});
+
+test("POST_COMMIT hooks run with foreign keys enforced again", async () => {
+    const { ds } = pooledDatabase(PARENT);
+    let enforced: unknown;
+    await destructive(ds, PARENT_REBUILT).hook({ id: "probe", phase: "POST_COMMIT",
+            run: async ctx => {
+                enforced = (await ctx.connection.query<{ foreign_keys: number }>(
+                        "PRAGMA foreign_keys"))[0]!.foreign_keys;
+            } }).build().reconcile();
+    assert.equal(enforced, 1);
+});
+
+test("a hook that orphans child rows fails the run and rolls back", async () => {
+    const script = PARENT + childOf("ON DELETE CASCADE");
+    const { db, ds } = pooledDatabase(script
+            + "INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);");
+    const e = await thrown(destructive(ds, script).hook({ id: "orphan", phase: "PRE_APPLY",
+            run: async ctx => { await ctx.connection.execute("DELETE FROM p"); } })
+            .build().reconcile());
+    assert.match(String((e as { cause?: unknown }).cause), /foreign key/i);
+    assert.equal((db.prepare("SELECT count(*) AS n FROM p").get() as { n: number }).n, 1);
+    assert.equal(foreignKeys(db), 1);
+});
+
+test("a rebuild keeps the AUTOINCREMENT high-water mark", async () => {
+    const { db, ds } = pooledDatabase("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);"
+            + "INSERT INTO t(v) VALUES('1'), ('2'); DELETE FROM t;");
+    await destructive(ds, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER);")
+            .build().reconcile();
+    db.exec("INSERT INTO t(v) VALUES(3)");
+    assert.equal((db.prepare("SELECT id FROM t").get() as { id: number }).id, 3);
+});
+
+test("pruning a parent that child rows still reference fails and rolls back", async () => {
+    const { db, ds } = pooledDatabase(PARENT + childOf("ON DELETE CASCADE")
+            + "INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);");
+    await thrown(SchemaReconciler.builder().dataSource(ds).namespace("main").dialect(dialect)
+            .policy(ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY))
+            .desiredState(DesiredState.ofScript(childOf("ON DELETE CASCADE"))).build().reconcile());
+    assert.equal((db.prepare("SELECT count(*) AS n FROM c JOIN p ON p.id = c.p_id").get() as
+            { n: number }).n, 1);
+    assert.equal(foreignKeys(db), 1);
+});
+
+test("a wrapper without suspendForeignKeys still keeps child rows", async () => {
+    const { db, ds } = pooledDatabase(PARENT + childOf("ON DELETE CASCADE")
+            + "INSERT INTO p VALUES(1, '5'); INSERT INTO c VALUES(10, 1);");
+    const connect = ds.connect.bind(ds);
+    ds.connect = async () => {
+        const connection = await connect();
+        Object.defineProperty(connection, "suspendForeignKeys", { value: undefined });
+        return connection;
+    };
+    await destructive(ds, PARENT_REBUILT + childOf("ON DELETE CASCADE")).build().reconcile();
+    assert.equal((db.prepare("SELECT count(*) AS n FROM c").get() as { n: number }).n, 1);
+    assert.equal(foreignKeys(db), 1);
+});
+
+/** A database file another connection is reading; COMMIT must wait for that reader. */
+function busyDatabase(): { ds: SqliteDataSource, db: DatabaseSync, release: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+    const path = join(dir, "busy.db");
+    const { db, ds } = pooledDatabase("CREATE TABLE seed(id integer); PRAGMA busy_timeout = 7",
+            path);
+    const reader = new DatabaseSync(path);
+    reader.exec("BEGIN; SELECT count(*) FROM sqlite_schema");
+    const release = () => { if (reader.isOpen) reader.close(); };
+    test.after(() => { release(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    return { ds, db, release };
+}
+
+const reconcileWithin = (ds: SqliteDataSource, millis: number) => SchemaReconciler.builder()
+        .dataSource(ds).namespace("main").dialect(dialect).lockTimeout(Duration.ofMillis(millis))
+        .desiredState(DesiredState.ofScript("CREATE TABLE seed(id integer); CREATE TABLE t(id integer)"))
+        .build().reconcile();
+
+const tables = (db: DatabaseSync) => (db.prepare(
+        "SELECT count(*) AS n FROM sqlite_schema WHERE name = 't'").get() as { n: number }).n;
+const busyTimeout = (db: DatabaseSync) =>
+        Object.values(db.prepare("PRAGMA busy_timeout").get()!)[0];
+
+test("commit waits for another connection's reader without blocking the event loop", async () => {
+    const { ds, db, release } = busyDatabase();
+    setTimeout(release, 300);
+    assert.equal((await reconcileWithin(ds, 10_000)).outcome, "RECONCILED");
+    assert.equal(tables(db), 1);
+    assert.equal(busyTimeout(db), 7);
+});
+
+test("commit gives up after the lock timeout and rolls back", async () => {
+    const { ds, db, release } = busyDatabase();
+    const start = performance.now();
+    const e = await thrown(reconcileWithin(ds, 300));
+    assert.match(String((e as { cause?: unknown }).cause), /locked/);
+    assert.ok(performance.now() - start >= 250, "gave up before the lock timeout");
+    release();
+    assert.equal(tables(db), 0);
+    assert.equal(busyTimeout(db), 7);
 });

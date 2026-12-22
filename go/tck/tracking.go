@@ -113,6 +113,17 @@ func (c *trackingConn) DeferDetach(namespace string) {
 	}
 }
 
+// SuspendForeignKeys forwards SQLite's foreign-key suspension (SPEC.md D.3).
+func (c *trackingConn) SuspendForeignKeys(ctx context.Context, namespace string) error {
+	s, ok := c.target.(interface {
+		SuspendForeignKeys(context.Context, string) error
+	})
+	if !ok {
+		return errors.New("the wrapped connection cannot suspend foreign keys")
+	}
+	return s.SuspendForeignKeys(ctx, namespace)
+}
+
 func (c *trackingConn) Close() error { return c.target.Close() }
 
 // --- shared assertion helpers -----------------------------------------

@@ -131,13 +131,18 @@ func (s *engineSession) lock(ctx context.Context) error {
 		return NewSchemaReconcilerError("namespace '%s': could not acquire the reconcile lock",
 			namespace).WithCause(err)
 	}
-	if s.cfg.statementTimeout != nil {
-		if err := spi.SetStatementTimeout(ctx, s.dialect, s.conn, *s.cfg.statementTimeout); err != nil {
-			return NewSchemaReconcilerError("namespace '%s': could not acquire the reconcile lock",
-				namespace).WithCause(err)
-		}
+	if err := s.boundStatements(ctx); err != nil {
+		return NewSchemaReconcilerError("namespace '%s': could not acquire the reconcile lock",
+			namespace).WithCause(err)
 	}
 	return nil
+}
+
+func (s *engineSession) boundStatements(ctx context.Context) error {
+	if s.cfg.statementTimeout == nil {
+		return nil
+	}
+	return spi.SetStatementTimeout(ctx, s.dialect, s.conn, *s.cfg.statementTimeout)
 }
 
 // readActual reads and filters the actual snapshot.
@@ -181,6 +186,26 @@ func (s *engineSession) commit(ctx context.Context) error {
 			s.cfg.namespace).WithCause(err)
 	}
 	return nil
+}
+
+// commitAndContinue commits and opens a new transaction with the same
+// transaction-scoped settings. The auto-commit round trip begins it on every
+// adapter.
+func (s *engineSession) commitAndContinue(ctx context.Context) error {
+	if err := s.commit(ctx); err != nil {
+		return err
+	}
+	if err := s.autoCommit(ctx, true); err != nil {
+		return err
+	}
+	if err := s.autoCommit(ctx, false); err != nil {
+		return err
+	}
+	if err := s.boundStatements(ctx); err != nil {
+		return NewSchemaReconcilerError("namespace '%s': could not bound the statement time",
+			s.cfg.namespace).WithCause(err)
+	}
+	return s.bindNamespace(ctx)
 }
 
 // autoCommit switches the connection's auto-commit mode for the
