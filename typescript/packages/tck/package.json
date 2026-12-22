@@ -1,7 +1,7 @@
 {
     "name": "@epicquest-studios/schema-reconciler-tck",
     "version": "0.12.3",
-    "description": "Dialect conformance suite (C-01\u2026C-67) that every schema-reconciler dialect must pass \u2014 TypeScript binding.",
+    "description": "Dialect conformance suite (C-01\u2026C-69) that every schema-reconciler dialect must pass \u2014 TypeScript binding.",
     "license": "Apache-2.0",
     "type": "module",
     "exports": {

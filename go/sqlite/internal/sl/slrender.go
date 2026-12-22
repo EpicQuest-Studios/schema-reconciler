@@ -1,6 +1,7 @@
 package sl
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -152,11 +153,22 @@ func Render(d model.Difference, desired, actual model.SchemaSnapshot,
 		if err != nil {
 			return nil, err
 		}
-		reason := strings.ToLower(d.Type.String()) + " " + id.String() + st.rebuildNote(table)
-		if unexpected {
-			return mkchange(id, model.ChangeDrop, model.SafetyDestructive, stmts, nil, reason, tableRebuildHazard)
+		converts := st.conversions(table)
+		reason := strings.ToLower(d.Type.String()) + " " + id.String() + st.rebuildNote(table, converts)
+		hazard := tableRebuildHazard
+		hazard.Notes = slices.Clone(hazard.Notes)
+		if _, _, reachable := st.rowIDCopy(table); !reachable {
+			hazard.Notes = append(hazard.Notes, "row ids are renumbered: columns are named rowid, _rowid_ and oid")
 		}
-		return mkchange(id, model.ChangeAlter, model.SafetyDestructive, stmts, &obj.Definition, reason, tableRebuildHazard)
+		hazard.Notes = append(hazard.Notes, converts...)
+		if unexpected {
+			return mkchange(id, model.ChangeDrop, model.SafetyDestructive, stmts, nil, reason, hazard)
+		}
+		safety := model.SafetyDestructive
+		if st.altersNoValue(table) {
+			safety = model.SafetyRebuild
+		}
+		return mkchange(id, model.ChangeAlter, safety, stmts, &obj.Definition, reason, hazard)
 	}
 	switch d.Type {
 	case model.DifferenceMissing:
@@ -170,17 +182,21 @@ func Render(d model.Difference, desired, actual model.SchemaSnapshot,
 	}
 }
 
-func (st *state) rebuildNote(table string) string {
+func (st *state) rebuildNote(table string, converts []string) string {
 	var gone []string
 	for _, o := range st.differences(table).gone {
 		if o.ID.Kind == model.KindColumn {
 			gone = append(gone, o.ID.Name)
 		}
 	}
-	if len(gone) == 0 {
-		return " (atomic table rebuild)"
+	note := " (atomic table rebuild"
+	if len(gone) > 0 {
+		note += ", drops column " + strings.Join(gone, ", ")
 	}
-	return " (atomic table rebuild, drops column " + strings.Join(gone, ", ") + ")"
+	for _, c := range converts {
+		note += "; " + c
+	}
+	return note + ")"
 }
 
 // inOrder lists the objects a filter selects, in object-id order.
@@ -196,6 +212,127 @@ func inOrder(snapshot model.SchemaSnapshot, keep func(model.SchemaObject) bool) 
 }
 
 type tableDifferences struct{ missing, drifted, gone []model.SchemaObject }
+
+// conversions is what the copy does to stored values, for each column whose
+// affinity changes.
+func (st *state) conversions(table string) []string {
+	integers := func(a string) bool { return a == "INTEGER" || a == "NUMERIC" }
+	var out []string
+	for _, name := range st.commonColumns(table) {
+		from, to := affinityOf(table, name, st.actual), affinityOf(table, name, st.desired)
+		if from == to || to == "BLOB" || integers(from) && integers(to) {
+			continue
+		}
+		example := "'007' becomes 7"
+		switch {
+		case to == "TEXT" && from == "REAL":
+			example = "7.0 becomes '7.0'"
+		case to == "TEXT":
+			example = "7 becomes '7'"
+		case to == "REAL" && integers(from):
+			example = "7 becomes 7.0, and large integers lose digits"
+		case to == "REAL":
+			example = "'007' becomes 7.0"
+		case from == "REAL":
+			example = "7.0 becomes 7"
+		}
+		if isStrict(table, st.desired) {
+			example += "; the run fails on a value that does not fit"
+		}
+		out = append(out, "converts stored values of "+name+" from "+from+" to "+to+" ("+example+")")
+	}
+	return out
+}
+
+func affinityOf(table, column string, snapshot model.SchemaSnapshot) string {
+	for _, o := range columnsOf(table, snapshot) {
+		if key(o.ID.Name) == key(column) {
+			return affinity(fieldsOf(o.Definition.Canonical())["type"], isStrict(table, snapshot))
+		}
+	}
+	return ""
+}
+
+func columnsOf(table string, snapshot model.SchemaSnapshot) []model.SchemaObject {
+	return inOrder(snapshot, func(o model.SchemaObject) bool {
+		return o.ID.Kind == model.KindColumn && o.ID.Parent == table
+	})
+}
+
+func tableOption(table string, snapshot model.SchemaSnapshot, option string) bool {
+	return slices.Contains(strings.Split(snapshot.Objects[tableOID(table)].Attributes[TableOptions], ";"), option)
+}
+
+func isStrict(table string, snapshot model.SchemaSnapshot) bool {
+	return tableOption(table, snapshot, "strict=1")
+}
+
+// rowIDColumn is the column that is another name for the row id.
+func rowIDColumn(table string, snapshot model.SchemaSnapshot) string {
+	for _, o := range columnsOf(table, snapshot) {
+		if o.Attributes[RowID] == "true" {
+			return o.ID.Name
+		}
+	}
+	return ""
+}
+
+// rowIDCopy is the names under which a copy writes and reads the row ids:
+// empty where the tables have none or a copied column carries them, and not
+// reachable where real columns hide all their names.
+func (st *state) rowIDCopy(table string) (into, from string, reachable bool) {
+	column := rowIDColumn(table, st.desired)
+	if !tableOption(table, st.desired, "wr=0") || !tableOption(table, st.actual, "wr=0") ||
+		column != "" && slices.Contains(st.commonColumns(table), column) {
+		return "", "", true
+	}
+	nameIn := func(snapshot model.SchemaSnapshot) string {
+		columns := columnsOf(table, snapshot)
+		for _, name := range []string{"rowid", "_rowid_", "oid"} {
+			if !slices.ContainsFunc(columns, func(o model.SchemaObject) bool { return key(o.ID.Name) == key(name) }) {
+				return name
+			}
+		}
+		return ""
+	}
+	into, from = nameIn(st.desired), nameIn(st.actual)
+	if into == "" || from == "" {
+		return "", "", false
+	}
+	return into, from, true
+}
+
+// altersNoValue reports whether a rebuild only spells column types
+// differently: every row stays as it is.
+func (st *state) altersNoValue(table string) bool {
+	diff := st.differences(table)
+	if st.desired.Objects[tableOID(table)].Definition != st.actual.Objects[tableOID(table)].Definition ||
+		isStrict(table, st.desired) || len(diff.missing) > 0 {
+		return false
+	}
+	for id := range st.actual.Objects {
+		// approved or not, what the script does not have would be lost
+		if _, wanted := st.desired.Objects[id]; !wanted && id.Parent == table &&
+			(id.Kind == model.KindColumn || tableConstraintKind(id.Kind)) {
+			return false
+		}
+	}
+	for _, o := range diff.drifted {
+		if o.ID.Kind != model.KindColumn || !onlyTypeChanges(o, st.actual.Objects[o.ID]) ||
+			affinityOf(table, o.ID.Name, st.desired) != affinityOf(table, o.ID.Name, st.actual) {
+			return false
+		}
+	}
+	_, _, reachable := st.rowIDCopy(table)
+	return reachable && rowIDColumn(table, st.desired) == rowIDColumn(table, st.actual)
+}
+
+func onlyTypeChanges(want, have model.SchemaObject) bool {
+	wf, af := fieldsOf(want.Definition.Canonical()), fieldsOf(have.Definition.Canonical())
+	delete(wf, "type")
+	delete(af, "type")
+	return maps.Equal(wf, af)
+}
 
 // differences is what changes inside a table: its columns and constraints.
 func (st *state) differences(table string) tableDifferences {
@@ -472,12 +609,14 @@ func (st *state) rebuildStatements(table string) ([]string, error) {
 	newTable, oldTable := NamespaceToken+"."+QuoteIdentifier(temp), NamespaceToken+"."+QuoteIdentifier(table)
 	stmts := []string{"PRAGMA defer_foreign_keys = ON", ReplaceToken(desiredSQL, nameToken, newTable)}
 	var into, from []string
-	for _, c := range st.commonColumns(table) {
-		into = append(into, QuoteIdentifier(c))
+	if to, of, _ := st.rowIDCopy(table); to != "" {
+		into, from = append(into, to), append(from, of)
 	}
-	from = into
+	for _, c := range st.commonColumns(table) {
+		into, from = append(into, QuoteIdentifier(c)), append(from, QuoteIdentifier(c))
+	}
 	if len(into) == 0 {
-		// with no column in common, each row is kept as a row of defaults
+		// nothing to copy: each row is kept as a row of defaults
 		into, from = defaultRow(table, st.desired)
 	}
 	if len(into) > 0 {

@@ -9,8 +9,9 @@ import { RenameHint } from "../model/RenameHint.ts";
  * quoting: a `"double quoted"` segment is verbatim text (`""` escapes a
  * quote); a bare segment is used as written.
  */
-const DIRECTIVE = /^\s*--\s*@reconciler\s+rename\s+([A-Za-z_]+)\s+(\S+)\s*->\s*(\S+)\s*$/;
-const RETIRE = /^\s*--\s*@reconciler\s+retire\s+([A-Za-z_]+)\s+(\S+)\s*$/;
+const PATH = String.raw`((?:"(?:[^"]|"")*"|\S)+)`;
+const DIRECTIVE = new RegExp(String.raw`^\s*--\s*@reconciler\s+rename\s+([A-Za-z_]+)\s+${PATH}\s*->\s*${PATH}\s*$`);
+const RETIRE = new RegExp(String.raw`^\s*--\s*@reconciler\s+retire\s+([A-Za-z_]+)\s+${PATH}\s*$`);
 
 export interface Directives {
     readonly renameHints: readonly RenameHint[];

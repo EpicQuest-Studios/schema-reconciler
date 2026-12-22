@@ -1,5 +1,5 @@
 // Package tck is the dialect conformance suite of spec 9.2 — scenarios
-// C-01…C-68, the Go analog of DialectConformanceTest. A dialect package
+// C-01…C-69, the Go analog of DialectConformanceTest. A dialect package
 // supplies ConformanceHooks (a disposable database plus per-test
 // namespaces) and calls RunConformanceSuite; skips are permitted only
 // for kinds absent from SupportedKinds or undeclared capabilities.

@@ -45,7 +45,7 @@ import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-68. A dialect
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-69. A dialect
  * is run by subclassing this class and providing a disposable database plus
  * per-test namespaces via the hooks below. Skips are permitted only for kinds
  * absent from {@code supportedKinds()} or undeclared capabilities, and every
@@ -2119,6 +2119,31 @@ public abstract class DialectConformanceTest {
         }
         assertEquals(ReconcileOutcome.RECONCILED,
                 reconciler(script).applyJson(plan.toJson()).outcome());
+    }
+
+    @Test
+    @DisplayName("C-69 a renamed table takes other changes in the same script")
+    void c69RenamedTableWithOtherChanges() throws Exception {
+        assumeKind(ObjectKind.COLUMN);
+        assumeKind(ObjectKind.CHECK);
+        assumeTrue(columnAlterSupported(),
+                "skipped: dialect renders column drift as manual changes");
+        reconciler("CREATE TABLE a69 (id bigint, note text DEFAULT 'a',"
+                + " CONSTRAINT gone69 CHECK (id < 100))").reconcile();
+        execute("INSERT INTO " + qualified("a69") + " VALUES (1, 'x'), (2, 'y')");
+        final var script = """
+                -- @reconciler rename TABLE a69 -> b69
+                CREATE TABLE b69 (id bigint, note text DEFAULT 'b', extra text,
+                    CONSTRAINT ck69 CHECK (id > 0))
+                """;
+        final var approve = ReconcilePolicy.defaults().withPrune(true)
+                .withDestructive(Decision.APPLY);
+        assertEquals(ReconcileOutcome.RECONCILED,
+                reconciler(script, approve).reconcile().outcome());
+        assertFalse(present(table("a69")), "the old name must be gone");
+        assertEquals(2, count("b69"), "the rows must survive");
+        assertEquals(ReconcileOutcome.UP_TO_DATE,
+                reconciler(script, approve).reconcile().outcome());
     }
 
     private static PlannedChange edited(PlannedChange c, ChangeSafety safety,

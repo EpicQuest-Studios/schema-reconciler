@@ -1749,6 +1749,19 @@ func unexpected(id model.ObjectId, have model.SchemaObject,
 		if !ok {
 			return nil, core.NewPlanningErrorf("unexpected %s has no drop statement", id)
 		}
+		// a constraint, trigger, policy or rule names its table, which has its
+		// new name by now
+		if parent, ok := options.RenamedParents[id.Parent]; ok {
+			qOld, err := Quote(id.Parent)
+			if err != nil {
+				return nil, err
+			}
+			qNew, err := Quote(parent)
+			if err != nil {
+				return nil, err
+			}
+			drop = strings.ReplaceAll(drop, model.NamespaceToken+"."+qOld, model.NamespaceToken+"."+qNew)
+		}
 		hazard := model.HazardNone
 		if safety == model.SafetyDestructive || id.Kind == model.KindPrimaryKey ||
 			id.Kind == model.KindUnique || id.Kind == model.KindForeignKey ||

@@ -19,6 +19,8 @@ export const TABLE_OPTIONS = "sqlite.tableOptions";
 export const GENERATED = "sqlite.generated";
 export const COLLATION = "sqlite.collation";
 export const AUTOINCREMENT = "sqlite.autoincrement";
+/** Set on the column that is another name for the table's row id. */
+export const ROW_ID = "sqlite.rowId";
 /** The raw default expression, for a copy that has nothing else to insert. */
 export const COLUMN_DEFAULT = "sqlite.columnDefault";
 /** The column whose definition declares the constraint. */
@@ -130,6 +132,12 @@ export async function read(connection: SqlConnection, namespace: string): Promis
                 "PRAGMA " + qn + ".table_xinfo(" + Sql.stringLiteral(table) + ")");
         const fragments = new Map<string, string>();
         for (const col of t.parsed.columns) fragments.set(key(col.name), col.sql);
+        const indexes = await readIndexMetadata(connection, qn, table);
+        for (const [name, metadata] of indexes.byName) {
+            indexMetadata.set(key(name), metadata);
+        }
+        // every other primary key has an index; INTEGER PRIMARY KEY DESC too
+        const rowIdKey = Number(t.list?.wr ?? 0) === 0 && !indexes.primaryKey;
         for (const col of xinfo) {
             if (col.hidden === 1) continue; // virtual-table implementation detail
             const id = new ObjectId(ObjectKind.COLUMN, col.name, table);
@@ -138,7 +146,7 @@ export async function read(connection: SqlConnection, namespace: string): Promis
             const collation = tokenAfter(fragment, "COLLATE");
             const autoincrement = /\bAUTOINCREMENT\b/i.test(fragment);
             const fields: string[] = [
-                    "type=" + Sql.canonicalizeWhitespace(col.type),
+                    "type=" + Sql.canonicalType(col.type),
                     "notnull=" + (col.notnull !== 0),
                     "default=" + (col.dflt_value == null
                             ? "" : Sql.normalize(col.dflt_value, namespace)),
@@ -150,15 +158,14 @@ export async function read(connection: SqlConnection, namespace: string): Promis
                     attrs(new Map([[COLUMN_SQL, fragment],
                             [GENERATED, generated], [COLLATION, collation],
                             [AUTOINCREMENT, String(autoincrement)]]),
-                            new Map(col.dflt_value == null ? [] : [[COLUMN_DEFAULT, col.dflt_value]]))));
+                            new Map([
+                                ...(col.dflt_value == null ? [] : [[COLUMN_DEFAULT, col.dflt_value] as const]),
+                                ...(rowIdKey && col.pk > 0 ? [[ROW_ID, "true"] as const] : [])]))));
         }
 
         const fkRows = await connection.query<FkRow>(
                 "PRAGMA " + qn + ".foreign_key_list(" + Sql.stringLiteral(table) + ")");
         const fkCanonical = foreignKeyCanonical(fkRows);
-        for (const [name, metadata] of await readIndexMetadata(connection, qn, table)) {
-            indexMetadata.set(key(name), metadata);
-        }
         let fkOrdinal = 0;
         for (const c of t.parsed.constraints) {
             let kindCanonical = "columns=" + c.columns.map(Sql.quoteIdentifier).join(",")
@@ -437,7 +444,7 @@ function foreignKeyCanonical(rows: readonly FkRow[]): string[] {
 }
 
 async function readIndexMetadata(connection: SqlConnection, qn: string,
-        table: string): Promise<Map<string, string>> {
+        table: string): Promise<{ byName: Map<string, string>; primaryKey: boolean }> {
     const rows = await connection.query<IndexListRow>(
             "PRAGMA " + qn + ".index_list(" + Sql.stringLiteral(table) + ")");
     const out = new Map<string, string>();
@@ -456,7 +463,7 @@ async function readIndexMetadata(connection: SqlConnection, qn: string,
             keys,
         }));
     }
-    return out;
+    return { byName: out, primaryKey: rows.some(row => row.origin === "pk") };
 }
 
 function lexicalRelationDependencies(sql: string, relationNames: ReadonlySet<string>,

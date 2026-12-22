@@ -452,6 +452,110 @@ class FeatureE2ETest {
     }
 
     @Test
+    void aColumnRenameNamesTheHintsItsAutomaticNamesNeedAndIdsGoOn() throws Exception {
+        renameFollowingHints("CREATE TABLE a (id serial, v int)",
+                "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)",
+                1, "a", "ident");
+    }
+
+    @Test
+    void aTableRenameNamesTheHintsItsAutomaticNamesNeedAndIdsGoOn() throws Exception {
+        renameFollowingHints("CREATE TABLE a (id serial PRIMARY KEY, v int)",
+                "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)",
+                2, "b", "id");
+    }
+
+    private void renameFollowingHints(String before, String script, int hints, String table,
+                                      String column) throws Exception {
+        final var ns = namespace();
+        try {
+            reconciler(ns, before).build().reconcile();
+            execute("INSERT INTO " + q(ns, "a") + " (v) VALUES (1), (2)");
+            var wanted = script;
+            for (int i = 0; i < hints; i++) {
+                final var builder = reconciler(ns, wanted);
+                final var e = assertThrows(PlanningException.class, () -> builder.build().plan());
+                final var hint = java.util.regex.Pattern
+                        .compile("add \"(-- @reconciler rename [^\"]+)\"$").matcher(e.getMessage());
+                assertTrue(hint.find(), e.getMessage());
+                wanted = hint.group(1) + "\n" + wanted;
+            }
+            // a sequence whose owner changes its name needs approval
+            assertEquals(ReconcileOutcome.RECONCILED, reconciler(ns, wanted, ReconcilePolicy.defaults()
+                    .withDestructiveCategory("sequence", Decision.APPLY)).build().reconcile().outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(ns, wanted).build().reconcile().outcome());
+            try (var c = ds.getConnection(); var s = c.createStatement();
+                    var rs = s.executeQuery("INSERT INTO " + q(ns, table) + " (v) VALUES (3) RETURNING "
+                            + column)) {
+                assertTrue(rs.next());
+                assertEquals(3, rs.getInt(1));
+            }
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void aRenamedIndexThatAlsoChangesKeepsACommentTheScriptDoesNotHave() throws Exception {
+        for (final var c : Map.of(
+                "-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int, b int); CREATE INDEX j ON t (a, b)", "j",
+                "-- @reconciler rename TABLE t -> u\nCREATE TABLE u (a int, b int); CREATE INDEX i ON u (a, b)", "i")
+                .entrySet()) {
+            final var ns = namespace();
+            try {
+                reconciler(ns, "CREATE TABLE t (a int, b int); CREATE INDEX i ON t (a);"
+                        + " COMMENT ON INDEX i IS 'kept'").build().reconcile();
+                assertEquals(ReconcileOutcome.RECONCILED, reconciler(ns, c.getKey()).build().reconcile().outcome());
+                try (var connection = ds.getConnection(); var s = connection.createStatement();
+                        var rs = s.executeQuery("SELECT obj_description('" + q(ns, c.getValue()) + "'::regclass)")) {
+                    assertTrue(rs.next());
+                    assertEquals("kept", rs.getString(1));
+                }
+            } finally {
+                drop(ns);
+            }
+        }
+    }
+
+    @Test
+    void commentsAndGrantsMoveWithWhatIsRenamedAndPruneDropsThemThere() throws Exception {
+        final var renamed = "-- @reconciler rename TABLE a -> b\n"
+                + "-- @reconciler rename COLUMN a.v -> b.w\nCREATE TABLE b (id int, w int); CREATE INDEX i ON b (id);";
+        final var pruning = ReconcilePolicy.defaults().withPrune(true);
+        for (final var c : Map.of(" COMMENT ON TABLE b IS 't2'; COMMENT ON COLUMN b.w I"
+                + "S 'v'; COMMENT ON INDEX i IS 'i'; GRANT SELECT ON b TO PUBLIC", 3,
+                "", 6).entrySet()) {
+            final var ns = namespace();
+            try {
+                reconciler(ns, "CREATE TABLE a (id int, v int); CREATE INDEX i ON a (id); COMMENT ON TABLE a IS 't';"
+                        + " COMMENT ON COLUMN a.v IS 'v'; COMMENT ON INDEX i IS 'i'; GRANT SELECT ON a TO PUBLIC").build().reconcile();
+                final var report = reconciler(ns, renamed + c.getKey(), pruning).build().reconcile();
+                assertEquals(c.getValue(), report.applied().size(), () -> report.applied().toString());
+                assertEquals(ReconcileOutcome.UP_TO_DATE,
+                        reconciler(ns, renamed + c.getKey(), pruning).build().reconcile().outcome());
+            } finally {
+                drop(ns);
+            }
+        }
+    }
+
+    @Test
+    void aRenamedColumnCanBecomeSerial() throws Exception {
+        for (final var script : List.of(
+                "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial)",
+                "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial)")) {
+            final var ns = namespace();
+            try {
+                reconciler(ns, "CREATE TABLE a (id int NOT NULL)").build().reconcile();
+                assertEquals(ReconcileOutcome.RECONCILED, reconciler(ns, script).build().reconcile().outcome());
+                assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(ns, script).build().reconcile().outcome());
+            } finally {
+                drop(ns);
+            }
+        }
+    }
+
+    @Test
     void aTableRenameCarriesItsIndexAlong() throws Exception {
         final var ns = namespace();
         try {

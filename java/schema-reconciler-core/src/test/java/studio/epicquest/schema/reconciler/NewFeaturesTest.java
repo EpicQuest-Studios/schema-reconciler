@@ -323,6 +323,50 @@ class NewFeaturesTest {
     }
 
     @Test
+    void aRenamedTableKeepsTheChangesInsideIt() {
+        db.executeDirect(NS, "CREATE TABLE old DEF t; CREATE COLUMN old.a DEF v1;"
+                + " CREATE COLUMN old.b DEF b; CREATE INDEX old.i DEF v1");
+        final var changed = plannedRename("CREATE TABLE new DEF t;"
+                + " CREATE COLUMN new.a DEF v2; CREATE COLUMN new.b DEF b;"
+                + " CREATE COLUMN new.c DEF c; CREATE INDEX new.i DEF v2");
+        assertEquals("ALTER TABLE new", changed.getFirst());
+        assertEquals(List.of("ALTER COLUMN new.a", "CREATE COLUMN new.c",
+                        "CREATE INDEX new.i", "DROP INDEX new.i"),
+                changed.stream().skip(1).sorted().toList());
+        assertEquals(List.of("ALTER TABLE new"), plannedRename("CREATE TABLE new DEF t;"
+                + " CREATE COLUMN new.a DEF v1; CREATE COLUMN new.b DEF b;"
+                + " CREATE INDEX new.i DEF v1"));
+    }
+
+    private List<String> plannedRename(String script) {
+        return reconciler("-- @reconciler rename TABLE old -> new\n" + script)
+                .build().plan().changes().stream()
+                .map(c -> c.action() + " " + c.target()).toList();
+    }
+
+    @Test
+    void aRenamedTableWithAColumnTheScriptDoesNotListIsRefused() {
+        db.executeDirect(NS, "CREATE TABLE old DEF t; CREATE COLUMN old.a DEF a; CREATE COLUMN old.z DEF z");
+        final var r = reconciler("-- @reconciler rename TABLE old -> new\n"
+                + "CREATE TABLE new DEF t; CREATE COLUMN new.a DEF a").build();
+        assertEquals(List.of("TABLE new: unexpected column z"), r.plan().changes().stream()
+                .filter(c -> c.statements().isEmpty()).map(c -> c.target() + ": " + c.reason()).toList());
+        assertThrows(PolicyViolationException.class, r::reconcile);
+        assertTrue(db.objectsIn(NS).containsKey(new ObjectId(ObjectKind.TABLE, "old")));
+    }
+
+    @Test
+    void directivesTakeQuotedNamesWithSpaces() {
+        db.executeDirect(NS, "CREATE TABLE t DEF t");
+        final var both = assertThrows(PlanningException.class, () -> reconciler(
+                "-- @reconciler rename VIEW \"an \"\"old\"\" one\" -> \"the new one\"\n"
+                        + "-- @reconciler retire VIEW \"the new one\"\nCREATE TABLE t DEF t").build().plan());
+        assertTrue(both.getMessage().contains("VIEW the new one is both"), both.getMessage());
+        assertThrows(DesiredStateException.class, () -> reconciler(
+                "-- @reconciler rename TABLE \"a -> b\nCREATE TABLE t DEF t").build().plan());
+    }
+
+    @Test
     void anAlreadyAppliedRenameHintIsAnIdempotentNoOp() {
         db.executeDirect(NS, "CREATE TABLE new DEF v1");
         final var report = reconciler("CREATE TABLE new DEF v1")

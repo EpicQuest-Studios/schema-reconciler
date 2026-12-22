@@ -4,6 +4,7 @@ import { ApplyException } from "../src/ApplyException.ts";
 import { ConfigurationException } from "../src/ConfigurationException.ts";
 import { Decision } from "../src/Decision.ts";
 import { DesiredState } from "../src/DesiredState.ts";
+import { DesiredStateException } from "../src/DesiredStateException.ts";
 import { Duration } from "../src/Duration.ts";
 import { IllegalArgumentError } from "../src/IllegalArgumentError.ts";
 import { PlanningException } from "../src/PlanningException.ts";
@@ -11,6 +12,7 @@ import { PolicyViolationException } from "../src/PolicyViolationException.ts";
 import { ReconcileOutcome } from "../src/ReconcileOutcome.ts";
 import { ReconcilePolicy } from "../src/ReconcilePolicy.ts";
 import { SchemaReconciler } from "../src/SchemaReconciler.ts";
+import { parseDirectives } from "../src/internal/RenameHints.ts";
 import { ChangeAction } from "../src/model/ChangeAction.ts";
 import { ChangeHazard } from "../src/model/ChangeHazard.ts";
 import { ChangeSafety } from "../src/model/ChangeSafety.ts";
@@ -311,6 +313,43 @@ test("renameWithDriftAppliesTheFollowUpChange", async () => {
     // the rename ran before the recreate pair
     const rename = report.applied.find(c => c.action === ChangeAction.ALTER)!;
     assert.ok(rename.statements[0]!.startsWith("RENAME VIEW old TO new"));
+});
+
+test("aRenamedTableKeepsTheChangesInsideIt", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TABLE old DEF t; CREATE COLUMN old.a DEF v1;"
+            + " CREATE COLUMN old.b DEF b; CREATE INDEX old.i DEF v1");
+    const planned = async (script: string) => (await reconciler(db, dialect,
+            "-- @reconciler rename TABLE old -> new\n" + script).build().plan())
+            .changes.map(c => c.action + " " + c.target);
+    const [rename, ...rest] = await planned("CREATE TABLE new DEF t; CREATE COLUMN new.a DEF v2;"
+            + " CREATE COLUMN new.b DEF b; CREATE COLUMN new.c DEF c; CREATE INDEX new.i DEF v2");
+    assert.equal(rename, "ALTER TABLE new");
+    assert.deepEqual(rest.sort(), ["ALTER COLUMN new.a", "CREATE COLUMN new.c",
+        "CREATE INDEX new.i", "DROP INDEX new.i"]);
+    assert.deepEqual(await planned("CREATE TABLE new DEF t; CREATE COLUMN new.a DEF v1;"
+            + " CREATE COLUMN new.b DEF b; CREATE INDEX new.i DEF v1"), ["ALTER TABLE new"]);
+});
+
+test("aRenamedTableWithAColumnTheScriptDoesNotListIsRefused", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TABLE old DEF t; CREATE COLUMN old.a DEF a; CREATE COLUMN old.z DEF z");
+    const r = reconciler(db, dialect, "-- @reconciler rename TABLE old -> new\n"
+            + "CREATE TABLE new DEF t; CREATE COLUMN new.a DEF a").build();
+    assert.deepEqual((await r.plan()).changes.filter(c => c.statements.length === 0)
+            .map(c => c.target + ": " + c.reason), ["TABLE new: unexpected column z"]);
+    assert.ok(await rejected(r.reconcile()) instanceof PolicyViolationException);
+    assert.ok(db.objectsIn(NS).has(new ObjectId(ObjectKind.TABLE, "old")));
+});
+
+test("directivesTakeQuotedNamesWithSpaces", () => {
+    const { renameHints, retireTargets } = parseDirectives(
+            '-- @reconciler rename INDEX "my table"."an ""old"" one" -> "the new one"\n'
+            + '-- @reconciler retire VIEW "last year"\n');
+    assert.deepEqual(renameHints.map(h => [h.from.parent, h.from.name, h.to.parent, h.to.name]),
+            [["my table", 'an "old" one', "my table", "the new one"]]);
+    assert.deepEqual(retireTargets.map(t => t.name), ["last year"]);
+    assert.throws(() => parseDirectives('-- @reconciler rename TABLE "a -> b'), DesiredStateException);
 });
 
 test("anAlreadyAppliedRenameHintIsAnIdempotentNoOp", async () => {

@@ -9,7 +9,7 @@ import (
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
 )
 
-// ---- C-34 … C-68 -------------------------------------------------------
+// ---- C-34 … C-69 -------------------------------------------------------
 
 func c34(s *suite) {
 	if !s.assumeKind(model.KindColumn) {
@@ -1385,5 +1385,35 @@ func c68(s *suite) {
 	}
 	if report.Outcome != core.OutcomeReconciled {
 		t.Errorf("the unedited plan = %v", report.Outcome)
+	}
+}
+
+func c69(s *suite) {
+	if !s.assumeKind(model.KindColumn) || !s.assumeKind(model.KindCheck) {
+		return
+	}
+	t := s.t
+	if s.h.ColumnAlterSupported == nil || !s.h.ColumnAlterSupported() {
+		t.Skip("dialect renders column drift as manual changes")
+		return
+	}
+	s.reconcile("CREATE TABLE a69 (id bigint, note text DEFAULT 'a'," +
+		" CONSTRAINT gone69 CHECK (id < 100))")
+	s.execute("INSERT INTO " + s.qualified("a69") + " VALUES (1, 'x'), (2, 'y')")
+	script := "-- @reconciler rename TABLE a69 -> b69\n" +
+		"CREATE TABLE b69 (id bigint, note text DEFAULT 'b', extra text," +
+		" CONSTRAINT ck69 CHECK (id > 0))"
+	approve := core.DefaultPolicy().WithPrune(true).WithDestructive(core.DecisionApply)
+	if got := s.reconcilePolicy(script, approve).Outcome; got != core.OutcomeReconciled {
+		t.Errorf("outcome = %v", got)
+	}
+	if s.present(tableID("a69")) {
+		t.Error("the old name must be gone")
+	}
+	if got := s.count("b69"); got != 2 {
+		t.Errorf("rows = %d, want 2", got)
+	}
+	if got := s.reconcilePolicy(script, approve).Outcome; got != core.OutcomeUpToDate {
+		t.Errorf("re-run = %v", got)
 	}
 }

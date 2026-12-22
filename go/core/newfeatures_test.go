@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -518,6 +519,88 @@ func TestFeatRenameWithDriftAppliesTheFollowUpChange(t *testing.T) {
 	}
 	if !strings.HasPrefix(rename.Statements[0], "RENAME VIEW old TO new") {
 		t.Fatalf("rename statement = %q", rename.Statements[0])
+	}
+}
+
+func TestFeatARenamedTableKeepsTheChangesInsideIt(t *testing.T) {
+	db, dialect := featFixture()
+	db.executeDirect(featNS, "CREATE TABLE old DEF t; CREATE COLUMN old.a DEF v1;"+
+		" CREATE COLUMN old.b DEF b; CREATE INDEX old.i DEF v1")
+	planned := func(script string) []string {
+		plan, err := mustBuild(t, featReconciler(db, dialect,
+			"-- @reconciler rename TABLE old -> new\n"+script)).Plan(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, c := range plan.Changes {
+			out = append(out, c.Action.String()+" "+c.Target.String())
+		}
+		return out
+	}
+	got := planned("CREATE TABLE new DEF t; CREATE COLUMN new.a DEF v2;" +
+		" CREATE COLUMN new.b DEF b; CREATE COLUMN new.c DEF c; CREATE INDEX new.i DEF v2")
+	if got[0] != "ALTER TABLE new" {
+		t.Errorf("first change = %s, want the rename", got[0])
+	}
+	slices.Sort(got)
+	if want := []string{"ALTER COLUMN new.a", "ALTER TABLE new", "CREATE COLUMN new.c",
+		"CREATE INDEX new.i", "DROP INDEX new.i"}; !slices.Equal(got, want) {
+		t.Errorf("changes = %v, want %v", got, want)
+	}
+	got = planned("CREATE TABLE new DEF t; CREATE COLUMN new.a DEF v1;" +
+		" CREATE COLUMN new.b DEF b; CREATE INDEX new.i DEF v1")
+	if !slices.Equal(got, []string{"ALTER TABLE new"}) {
+		t.Errorf("a plain rename = %v", got)
+	}
+}
+
+func TestFeatARenamedTableWithAColumnTheScriptDoesNotListIsRefused(t *testing.T) {
+	db, dialect := featFixture()
+	db.executeDirect(featNS, "CREATE TABLE old DEF t; CREATE COLUMN old.a DEF a; CREATE COLUMN old.z DEF z")
+	r := mustBuild(t, featReconciler(db, dialect, "-- @reconciler rename TABLE old -> new\n"+
+		"CREATE TABLE new DEF t; CREATE COLUMN new.a DEF a"))
+	plan, err := r.Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refused []string
+	for _, c := range plan.Changes {
+		if len(c.Statements) == 0 {
+			refused = append(refused, c.Target.String()+": "+c.Reason)
+		}
+	}
+	if !slices.Equal(refused, []string{"TABLE new: unexpected column z"}) {
+		t.Errorf("refused = %v", refused)
+	}
+	var violation *PolicyViolationError
+	if _, err := r.Reconcile(context.Background()); !errors.As(err, &violation) {
+		t.Errorf("err = %v, want a policy violation", err)
+	}
+	if _, ok := db.objectsIn(featNS)[model.ObjectId{Kind: model.KindTable, Name: "old"}]; !ok {
+		t.Error("the table was renamed")
+	}
+}
+
+func TestFeatDirectivesTakeQuotedNamesWithSpaces(t *testing.T) {
+	hints, err := parseRenameDirectives(`-- @reconciler rename INDEX "my table"."an ""old"" one" -> "the new one"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := model.RenameHint{From: model.ObjectId{Kind: model.KindIndex, Parent: "my table", Name: `an "old" one`},
+		To: model.ObjectId{Kind: model.KindIndex, Parent: "my table", Name: "the new one"}}
+	if len(hints) != 1 || hints[0] != want {
+		t.Errorf("hints = %v", hints)
+	}
+	directives, err := parseScriptDirectives(`-- @reconciler retire VIEW "last year"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targets := directives.retires; len(targets) != 1 || targets[0].Name != "last year" {
+		t.Errorf("targets = %v", targets)
+	}
+	if _, err := parseRenameDirectives(`-- @reconciler rename TABLE "a -> b`); err == nil {
+		t.Error("an unterminated quote was accepted")
 	}
 }
 

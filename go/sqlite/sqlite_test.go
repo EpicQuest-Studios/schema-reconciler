@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -760,5 +761,211 @@ func TestLegacyAlterTableIsRestored(t *testing.T) {
 				t.Errorf("legacy_alter_table = %d, want %d", got, setting)
 			}
 		}
+	}
+}
+
+const gaps = "CREATE TABLE t(a TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2'), ('z', '3');" +
+	" DELETE FROM t WHERE a = 'x';"
+
+// queryRows renders a result as "a b; c d".
+func queryRows(t *testing.T, db *sql.DB, query string) string {
+	t.Helper()
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for rows.Next() {
+		values := make([]sql.NullString, len(columns))
+		into := make([]any, len(columns))
+		for i := range values {
+			into[i] = &values[i]
+		}
+		if err := rows.Scan(into...); err != nil {
+			t.Fatal(err)
+		}
+		cells := make([]string, len(columns))
+		for i, v := range values {
+			cells[i] = v.String
+			if !v.Valid {
+				cells[i] = "NULL"
+			}
+		}
+		out = append(out, strings.Join(cells, " "))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(out, "; ")
+}
+
+func TestRebuildAndRowIDs(t *testing.T) {
+	for _, c := range []struct{ name, seed, desired, query, want string }{
+		{"keeps row ids", gaps,
+			"CREATE TABLE t(a TEXT, b INTEGER)",
+			"SELECT rowid, a, b FROM t", "2 y 2; 3 z 3"},
+		{"fills an added INTEGER PRIMARY KEY from the row ids", gaps,
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)",
+			"SELECT id, a, b FROM t", "2 y 2; 3 z 3"},
+		{"keeps the ids of a dropped INTEGER PRIMARY KEY as row ids", "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (5, 'x'), (9, 'y')",
+			"CREATE TABLE t(a TEXT)",
+			"SELECT rowid, a FROM t", "5 x; 9 y"},
+		{"keeps row ids beside an INTEGER PRIMARY KEY DESC", "CREATE TABLE t(id INTEGER PRIMARY KEY DESC, a TEXT); INSERT INTO t VALUES (7, 'x'), (8, 'y'); DELETE FROM t WHERE id = 7",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY DESC, a BLOB)",
+			"SELECT rowid, id, a FROM t", "2 8 y"},
+		{"keeps row ids when INTEGER PRIMARY KEY becomes BIGINT PRIMARY KEY", "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (5), (9)",
+			"CREATE TABLE t(id BIGINT PRIMARY KEY)",
+			"SELECT rowid AS r, id FROM t ORDER BY id", "5 5; 9 9"},
+		{"takes the ids of a BIGINT PRIMARY KEY that becomes INTEGER PRIMARY KEY", "CREATE TABLE t(id BIGINT PRIMARY KEY); INSERT INTO t VALUES (5), (9)",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY)",
+			"SELECT rowid AS r, id FROM t", "5 5; 9 9"},
+		{"keeps row ids beside a column named rowid", "CREATE TABLE t(rowid TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2'); DELETE FROM t WHERE b = '1'",
+			"CREATE TABLE t(rowid TEXT, b INTEGER)",
+			"SELECT _rowid_ AS r, rowid, b FROM t", "2 y 2"},
+		{"picks the row id's name for each table", "CREATE TABLE t(rowid TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2'); DELETE FROM t WHERE b = '1'",
+			"CREATE TABLE t(_RowId_ TEXT, b TEXT)",
+			"SELECT rowid, _rowid_, b FROM t", "2 NULL 2"},
+		{"keeps row ids when no column is kept", gaps,
+			"CREATE TABLE t(z INTEGER DEFAULT 7)",
+			"SELECT rowid, z FROM t", "2 7; 3 7"},
+		{"converts to WITHOUT ROWID", "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT); INSERT INTO t VALUES ('x', '1')",
+			"CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID",
+			"SELECT a, b FROM t", "x 1"},
+		{"converts from WITHOUT ROWID", "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID; INSERT INTO t VALUES ('x', '1')",
+			"CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT)",
+			"SELECT rowid, a, b FROM t", "1 x 1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openFileDB(t)
+			mustExec(t, db, c.seed)
+			if _, err := approvingRun(t, db, c.desired, applyAll().WithPrune(true)); err != nil {
+				t.Fatal(err)
+			}
+			if got := queryRows(t, db, c.query); got != c.want {
+				t.Errorf("rows = %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFullTextIndexStillFindsItsRowsAfterARebuild(t *testing.T) {
+	fts := "CREATE VIRTUAL TABLE f USING fts5(a, content='t');"
+	db := openFileDB(t)
+	mustExec(t, db, gaps+fts+" INSERT INTO f(f) VALUES ('rebuild');")
+	if _, err := approvingRun(t, db, "CREATE TABLE t(a TEXT, b INTEGER); "+fts, applyAll()); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryRows(t, db, "SELECT a FROM f WHERE f MATCH 'z'"); got != "z" {
+		t.Errorf("found %q", got)
+	}
+}
+
+func TestRebuildThatCannotReachTheRowIDsSaysSo(t *testing.T) {
+	columns := "rowid TEXT, _rowid_ TEXT, oid TEXT, "
+	change := fixturePlan(t, "CREATE TABLE t("+columns+"v VARCHAR(5))",
+		"CREATE TABLE t("+columns+"v VARCHAR(9))").Changes[0]
+	if change.Safety != model.SafetyDestructive || !slices.Contains(change.Hazard.Notes,
+		"row ids are renumbered: columns are named rowid, _rowid_ and oid") {
+		t.Errorf("safety %v, notes %q", change.Safety, change.Hazard.Notes)
+	}
+}
+
+func TestRebuildNamesTheConversionsOfStoredValues(t *testing.T) {
+	for _, c := range []struct{ from, to, options, note string }{
+		{"TEXT", "INTEGER", "", "from TEXT to INTEGER ('007' becomes 7)"},
+		{"TEXT", "DECIMAL(10,2)", "", "from TEXT to NUMERIC ('007' becomes 7)"},
+		{"TEXT", "REAL", "", "from TEXT to REAL ('007' becomes 7.0)"},
+		{"", "INTEGER", "", "from BLOB to INTEGER ('007' becomes 7)"},
+		{"INTEGER", "TEXT", "", "from INTEGER to TEXT (7 becomes '7')"},
+		{"REAL", "VARCHAR(9)", "", "from REAL to TEXT (7.0 becomes '7.0')"},
+		{"INTEGER", "DOUBLE", "", "from INTEGER to REAL (7 becomes 7.0, and large integers lose digits)"},
+		{"REAL", "INT", "", "from REAL to INTEGER (7.0 becomes 7)"},
+		{"TEXT", "INTEGER", " STRICT", "from TEXT to INTEGER ('007' becomes 7; the run fails on a value that does not fit)"},
+		{"TEXT", "ANY", " STRICT", ""},
+		{"ANY", "TEXT", " STRICT", "from BLOB to TEXT (7 becomes '7'; the run fails on a value that does not fit)"},
+		{"TEXT", "BLOB", "", ""},
+		{"INTEGER", "", "", ""},
+		{"INTEGER", "DECIMAL(10,2)", "", ""},
+		{"VARCHAR(5)", "TEXT", "", ""},
+	} {
+		t.Run(c.from+" to "+c.to+c.options, func(t *testing.T) {
+			table := func(typeName string) string {
+				return "CREATE TABLE t(id INTEGER PRIMARY KEY, v " + typeName + ")" + c.options
+			}
+			change := fixturePlan(t, table(c.from), table(c.to)).Changes[0]
+			want, inReason := "", ""
+			if c.note != "" {
+				want = "converts stored values of v " + c.note
+				inReason = "; " + want
+			}
+			got := ""
+			for _, note := range change.Hazard.Notes {
+				if strings.HasPrefix(note, "converts") {
+					got += note
+				}
+			}
+			if got != want {
+				t.Errorf("note = %q, want %q", got, want)
+			}
+			if want := "drifted COLUMN t.v (atomic table rebuild" + inReason + ")"; change.Reason != want {
+				t.Errorf("reason = %q, want %q", change.Reason, want)
+			}
+		})
+	}
+}
+
+func TestTypeChangeThatAltersNoValueNeedsNoApproval(t *testing.T) {
+	for _, c := range []struct{ from, to string }{
+		{"CREATE TABLE t(v VARCHAR(50))", "CREATE TABLE t(v VARCHAR(100))"},
+		{"CREATE TABLE t(v INT)", "CREATE TABLE t(v BIGINT)"},
+		{"CREATE TABLE t(v VARCHAR(50) PRIMARY KEY) WITHOUT ROWID", "CREATE TABLE t(v VARCHAR(100) PRIMARY KEY) WITHOUT ROWID"},
+	} {
+		t.Run(c.to, func(t *testing.T) {
+			db := openFileDB(t)
+			mustExec(t, db, c.from, "INSERT INTO t VALUES (7)")
+			report, err := approvingRun(t, db, c.to, core.DefaultPolicy())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.Applied[0].Safety != model.SafetyRebuild {
+				t.Errorf("safety = %v", report.Applied[0].Safety)
+			}
+			if n := queryInt(t, db, "SELECT count(*) FROM t"); n != 1 {
+				t.Errorf("%d rows", n)
+			}
+		})
+	}
+}
+
+func TestRebuildForMoreThanAHarmlessTypeChangeNeedsApproval(t *testing.T) {
+	for _, c := range []struct{ from, to string }{
+		{"CREATE TABLE t(v VARCHAR(50))", "CREATE TABLE t(v VARCHAR(100) NOT NULL)"},
+		{"CREATE TABLE t(v VARCHAR(50), w INT)", "CREATE TABLE t(v VARCHAR(100), w INT, UNIQUE (w))"},
+		{"CREATE TABLE t(v VARCHAR(50))", "CREATE TABLE t(v VARCHAR(100), w INT)"},
+		{"CREATE TABLE t(v VARCHAR(50), w INT)", "CREATE TABLE t(v VARCHAR(100))"},
+		{"CREATE TABLE t(v INT) STRICT", "CREATE TABLE t(v INTEGER) STRICT"},
+		{"CREATE TABLE t(v INTEGER PRIMARY KEY)", "CREATE TABLE t(v BIGINT PRIMARY KEY)"},
+		{"CREATE TABLE t(v BIGINT PRIMARY KEY)", "CREATE TABLE t(v INTEGER PRIMARY KEY)"},
+	} {
+		t.Run(c.from+" to "+c.to, func(t *testing.T) {
+			db := openFileDB(t)
+			mustExec(t, db, c.from)
+			if _, err := approvingRun(t, db, c.to, core.DefaultPolicy()); !errors.Is(err, core.ErrPolicyViolation) {
+				t.Errorf("err = %v, want a policy violation", err)
+			}
+		})
+	}
+}
+
+func TestSpacesAroundATypesLengthAreNoDifference(t *testing.T) {
+	plan := fixturePlan(t, "CREATE TABLE t(a decimal(10, 2), b VARCHAR (50))",
+		"CREATE TABLE t(a DECIMAL( 10,2 ), b varchar(50))")
+	if len(plan.Changes) != 0 {
+		t.Errorf("changes = %v", plan.Changes)
 	}
 }

@@ -14,8 +14,8 @@ import { ObjectSet } from "../model/ObjectSet.ts";
 import { PlannedChange } from "../model/PlannedChange.ts";
 import { ReconcilePlan } from "../model/ReconcilePlan.ts";
 import type { RenameHint } from "../model/RenameHint.ts";
-import type { SchemaObject } from "../model/SchemaObject.ts";
-import type { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
+import { SchemaObject } from "../model/SchemaObject.ts";
+import { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
 import { Dialect } from "../spi/Dialect.ts";
 import type { RenderOptions } from "../spi/RenderOptions.ts";
 import { renamedId, renamedSnapshot } from "../spi/RenamedSnapshot.ts";
@@ -28,10 +28,23 @@ export interface Built {
     readonly coveredByParent: Coverage;
 }
 
+const TOKEN = "${namespace}";
+
+function escaped(text: string): string {
+    return text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+}
+
 /** Annotations that vanish with the object they describe. */
 const ANNOTATIONS: ReadonlySet<ObjectKind> = new Set([
     ObjectKind.COMMENT, ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP,
     ObjectKind.PRIVILEGES]);
+
+/** The rename that moves the object an annotation describes. */
+function movedOwner(id: ObjectId, newIds: ObjectMap<ObjectId>): [ObjectId, ObjectId] | undefined {
+    return !ANNOTATIONS.has(id.kind) || newIds.has(id) ? undefined
+            : [...newIds].find(([from]) => !ANNOTATIONS.has(from.kind)
+                    && from.name === id.name && from.parent === id.parent);
+}
 
 function isActive(hint: RenameHint, actual: SchemaSnapshot, desired: SchemaSnapshot): boolean {
     return actual.objects.has(hint.from) && !actual.objects.has(hint.to)
@@ -158,6 +171,14 @@ export class PlanBuilder {
     private activeHints: readonly RenameHint[] = [];
     private renamedParents: ReadonlyMap<string, string> = new Map();
     private approvedDrops: ObjectSet = new ObjectSet();
+    /**
+     * The actual snapshot under the ids the changes use: a renamed object and
+     * what it carries along have their new ids, and children the script does
+     * not mention keep their old ones.
+     */
+    private moved: SchemaSnapshot;
+    /** The new ids of moved annotations that the script does not have. */
+    private movedAnnotations: ObjectMap<ObjectId> = new ObjectMap();
 
     constructor(dialect: Dialect, targetNamespace: string,
                 actual: SchemaSnapshot, desired: SchemaSnapshot,
@@ -168,6 +189,7 @@ export class PlanBuilder {
         this.dialect = dialect;
         this.targetNamespace = targetNamespace;
         this.actual = actual;
+        this.moved = actual;
         this.desired = desired;
         this.prune = prune;
         this.renameHints = renameHints;
@@ -177,7 +199,15 @@ export class PlanBuilder {
     }
 
     build(differences: Difference[]): Built {
-        const coveredByParent = this.coverage(differences);
+        const renamed = this.activeRenames();
+        // a parent rename carries its same-named children along: their
+        // UNEXPECTED(old.x)/MISSING(new.x) pairs are the same object with
+        // a moved parent, not a drop+create; a def change still gets a
+        // DRIFTED fix on the new id. Children dropped under prune with
+        // no desired counterpart render through the NEW parent name —
+        // the old one is gone once the rename ran (5.5.1)
+        const carried = this.carriedChildren(renamed);
+        const coveredByParent = this.coverage(differences, carried.newIds);
         const covered = new ObjectSet();
         for (const m of coveredByParent.values()) {
             for (const child of m.keys()) {
@@ -188,7 +218,6 @@ export class PlanBuilder {
         // active rename hints hide the UNEXPECTED(from)/MISSING(to) pair
         // (and the unexpected-column table-shape conflict) behind one
         // RENAME change plus an optional drift fix (5.5.1)
-        const renamed = this.activeRenames();
         this.activeHints = renamed;
         for (const hint of renamed) {
             covered.add(hint.from);
@@ -204,28 +233,26 @@ export class PlanBuilder {
             retireSet.add(id);
         }
         const pruneApproved = this.pruneApproved(differences, retireSet);
-        for (const hint of renamed) {
-            pruneApproved.delete(hint.from);
+        for (const moved of carried.newIds.keys()) {
+            pruneApproved.delete(moved);
+        }
+        for (const [from, to] of carried.annotations) {
+            if (pruneApproved.has(from)) {
+                pruneApproved.add(to);
+            }
         }
         this.approvedDrops = pruneApproved;
         const pruned = this.suppressedUnexpected(differences, pruneApproved);
 
-        // a parent rename carries its same-named children along: their
-        // UNEXPECTED(old.x)/MISSING(new.x) pairs are the same object with
-        // a moved parent, not a drop+create; a def change still gets a
-        // DRIFTED fix on the new id. Children dropped under prune with
-        // no desired counterpart render through the NEW parent name —
-        // the old one is gone once the rename ran (5.5.1)
-        const carried = this.carriedChildren(renamed);
+        this.requireHintsForAutomaticNames(carried.newIds);
         for (const id of carried.suppressed) {
             covered.add(id);
         }
         this.renamedParents = carried.parentNames;
+        this.moved = this.relabelled(carried.newIds);
+        this.movedAnnotations = carried.annotations;
 
         const changes: PlannedChange[] = [];
-        for (const drift of carried.drift) {
-            changes.push(...this.render(drift));
-        }
         for (const target of retired) {
             if (!covered.has(target) && !pruned.has(target)) {
                 const have = this.actual.objects.get(target)!;
@@ -248,11 +275,16 @@ export class PlanBuilder {
                 changes.push(...drops);
             }
         }
-        changes.push(...this.tableShapeConflicts(differences, covered, pruneApproved));
         for (let i = changes.length - 1; i >= 0; i--) {
             if (covered.has(changes[i]!.target)) {
                 changes.splice(i, 1);
             }
+        }
+        // these may target a renamed table, which is covered
+        changes.push(...this.tableShapeConflicts(differences, covered, pruneApproved));
+        // these target carried children, whose own differences are covered
+        for (const drift of carried.drift) {
+            changes.push(...this.render(drift));
         }
         // rename changes arrive after the covered-children splice: they
         // legitimately target {@code to}, which {@code covered} holds to
@@ -278,6 +310,102 @@ export class PlanBuilder {
         const plan = new ReconcilePlan(this.targetNamespace, this.dialect.id(),
                 this.actual.fingerprint, this.desired.fingerprint, visible, ordered);
         return { plan, coveredByParent };
+    }
+
+    /**
+     * A text of a snapshot in which the renamed tables and other relations
+     * have their new names; {@code side} is the name the text has now.
+     */
+    private renamedText(text: string, renamed: readonly RenameHint[], side: "from" | "to"): string {
+        for (const hint of renamed) {
+            if (hint.from.parent !== undefined) {
+                continue;
+            }
+            const now = hint[side].name;
+            const next = TOKEN + "." + this.dialect.quoteIdentifier(hint.to.name);
+            text = text.replaceAll(TOKEN + "." + this.dialect.quoteIdentifier(now), () => next)
+                    .replace(new RegExp(escaped(TOKEN + "." + now) + "([^A-Za-z0-9_$]|$)", "g"),
+                            (_, after: string) => next + after);
+        }
+        return text;
+    }
+
+    /**
+     * The actual snapshot with the moved objects under their new ids, also
+     * where others depend on them, and with their annotations moved along.
+     */
+    private relabelled(newIds: ObjectMap<ObjectId>): SchemaSnapshot {
+        if (newIds.size === 0) {
+            return this.actual;
+        }
+        const idOf = (id: ObjectId) => newIds.get(id) ?? id;
+        const entries: [ObjectId, SchemaObject][] = [];
+        for (const o of this.actual.objects.values()) {
+            let id = idOf(o.id);
+            let attributes = o.attributes;
+            const owner = movedOwner(o.id, newIds);
+            if (owner !== undefined) {
+                const [from, to] = owner;
+                id = new ObjectId(o.id.kind, to.name, to.parent);
+                attributes = new Map([...o.attributes].map(([key, text]) => {
+                    const own = from.parent === undefined ? text
+                            : text.replace(this.dialect.quoteIdentifier(from.name),
+                                    () => this.dialect.quoteIdentifier(to.name));
+                    return [key, this.renamedText(own, this.activeHints, "from")];
+                }));
+            }
+            entries.push([id, new SchemaObject(id, o.definition, [...o.dependsOn].map(idOf), attributes)]);
+        }
+        return SchemaSnapshot.of(entries);
+    }
+
+    /**
+     * A rename leaves the names the database derived from the old one: a
+     * primary key a_pkey, a sequence a_id_seq. Creating the desired one beside
+     * it fails, or starts its ids again at 1, so the script has to say that it
+     * is the same object.
+     */
+    private requireHintsForAutomaticNames(newIds: ObjectMap<ObjectId>): void {
+        const { actual, desired } = this;
+        const taken = new ObjectSet(newIds.values());
+        const childrenOf = (id: ObjectId, snapshot: SchemaSnapshot): ObjectId[] =>
+                ANNOTATIONS.has(id.kind) ? []
+                        : id.parent === undefined
+                        ? [...snapshot.objects.keys()].filter(child =>
+                                child.kind === ObjectKind.PRIMARY_KEY && child.parent === id.name)
+                        : id.kind !== ObjectKind.COLUMN ? []
+                        : [...this.dialect.coveredChildren?.(new Difference(id, DifferenceType.MISSING,
+                                snapshot.objects.get(id)!.definition, undefined), snapshot) ?? []]
+                                .filter(child => !child.equals(id));
+        for (const [from, to] of [...newIds].sort((a, b) => ObjectIds.ORDER(a[0], b[0]))) {
+            const kept = childrenOf(from, actual).filter(id => !desired.objects.has(id) && !newIds.has(id)
+                    && !(id.kind === ObjectKind.PRIMARY_KEY && this.approvedDrops.has(id)))
+                    .sort(ObjectIds.ORDER);
+            const wanted = childrenOf(to, desired).filter(id => !actual.objects.has(id) && !taken.has(id))
+                    .sort(ObjectIds.ORDER);
+            for (const old of kept) {
+                const next = wanted.find(id => id.kind === old.kind);
+                if (next === undefined || !this.canRename(old, next)) {
+                    continue;
+                }
+                const path = (next.parent === undefined ? "" : next.parent + ".") + next.name;
+                throw new PlanningException("namespace '" + this.targetNamespace + "': renaming " + from
+                        + " leaves " + old + " under its old name, but the desired state has " + path
+                        + "; add \"-- @reconciler rename " + old + " -> " + path + "\"");
+            }
+        }
+    }
+
+    private canRename(from: ObjectId, to: ObjectId): boolean {
+        try {
+            return (this.dialect.renderRename?.(from, to, this.actual, this.desired,
+                    this.targetNamespace) ?? []).length > 0;
+        } catch (e) {
+            if (e instanceof PlanningException) {
+                return false;
+            }
+            throw e;
+        }
     }
 
     /**
@@ -347,40 +475,58 @@ export class PlanBuilder {
      * Children of renamed parents: {@code suppressed} holds both sides of
      * each UNEXPECTED(old.x)/MISSING(new.x) pair that the rename carries,
      * {@code drift} the synthetic DRIFTED differences for carried
-     * children whose definition also changed, and {@code parentNames}
-     * the old-to-new parent name map for prune renders.
+     * children whose definition also changed, {@code parentNames} the
+     * old-to-new parent name map for prune renders, {@code newIds}
+     * the new id of everything the renames move, and {@code annotations}
+     * that of moved annotations without a desired counterpart.
      */
     private carriedChildren(renamed: readonly RenameHint[])
-            : { suppressed: ObjectSet; drift: Difference[];
-                parentNames: Map<string, string> } {
+            : { suppressed: ObjectSet; drift: Difference[]; parentNames: Map<string, string>;
+                newIds: ObjectMap<ObjectId>; annotations: ObjectMap<ObjectId> } {
         const suppressed = new ObjectSet();
         const drift: Difference[] = [];
         const parentNames = new Map<string, string>();
+        const newIds = new ObjectMap<ObjectId>();
+        const annotations = new ObjectMap<ObjectId>();
+        const carry = (have: SchemaObject, wantId: ObjectId): boolean => {
+            const want = this.desired.objects.get(wantId);
+            if (want === undefined) {
+                return false;
+            }
+            suppressed.add(have.id);
+            suppressed.add(wantId);
+            newIds.set(have.id, wantId);
+            if (!want.definition.equals(have.definition)
+                    && this.renamedText(want.definition.canonical, renamed, "to")
+                            !== this.renamedText(have.definition.canonical, renamed, "from")) {
+                drift.push(new Difference(wantId, DifferenceType.DRIFTED,
+                        want.definition, have.definition));
+            }
+            return true;
+        };
         for (const hint of renamed) {
+            newIds.set(hint.from, hint.to);
             if (hint.from.parent !== undefined) {
                 continue;
             }
             parentNames.set(hint.from.name, hint.to.name);
             for (const have of this.actual.objects.values()) {
-                if (have.id.parent !== hint.from.name) {
-                    continue;
+                if (have.id.parent === hint.from.name) {
+                    carry(have, new ObjectId(have.id.kind, have.id.name, hint.to.name));
                 }
-                const wantId = new ObjectId(have.id.kind, have.id.name,
-                        hint.to.name);
-                const want = this.desired.objects.get(wantId);
-                if (want === undefined) {
-                    continue;
-                }
-                suppressed.add(have.id);
-                suppressed.add(wantId);
-                if (!want.definition.equals(have.definition)) {
-                    drift.push(new Difference(wantId, DifferenceType.DRIFTED,
-                            want.definition, have.definition));
+            }
+        }
+        for (const have of this.actual.objects.values()) {
+            const owner = movedOwner(have.id, newIds);
+            if (owner !== undefined) {
+                const wantId = new ObjectId(have.id.kind, owner[1].name, owner[1].parent);
+                if (!carry(have, wantId)) {
+                    annotations.set(have.id, wantId);
                 }
             }
         }
         drift.sort((a, b) => ObjectIds.ORDER(a.id, b.id));
-        return { suppressed, drift, parentNames };
+        return { suppressed, drift, parentNames, newIds, annotations };
     }
 
     /**
@@ -526,6 +672,12 @@ export class PlanBuilder {
                 && this.renamedParents.size > 0
                 ? { ...staged, renamedParents: this.renamedParents }
                 : staged;
+        const movedTo = this.movedAnnotations.get(difference.id);
+        if (difference.type === DifferenceType.UNEXPECTED && movedTo !== undefined) {
+            return renderWith(this.dialect, this.targetNamespace, new Difference(movedTo,
+                    difference.type, undefined, difference.actual), this.moved, desired,
+                    this.actual, options);
+        }
         return renderWith(this.dialect, this.targetNamespace, difference,
                 difference.type === DifferenceType.UNEXPECTED ? this.actual : desired,
                 desired, this.actual, options);
@@ -545,11 +697,13 @@ export class PlanBuilder {
     }
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
-    private coverage(differences: Difference[]): Coverage {
+    private coverage(differences: Difference[], newIds: ObjectMap<ObjectId>): Coverage {
         const { dialect, targetNamespace, desired } = this;
         const covered = new ObjectMap<ObjectMap<Definition | undefined>>();
+        const moved = new ObjectSet(newIds.values());
         for (const d of differences) {
-            if (d.type !== DifferenceType.MISSING) {
+            // a renamed object is not created, so nothing comes with it
+            if (d.type !== DifferenceType.MISSING || moved.has(d.id)) {
                 continue;
             }
             const children = dialect.coveredChildren?.(d, desired) ?? [];
@@ -587,7 +741,8 @@ export class PlanBuilder {
                     || d.id.parent === undefined) {
                 continue;
             }
-            const table = new ObjectId(ObjectKind.TABLE, d.id.parent);
+            const table = new ObjectId(ObjectKind.TABLE,
+                    this.renamedParents.get(d.id.parent) ?? d.id.parent);
             if (this.desired.objects.has(table)) {
                 out.push(new PlannedChange(0, table,
                         ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE, [],
@@ -672,7 +827,7 @@ export class PlanBuilder {
     private addDependentRebuilds(changes: PlannedChange[],
                                  coveredByParent: Coverage,
                                  pruned: ObjectSet, settled: ObjectSet): void {
-        const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.actual);
+        const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.moved);
         const dependents = Dependencies.reverse(actualDeps);
         this.rebuildAroundAlterations(changes, dependents);
 
@@ -707,7 +862,7 @@ export class PlanBuilder {
                         || settled.has(dependent)) {
                     continue;
                 }
-                const have = this.actual.objects.get(dependent);
+                const have = this.moved.objects.get(dependent);
                 if (have === undefined) {
                     continue;
                 }
@@ -814,7 +969,7 @@ export class PlanBuilder {
         if (recreated.isEmpty) {
             return;
         }
-        for (const have of this.actual.objects.values()) {
+        for (const have of this.moved.objects.values()) {
             if (!ANNOTATIONS.has(have.id.kind) || pruned.has(have.id)
                     || this.approvedDrops.has(have.id)) {
                 continue;
@@ -832,7 +987,7 @@ export class PlanBuilder {
                     (want ?? have).definition, undefined);
             const reason = want === undefined
                     ? "preserved on recreated " + owner : "dependency of " + owner;
-            for (const c of this.render(missing, want === undefined ? this.actual : this.desired)) {
+            for (const c of this.render(missing, want === undefined ? this.moved : this.desired)) {
                 changes.push(new PlannedChange(0, c.target, c.action, c.safety,
                         c.statements, c.expected, reason, c.nonTransactional, c.hazard));
             }
@@ -900,7 +1055,7 @@ export class PlanBuilder {
                 .map(c => c.target));
 
         const actualByScope = new Map<string, ObjectId[]>();
-        for (const have of this.actual.objects.values()) {
+        for (const have of this.moved.objects.values()) {
             for (const scope of this.dialect.nameScopes?.(have.id) ?? []) {
                 let list = actualByScope.get(scope);
                 if (list === undefined) {
@@ -949,7 +1104,7 @@ export class PlanBuilder {
      */
     private orderChanges(changes: PlannedChange[],
                          early: PlannedChange[] = []): PlannedChange[] {
-        const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.actual);
+        const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.moved);
         const desiredDeps = Dependencies.withPreserved(changes,
                 Dependencies.prerequisitesOf(this.dialect, this.desired), actualDeps);
         const actualDependents = Dependencies.reverse(actualDeps);

@@ -22,6 +22,8 @@ const (
 	Generated       = "sqlite.generated"
 	Collation       = "sqlite.collation"
 	Autoincrement   = "sqlite.autoincrement"
+	// RowID is set on the column that is another name for the table's row id.
+	RowID = "sqlite.rowId"
 	// ColumnDefault is the raw default expression, for a copy that has nothing
 	// else to insert.
 	ColumnDefault = "sqlite.columnDefault"
@@ -195,6 +197,15 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 		for _, col := range t.parsed.Columns {
 			fragments[key(col.Name)] = col.SQL
 		}
+		idxMeta, primaryKeyIndex, err := readIndexMetadata(ctx, conn, qn, table)
+		if err != nil {
+			return model.SchemaSnapshot{}, err
+		}
+		for name, meta := range idxMeta {
+			indexMetadata[key(name)] = meta
+		}
+		// every other primary key has an index; INTEGER PRIMARY KEY DESC too
+		rowIDKey := strings.HasPrefix(objects[tableOID(table)].Attributes[TableOptions], "wr=0;") && !primaryKeyIndex
 		for _, r := range xrowsRaw {
 			if len(r) < 7 {
 				continue
@@ -216,7 +227,7 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 				defValue = Normalize(col.Default, namespace)
 			}
 			canonical := strings.Join([]string{
-				"type=" + CanonicalizeWhitespace(col.Type),
+				"type=" + CanonicalType(col.Type),
 				"notnull=" + fmt.Sprint(col.Notnull != 0),
 				"default=" + defValue,
 				"collation=" + collation,
@@ -229,6 +240,9 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 			}
 			if col.HasDefault {
 				attrs[ColumnDefault] = col.Default
+			}
+			if rowIDKey && col.PK > 0 {
+				attrs[RowID] = "true"
 			}
 			put(objects, object(oid(model.KindColumn, col.Name, table), canonical, nil, attrs))
 		}
@@ -247,13 +261,6 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 				From: strv(r[3]), To: strv(r[4]), OnUpdate: strv(r[5]), OnDelete: strv(r[6]), Match: strv(r[7])})
 		}
 		fkCanonical := foreignKeyCanonical(fkRows)
-		idxMeta, err := readIndexMetadata(ctx, conn, qn, table)
-		if err != nil {
-			return model.SchemaSnapshot{}, err
-		}
-		for name, meta := range idxMeta {
-			indexMetadata[key(name)] = meta
-		}
 		fkOrdinal := 0
 		for _, c := range t.parsed.Constraints {
 			quotedCols := make([]string, len(c.Columns))
@@ -652,10 +659,10 @@ type indexMetadataJSON struct {
 	Keys    []indexKeyJSON `json:"keys"`
 }
 
-func readIndexMetadata(ctx context.Context, conn spi.Conn, qn, table string) (map[string]string, error) {
+func readIndexMetadata(ctx context.Context, conn spi.Conn, qn, table string) (byName map[string]string, primaryKey bool, err error) {
 	rowsRaw, err := queryRows(ctx, conn, "PRAGMA "+qn+".index_list("+StringLiteral(table)+")")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var rows []indexListRow
 	for _, r := range rowsRaw {
@@ -667,9 +674,10 @@ func readIndexMetadata(ctx context.Context, conn spi.Conn, qn, table string) (ma
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Seq < rows[j].Seq })
 	out := map[string]string{}
 	for _, row := range rows {
+		primaryKey = primaryKey || row.Origin == "pk"
 		xraw, err := queryRows(ctx, conn, "PRAGMA "+qn+".index_xinfo("+StringLiteral(row.Name)+")")
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var xs []indexXInfoRow
 		for _, r := range xraw {
@@ -694,11 +702,11 @@ func readIndexMetadata(ctx context.Context, conn spi.Conn, qn, table string) (ma
 		buf, err := json.Marshal(indexMetadataJSON{Origin: row.Origin, Unique: row.Unique != 0,
 			Partial: row.Partial != 0, Keys: keys})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out[row.Name] = string(buf)
 	}
-	return out, nil
+	return out, primaryKey, nil
 }
 
 func lexicalRelationDependencies(sqlText string, relationNames map[string]bool,

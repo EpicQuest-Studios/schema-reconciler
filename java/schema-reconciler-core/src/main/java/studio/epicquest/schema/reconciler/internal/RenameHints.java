@@ -22,10 +22,11 @@ public final class RenameHints {
     private RenameHints() {
     }
 
+    private static final String PATH = "((?:\"(?:[^\"]|\"\")*\"|\\S)+)";
     private static final Pattern DIRECTIVE = Pattern.compile(
-            "^\\s*--\\s*@reconciler\\s+rename\\s+([A-Za-z_]+)\\s+(\\S+)\\s*->\\s*(\\S+)\\s*$");
+            "^\\s*--\\s*@reconciler\\s+rename\\s+([A-Za-z_]+)\\s+" + PATH + "\\s*->\\s*" + PATH + "\\s*$");
     private static final Pattern RETIRE = Pattern.compile(
-            "^\\s*--\\s*@reconciler\\s+retire\\s+([A-Za-z_]+)\\s+(\\S+)\\s*$");
+            "^\\s*--\\s*@reconciler\\s+retire\\s+([A-Za-z_]+)\\s+" + PATH + "\\s*$");
 
     /** The directives a script declares. */
     public record Directives(List<RenameHint> renameHints, List<ObjectId> retireTargets) {

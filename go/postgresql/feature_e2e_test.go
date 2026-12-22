@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1088,5 +1089,162 @@ func TestFeatureSavedPlanWithRenameRetirementKeptGrantAndLatePhasesApplies(t *te
 	}
 	if again.Outcome != core.OutcomeUpToDate {
 		t.Fatalf("second run = %s", again.Outcome)
+	}
+}
+
+func featureOutcome(t *testing.T, ns, script string, want core.ReconcileOutcome) {
+	t.Helper()
+	report, err := featureReconciler(t, ns, script, false).Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Outcome != want {
+		t.Fatalf("outcome = %s, want %s", report.Outcome, want)
+	}
+}
+
+func TestFeatureRenameNamesTheHintsItsAutomaticNamesNeedAndIDsGoOn(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	hintIn := regexp.MustCompile(`add "(-- @reconciler rename [^"]+)"$`)
+	for _, c := range []struct {
+		before, script string
+		hints          int
+		table, column  string
+	}{
+		{"CREATE TABLE a (id serial, v int)",
+			"-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)", 1, "a", "ident"},
+		{"CREATE TABLE a (id serial PRIMARY KEY, v int)",
+			"-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)", 2, "b", "id"},
+	} {
+		t.Run(c.script, func(t *testing.T) {
+			ns := createFeatureNamespace(t)
+			defer dropFeatureNamespace(t, ns)
+			schema := quoteID(t, postgresql.Dialect{}, ns)
+			featureOutcome(t, ns, c.before, core.OutcomeReconciled)
+			if err := execute(ctx, "INSERT INTO "+schema+".a (v) VALUES (1), (2)"); err != nil {
+				t.Fatal(err)
+			}
+			script := c.script
+			for range c.hints {
+				_, err := featureReconciler(t, ns, script, false).Plan(ctx)
+				if !errors.Is(err, core.ErrPlanning) {
+					t.Fatalf("err = %v, want a planning error", err)
+				}
+				hint := hintIn.FindStringSubmatch(err.Error())
+				if hint == nil {
+					t.Fatalf("no hint in %q", err)
+				}
+				script = hint[1] + "\n" + script
+			}
+			// a sequence whose owner changes its name needs approval
+			policy, err := core.DefaultPolicy().WithDestructiveCategory("sequence", core.DecisionApply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).Policy(policy).
+				DesiredState(core.DesiredStateOfScript(script)).Dialect(postgresql.Dialect{}).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			featureOutcome(t, ns, script, core.OutcomeUpToDate)
+			conn, err := scratchPool.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			var id int
+			if err := conn.QueryRowContext(ctx, "INSERT INTO "+schema+"."+c.table+
+				" (v) VALUES (3) RETURNING "+c.column).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			if id != 3 {
+				t.Errorf("id = %d, want 3", id)
+			}
+		})
+	}
+}
+
+func TestFeatureRenamedIndexThatAlsoChangesKeepsACommentTheScriptDoesNotHave(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	for _, c := range []struct{ script, index string }{
+		{"-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int, b int); CREATE INDEX j ON t (a, b)", "j"},
+		{"-- @reconciler rename TABLE t -> u\nCREATE TABLE u (a int, b int); CREATE INDEX i ON u (a, b)", "i"},
+	} {
+		t.Run(c.script, func(t *testing.T) {
+			ns := createFeatureNamespace(t)
+			defer dropFeatureNamespace(t, ns)
+			featureOutcome(t, ns, "CREATE TABLE t (a int, b int); CREATE INDEX i ON t (a);"+
+				" COMMENT ON INDEX i IS 'kept'", core.OutcomeReconciled)
+			featureOutcome(t, ns, c.script, core.OutcomeReconciled)
+			conn, err := scratchPool.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			var comment string
+			if err := conn.QueryRowContext(ctx, "SELECT coalesce(obj_description('"+
+				quoteID(t, postgresql.Dialect{}, ns)+"."+c.index+"'::regclass), '')").Scan(&comment); err != nil {
+				t.Fatal(err)
+			}
+			if comment != "kept" {
+				t.Errorf("comment = %q", comment)
+			}
+		})
+	}
+}
+
+func TestFeatureRenameMovesCommentsAndGrantsAndPruneDropsThemThere(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	renamed := "-- @reconciler rename TABLE a -> b\n" +
+		"-- @reconciler rename COLUMN a.v -> b.w\nCREATE TABLE b (id int, w int); CREATE INDEX i ON b (id);"
+	for _, c := range []struct {
+		annotations string
+		changes     int
+	}{
+		{" COMMENT ON TABLE b IS 't2'; COMMENT ON COLUMN b.w IS 'v'; COMMENT ON INDEX i IS 'i'; GRANT SELECT ON b TO PUBLIC", 3},
+		{"", 6},
+	} {
+		ns := createFeatureNamespace(t)
+		defer dropFeatureNamespace(t, ns)
+		featureOutcome(t, ns, "CREATE TABLE a (id int, v int); CREATE INDEX i ON a (id); COMMENT ON TABLE a IS 't';"+
+			" COMMENT ON COLUMN a.v IS 'v'; COMMENT ON INDEX i IS 'i'; GRANT SELECT ON a TO PUBLIC", core.OutcomeReconciled)
+		r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).
+			Policy(core.DefaultPolicy().WithPrune(true)).
+			DesiredState(core.DesiredStateOfScript(renamed + c.annotations)).Dialect(postgresql.Dialect{}).Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := r.Reconcile(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Applied) != c.changes {
+			t.Errorf("applied = %v, want %d changes", report.Applied, c.changes)
+		}
+		if report, err = r.Reconcile(ctx); err != nil || report.Outcome != core.OutcomeUpToDate {
+			t.Errorf("second run = %v, %v", report.Outcome, err)
+		}
+	}
+}
+
+func TestFeatureRenamedColumnCanBecomeSerial(t *testing.T) {
+	requireDB(t)
+	for _, script := range []string{
+		"-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial)",
+		"-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial)",
+	} {
+		t.Run(script, func(t *testing.T) {
+			ns := createFeatureNamespace(t)
+			defer dropFeatureNamespace(t, ns)
+			featureOutcome(t, ns, "CREATE TABLE a (id int NOT NULL)", core.OutcomeReconciled)
+			featureOutcome(t, ns, script, core.OutcomeReconciled)
+			featureOutcome(t, ns, script, core.OutcomeUpToDate)
+		})
 	}
 }

@@ -397,6 +397,107 @@ describe("FeatureE2ETest", {
         }
     });
 
+    for (const [what, before, script, hints] of [
+        ["column", "CREATE TABLE a (id serial, v int)",
+            "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)", 1],
+        ["table", "CREATE TABLE a (id serial PRIMARY KEY, v int)",
+            "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)", 2],
+    ] as const) {
+        it("a " + what + " rename names the hints its automatic names need, and ids go on", async () => {
+            const ns = await namespace();
+            try {
+                await reconciler(ns, before).build().reconcile();
+                await execute(ds, `INSERT INTO "${ns}".a (v) VALUES (1), (2)`);
+                let wanted: string = script;
+                for (let i = 0; i < hints; i++) {
+                    const e = await rejects(reconciler(ns, wanted).build().plan(), PlanningException);
+                    const hint = /add "(-- @reconciler rename [^"]+)"$/.exec(e.message);
+                    assert.ok(hint, e.message);
+                    wanted = hint[1] + "\n" + wanted;
+                }
+                // a sequence whose owner changes its name needs approval
+                assert.equal((await reconciler(ns, wanted, ReconcilePolicy.defaults()
+                        .withDestructiveCategory("sequence", Decision.APPLY)).build().reconcile()).outcome,
+                        ReconcileOutcome.RECONCILED);
+                assert.equal((await reconciler(ns, wanted).build().reconcile()).outcome,
+                        ReconcileOutcome.UP_TO_DATE);
+                const table = what === "table" ? "b" : "a";
+                const c = await ds.connect();
+                try {
+                    const [row] = await c.query<{ id: number }>(`INSERT INTO "${ns}".${table} (v)`
+                            + ` VALUES (3) RETURNING ${what === "table" ? "id" : "ident"} AS id`);
+                    assert.equal(row!.id, 3);
+                } finally {
+                    await c.close();
+                }
+            } finally {
+                await drop(ns);
+            }
+        });
+    }
+
+    it("a renamed index that also changes keeps a comment the script does not have", async () => {
+        for (const [script, index] of [
+            ["-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int, b int); CREATE INDEX j ON t (a, b)", "j"],
+            ["-- @reconciler rename TABLE t -> u\nCREATE TABLE u (a int, b int); CREATE INDEX i ON u (a, b)", "i"],
+        ] as const) {
+            const ns = await namespace();
+            try {
+                await reconciler(ns, "CREATE TABLE t (a int, b int); CREATE INDEX i ON t (a);"
+                        + " COMMENT ON INDEX i IS 'kept'").build().reconcile();
+                assert.equal((await reconciler(ns, script).build().reconcile()).outcome,
+                        ReconcileOutcome.RECONCILED);
+                const c = await ds.connect();
+                try {
+                    const [row] = await c.query<{ comment: string }>(
+                            `SELECT obj_description('"${ns}".${index}'::regclass) AS comment`);
+                    assert.equal(row!.comment, "kept");
+                } finally {
+                    await c.close();
+                }
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
+    it("comments and grants move with what is renamed, and prune drops them there", async () => {
+        const renamed = "-- @reconciler rename TABLE a -> b\n"
+                + "-- @reconciler rename COLUMN a.v -> b.w\nCREATE TABLE b (id int, w int); CREATE INDEX i ON b (id);";
+        for (const [annotations, changes] of [
+            [" COMMENT ON TABLE b IS 't2'; COMMENT ON COLUMN b.w IS 'v'; COMMENT ON INDEX i IS 'i'; GRANT SELECT ON b TO PUBLIC", 3],
+            ["", 6]] as const) {
+            const ns = await namespace();
+            const pruning = ReconcilePolicy.defaults().withPrune(true);
+            try {
+                await reconciler(ns, "CREATE TABLE a (id int, v int); CREATE INDEX i ON a (id); COMMENT ON TABLE a IS 't';"
+                        + " COMMENT ON COLUMN a.v IS 'v'; COMMENT ON INDEX i IS 'i'; GRANT SELECT ON a TO PUBLIC").build().reconcile();
+                const report = await reconciler(ns, renamed + annotations, pruning).build().reconcile();
+                assert.equal(report.applied.length, changes, report.applied.map(c => c.statements).join("\n"));
+                assert.equal((await reconciler(ns, renamed + annotations, pruning).build().reconcile()).outcome,
+                        ReconcileOutcome.UP_TO_DATE);
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
+    it("a renamed column can become serial", async () => {
+        for (const script of ["-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial)",
+            "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial)"]) {
+            const ns = await namespace();
+            try {
+                await reconciler(ns, "CREATE TABLE a (id int NOT NULL)").build().reconcile();
+                assert.equal((await reconciler(ns, script).build().reconcile()).outcome,
+                        ReconcileOutcome.RECONCILED);
+                assert.equal((await reconciler(ns, script).build().reconcile()).outcome,
+                        ReconcileOutcome.UP_TO_DATE);
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
     it("a table rename carries its index along", async () => {
         const ns = await namespace();
         try {

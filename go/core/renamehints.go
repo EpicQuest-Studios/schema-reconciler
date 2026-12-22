@@ -11,9 +11,9 @@ import (
 // the form `-- @reconciler rename <KIND> <from> -> <to>` (leading and
 // trailing whitespace allowed).
 var renameDirective = regexp.MustCompile(
-	`^\s*--\s*@reconciler\s+rename\s+([A-Za-z_]+)\s+(\S+)\s*->\s*(\S+)\s*$`)
+	`^\s*--\s*@reconciler\s+rename\s+([A-Za-z_]+)\s+` + directivePath + `\s*->\s*` + directivePath + `\s*$`)
 var retireDirective = regexp.MustCompile(
-	`^\s*--\s*@reconciler\s+retire\s+([A-Za-z_]+)\s+(\S+)\s*$`)
+	`^\s*--\s*@reconciler\s+retire\s+([A-Za-z_]+)\s+` + directivePath + `\s*$`)
 
 // parseRenameDirectives collects the `-- @reconciler rename` directives of
 // a desired-state script (spec 3.2, 5.5). Identifier paths follow SQL
@@ -148,3 +148,6 @@ func splitRenamePath(text string) ([]string, error) {
 	parts = append(parts, cur.String())
 	return parts, nil
 }
+
+// directivePath matches an identifier path, whose quoted segments may hold spaces.
+const directivePath = `((?:"(?:[^"]|"")*"|\S)+)`

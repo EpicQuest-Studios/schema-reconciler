@@ -559,7 +559,7 @@ The PostgreSQL implementation is `studio.epicquest.schema.reconciler.postgresql.
 
 ## Conformance suite
 
-`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-68 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
+`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-69 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
 
 ## Compatibility
 

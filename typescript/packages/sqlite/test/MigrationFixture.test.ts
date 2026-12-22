@@ -90,7 +90,7 @@ test("a rebuild copies the columns in name order", async () => {
                 .namespace("main").dialect(new SqliteDialect()).desiredState(DesiredState.ofScript(
                         "CREATE TABLE t (d INTEGER, c INTEGER)")).policy(POLICY).build().plan();
         assert.match(replaced.changes[0]!.reason, /drops column a, id\)$/);
-        assert.match(replaced.toSql(), /INSERT OR ABORT INTO [^(]* \("c"\) SELECT \(NULL\)/);
+        assert.match(replaced.toSql(), /INSERT OR ABORT INTO [^(]* \(rowid\) SELECT rowid FROM/);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

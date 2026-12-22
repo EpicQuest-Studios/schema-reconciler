@@ -1319,10 +1319,17 @@ function unexpected(id: ObjectId, have: SchemaObject,
                     stmts, undefined, reason)];
         }
         default: {
-            const drop = have.attributes.get(PgCatalog.DROP_SQL);
+            let drop = have.attributes.get(PgCatalog.DROP_SQL);
             if (drop === undefined) {
                 throw new PlanningException("unexpected " + id
                         + " has no drop statement");
+            }
+            // a constraint, trigger, policy or rule names its table, which
+            // has its new name by now
+            const parent = options?.renamedParents?.get(id.parent ?? "");
+            if (parent !== undefined) {
+                drop = drop.replaceAll(TOKEN + "." + PgIdentifiers.quote(id.parent!),
+                        () => TOKEN + "." + PgIdentifiers.quote(parent));
             }
             return [new PlannedChange(0, id, ChangeAction.DROP, safety,
                     [bind(drop, ns)], undefined, reason,

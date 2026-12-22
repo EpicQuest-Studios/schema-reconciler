@@ -132,7 +132,7 @@ func TestRebuildCopiesTheColumnsInNameOrder(t *testing.T) {
 	plan = fixturePlan(t, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)",
 		"CREATE TABLE t (d INTEGER, c INTEGER)")
 	if !strings.HasSuffix(plan.Changes[0].Reason, "drops column a, id)") ||
-		!strings.Contains(plan.ToSQL(), `("c") SELECT (NULL)`) {
+		!strings.Contains(plan.ToSQL(), `(rowid) SELECT rowid FROM`) {
 		t.Errorf("reason %q, plan:\n%s", plan.Changes[0].Reason, plan.ToSQL())
 	}
 }

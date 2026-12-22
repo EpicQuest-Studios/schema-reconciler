@@ -1,6 +1,8 @@
 package sl
 
 import (
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -203,6 +205,35 @@ func NormalizePreserveCase(text, namespace string) string {
 
 // CanonicalizeWhitespace normalises a small catalog expression/type string.
 func CanonicalizeWhitespace(text string) string { return collapse(text, true) }
+
+var typePunctuation = regexp.MustCompile(` ?([(),]) ?`)
+
+// CanonicalType is a declared type in one spelling: `decimal(10, 2)` is
+// `DECIMAL(10,2)`.
+func CanonicalType(typeName string) string {
+	return typePunctuation.ReplaceAllString(CanonicalizeWhitespace(typeName), "$1")
+}
+
+// affinity is what a column does to the values stored in it
+// (datatype3.html, 3.1).
+func affinity(canonicalType string, strict bool) string {
+	has := func(names ...string) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return strings.Contains(canonicalType, n) })
+	}
+	switch {
+	case strict && canonicalType == "ANY":
+		return "BLOB"
+	case has("INT"):
+		return "INTEGER"
+	case has("CHAR", "CLOB", "TEXT"):
+		return "TEXT"
+	case has("BLOB") || canonicalType == "":
+		return "BLOB"
+	case has("REAL", "FLOA", "DOUB"):
+		return "REAL"
+	}
+	return "NUMERIC"
+}
 
 // Statement is one top-level script statement.
 type Statement struct {

@@ -14,9 +14,9 @@ const TABLE_CONSTRAINTS: ReadonlySet<ObjectKind> = new Set([
         ObjectKind.PRIMARY_KEY, ObjectKind.UNIQUE,
         ObjectKind.FOREIGN_KEY, ObjectKind.CHECK]);
 const LOCK = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
-const REBUILD = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false,
-        ["run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
-                "run PRAGMA foreign_key_check before COMMIT"]);
+const REBUILD_NOTES = [
+        "run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
+        "run PRAGMA foreign_key_check before COMMIT"];
 const VALIDATES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true);
 const DESTRUCTIVE_PRUNE = new Set<ObjectKind>([ObjectKind.TABLE, ObjectKind.COLUMN]);
 
@@ -70,14 +70,19 @@ export function render(difference: Difference, desired: SchemaSnapshot,
             : now.kind === ObjectKind.COLUMN || TABLE_CONSTRAINTS.has(now.kind)
                     ? now.parent : undefined;
     if (table !== undefined && needsRebuild(table, state)) {
-        const reason = difference.type.toLowerCase() + " " + id;
+        const converts = conversions(table, state);
+        const reason = difference.type.toLowerCase() + " " + id
+                + rebuildNote(table, state, converts);
+        const hazard = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false,
+                [...REBUILD_NOTES, ...rowIdCopy(table, state) === "unreachable"
+                        ? ["row ids are renumbered: columns are named rowid, _rowid_ and oid"] : [],
+                    ...converts]);
         return [difference.type === "UNEXPECTED"
                 ? new PlannedChange(0, id, ChangeAction.DROP, ChangeSafety.DESTRUCTIVE,
-                        rebuildStatements(table, state), undefined,
-                        reason + rebuildNote(table, state), false, REBUILD)
-                : change(id, ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE,
-                        rebuildStatements(table, state), object.definition,
-                        reason + rebuildNote(table, state), false, REBUILD)];
+                        rebuildStatements(table, state), undefined, reason, false, hazard)
+                : change(id, ChangeAction.ALTER, altersNoValue(table, state)
+                                ? ChangeSafety.REBUILD : ChangeSafety.DESTRUCTIVE,
+                        rebuildStatements(table, state), object.definition, reason, false, hazard)];
     }
     switch (difference.type) {
         case "MISSING": return missing(id, object, state);
@@ -89,11 +94,103 @@ export function render(difference: Difference, desired: SchemaSnapshot,
     }
 }
 
-function rebuildNote(table: string, state: State): string {
+function rebuildNote(table: string, state: State, converts: readonly string[]): string {
     const gone = differences(table, state).gone
             .filter(o => o.id.kind === ObjectKind.COLUMN).map(o => o.id.name).sort();
     return " (atomic table rebuild" + (gone.length === 0 ? ""
-            : ", drops column " + gone.join(", ")) + ")";
+            : ", drops column " + gone.join(", "))
+            + converts.map(c => "; " + c).join("") + ")";
+}
+
+/** What the copy does to stored values, for each column whose affinity changes. */
+function conversions(table: string, state: State): string[] {
+    const strict = isStrict(table, state.desired);
+    return commonColumns(table, state).flatMap(name => {
+        const from = affinityOf(table, name, state.actual);
+        const to = affinityOf(table, name, state.desired);
+        const integers = (a: Sql.Affinity) => a === "INTEGER" || a === "NUMERIC";
+        if (from === to || to === "BLOB" || integers(from) && integers(to)) return [];
+        const example = to === "TEXT" ? (from === "REAL" ? "7.0 becomes '7.0'" : "7 becomes '7'")
+                : to === "REAL" ? (integers(from)
+                        ? "7 becomes 7.0, and large integers lose digits" : "'007' becomes 7.0")
+                : from === "REAL" ? "7.0 becomes 7" : "'007' becomes 7";
+        return ["converts stored values of " + name + " from " + from + " to " + to + " (" + example
+                + (strict ? "; the run fails on a value that does not fit" : "") + ")"];
+    });
+}
+
+function affinityOf(table: string, column: string, snapshot: SchemaSnapshot): Sql.Affinity {
+    const object = columnsOf(table, snapshot)
+            .find(o => asciiUpper(o.id.name) === asciiUpper(column))!;
+    return Sql.affinity(fieldsOf(object.definition.canonical).get("type") ?? "",
+            isStrict(table, snapshot));
+}
+
+function columnsOf(table: string, snapshot: SchemaSnapshot): SchemaObject[] {
+    return [...snapshot.objects.values()]
+            .filter(o => o.id.kind === ObjectKind.COLUMN && o.id.parent === table);
+}
+
+function tableOption(table: string, snapshot: SchemaSnapshot, option: string): boolean {
+    return (snapshot.objects.get(new ObjectId(ObjectKind.TABLE, table))
+            ?.attributes.get(Catalog.TABLE_OPTIONS) ?? "").split(";").includes(option);
+}
+
+function isStrict(table: string, snapshot: SchemaSnapshot): boolean {
+    return tableOption(table, snapshot, "strict=1");
+}
+
+/** The column that is another name for the row id. */
+function rowIdColumn(table: string, snapshot: SchemaSnapshot): string | undefined {
+    return columnsOf(table, snapshot)
+            .find(o => o.attributes.get(Catalog.ROW_ID) === "true")?.id.name;
+}
+
+/**
+ * The names under which a copy writes and reads the row ids: undefined where
+ * the tables have none or a copied column carries them, "unreachable" where
+ * real columns hide all their names.
+ */
+function rowIdCopy(table: string, state: State): [string, string] | "unreachable" | undefined {
+    const { desired, actual } = state;
+    const column = rowIdColumn(table, desired);
+    if (!tableOption(table, desired, "wr=0") || !tableOption(table, actual, "wr=0")
+            || column !== undefined && commonColumns(table, state).includes(column)) {
+        return undefined;
+    }
+    const nameIn = (snapshot: SchemaSnapshot) => {
+        const taken = new Set(columnsOf(table, snapshot).map(o => asciiUpper(o.id.name)));
+        return ["rowid", "_rowid_", "oid"].find(name => !taken.has(asciiUpper(name)));
+    };
+    const into = nameIn(desired);
+    const from = nameIn(actual);
+    return into === undefined || from === undefined ? "unreachable" : [into, from];
+}
+
+/** Whether a rebuild only spells column types differently: every row stays as it is. */
+function altersNoValue(table: string, state: State): boolean {
+    const { desired, actual } = state;
+    const tableId = new ObjectId(ObjectKind.TABLE, table);
+    const { missing, drifted } = differences(table, state);
+    return desired.objects.get(tableId)!.definition.equals(actual.objects.get(tableId)!.definition)
+            && !isStrict(table, desired)
+            && missing.length === 0
+            // approved or not, what the script does not have would be lost
+            && ![...actual.objects.keys()].some(id => id.parent === table
+                    && (id.kind === ObjectKind.COLUMN || TABLE_CONSTRAINTS.has(id.kind))
+                    && !desired.objects.has(id))
+            && drifted.every(o => o.id.kind === ObjectKind.COLUMN
+                    && onlyTypeChanges(o, actual.objects.get(o.id)!)
+                    && affinityOf(table, o.id.name, desired) === affinityOf(table, o.id.name, actual))
+            && rowIdColumn(table, desired) === rowIdColumn(table, actual)
+            && rowIdCopy(table, state) !== "unreachable";
+}
+
+function onlyTypeChanges(want: SchemaObject, have: SchemaObject): boolean {
+    const wf = fieldsOf(want.definition.canonical);
+    const af = fieldsOf(have.definition.canonical);
+    return [...new Set([...wf.keys(), ...af.keys()])]
+            .every(k => k === "type" || wf.get(k) === af.get(k));
 }
 
 interface TableDifferences {
@@ -394,9 +491,11 @@ function rebuildStatements(table: string, state: State): string[] {
             TOKEN + "." + Sql.quoteIdentifier(temp));
     const q = Sql.quoteIdentifier;
     const statements = ["PRAGMA defer_foreign_keys = ON", createNew];
-    // with no column in common, each row is kept as a row of defaults
-    const common = commonColumns(table, state);
-    const [into, from] = common.length > 0 ? [common.map(q), common.map(q)]
+    const common = commonColumns(table, state).map(q);
+    const rowId = rowIdCopy(table, state);
+    const [into, from] = Array.isArray(rowId) ? [[rowId[0], ...common], [rowId[1], ...common]]
+            : common.length > 0 ? [common, common]
+            // nothing to copy: each row is kept as a row of defaults
             : defaultRow(table, desired);
     if (into.length > 0) {
         // OR ABORT: a conflict clause of the new table must not discard rows

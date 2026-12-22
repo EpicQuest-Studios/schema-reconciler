@@ -13,7 +13,10 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import studio.epicquest.schema.reconciler.PlanningException;
@@ -52,6 +55,8 @@ final class PlanBuilder {
             .thenComparing(PlannedChange::nonTransactional)
             .thenComparing(c -> c.action() == ChangeAction.ALTER ? 0 : c.action() == ChangeAction.CREATE ? 1 : 2);
 
+    private static final String TOKEN = "${namespace}";
+
     /** Objects that hold rows: altered in place, never rebuilt for a dependency. */
     private static final Set<ObjectKind> ROW_HOLDERS = Set.of(ObjectKind.TABLE,
             ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE, ObjectKind.COLUMN);
@@ -72,6 +77,14 @@ final class PlanBuilder {
     private List<RenameHint> activeHints = List.of();
     private Map<String, String> renamedParents = Map.of();
     private Set<ObjectId> approvedDrops = Set.of();
+    /**
+     * The actual snapshot under the ids the changes use: a renamed object and
+     * what it carries along have their new ids, and children the script does
+     * not mention keep their old ones.
+     */
+    private SchemaSnapshot moved;
+    /** The new ids of moved annotations that the script does not have. */
+    private Map<ObjectId, ObjectId> movedAnnotations = Map.of();
 
     PlanBuilder(Dialect dialect, String targetNamespace, SchemaSnapshot actual, SchemaSnapshot desired) {
         this(dialect, targetNamespace, actual, desired, false, List.of(),
@@ -92,6 +105,7 @@ final class PlanBuilder {
         this.dialect = dialect;
         this.targetNamespace = targetNamespace;
         this.actual = actual;
+        this.moved = actual;
         this.desired = desired;
         this.prune = prune;
         this.renameHints = renameHints;
@@ -101,7 +115,15 @@ final class PlanBuilder {
     }
 
     Built build(List<Difference> differences) {
-        final var coveredByParent = coverage(differences);
+        final var renamed = activeRenames();
+        // a parent rename carries its same-named children along: their
+        // UNEXPECTED(old.x)/MISSING(new.x) pairs are the same object with
+        // a moved parent, not a drop+create; a def change still gets a
+        // DRIFTED fix on the new id. Children dropped under prune with
+        // no desired counterpart render through the NEW parent name —
+        // the old one is gone once the rename ran (5.5.1)
+        final var carried = carriedChildren(renamed);
+        final var coveredByParent = coverage(differences, carried.newIds());
         final var covered = coveredByParent.values().stream()
                 .flatMap(m -> m.keySet().stream())
                 .collect(Collectors.toCollection(HashSet::new));
@@ -109,7 +131,6 @@ final class PlanBuilder {
         // active rename hints hide the UNEXPECTED(from)/MISSING(to) pair
         // (and the unexpected-column table-shape conflict) behind one
         // RENAME change plus an optional drift fix (5.5.1)
-        final var renamed = activeRenames();
         this.activeHints = renamed;
         for (final var hint : renamed) {
             covered.add(hint.from());
@@ -120,27 +141,25 @@ final class PlanBuilder {
         final var retired = activeRetireTargets();
         final var retireSet = new HashSet<>(retired);
         final var pruneApproved = pruneApproved(differences, retireSet);
-        renamed.forEach(hint -> pruneApproved.remove(hint.from()));
+        pruneApproved.removeAll(carried.newIds().keySet());
+        carried.annotations().forEach((from, to) -> {
+            if (pruneApproved.contains(from)) {
+                pruneApproved.add(to);
+            }
+        });
         this.approvedDrops = pruneApproved;
         // an UNEXPECTED object implicitly removed by an approved container's
         // DROP needs no DROP of its own — containment, serial ownership and
         // mirrored annotations only; ordinary dependents still fail planning
         final var pruned = suppressedUnexpected(differences, pruneApproved);
 
-        // a parent rename carries its same-named children along: their
-        // UNEXPECTED(old.x)/MISSING(new.x) pairs are the same object with
-        // a moved parent, not a drop+create; a def change still gets a
-        // DRIFTED fix on the new id. Children dropped under prune with
-        // no desired counterpart render through the NEW parent name —
-        // the old one is gone once the rename ran (5.5.1)
-        final var carried = carriedChildren(renamed);
+        requireHintsForAutomaticNames(carried.newIds());
         covered.addAll(carried.suppressed());
         this.renamedParents = carried.parentNames();
+        this.moved = relabelled(carried.newIds());
+        this.movedAnnotations = carried.annotations();
 
         final var changes = new ArrayList<PlannedChange>();
-        for (final var drift : carried.drift()) {
-            changes.addAll(render(drift));
-        }
         for (final var target : retired) {
             if (!covered.contains(target) && !pruned.contains(target)) {
                 final var have = actual.objects().get(target);
@@ -163,8 +182,13 @@ final class PlanBuilder {
                 changes.addAll(drops);
             }
         }
-        changes.addAll(tableShapeConflicts(differences, covered, pruneApproved));
         changes.removeIf(c -> covered.contains(c.target()));
+        // these may target a renamed table, which is covered
+        changes.addAll(tableShapeConflicts(differences, covered, pruneApproved));
+        // these target carried children, whose own differences are covered
+        for (final var drift : carried.drift()) {
+            changes.addAll(render(drift));
+        }
 
         // rename changes arrive after the covered-children splice: they
         // legitimately target {@code to}, which {@code covered} holds to
@@ -259,43 +283,177 @@ final class PlanBuilder {
      * Children of renamed parents: {@code suppressed} holds both sides of
      * each UNEXPECTED(old.x)/MISSING(new.x) pair that the rename carries,
      * {@code drift} the synthetic DRIFTED differences for carried
-     * children whose definition also changed, and {@code parentNames}
-     * the old-to-new parent name map for prune renders.
+     * children whose definition also changed, {@code parentNames} the
+     * old-to-new parent name map for prune renders, {@code newIds}
+     * the new id of everything the renames move, and {@code annotations}
+     * that of moved annotations without a desired counterpart.
      */
     private CarriedChildren carriedChildren(List<RenameHint> renamed) {
-        final var suppressed = new HashSet<ObjectId>();
-        final var drift = new ArrayList<Difference>();
-        final var parentNames = new LinkedHashMap<String, String>();
+        final var out = new CarriedChildren(new HashSet<>(), new ArrayList<>(),
+                new LinkedHashMap<>(), new HashMap<>(), new HashMap<>());
+        for (final var hint : renamed) {
+            out.newIds().put(hint.from(), hint.to());
+            if (hint.from().parent().isPresent()) {
+                continue;
+            }
+            out.parentNames().put(hint.from().name(), hint.to().name());
+            for (final var have : actual.objects().values()) {
+                if (have.id().parent().orElse("").equals(hint.from().name())) {
+                    carry(have, new ObjectId(have.id().kind(), have.id().name(), hint.to().name()),
+                            renamed, out);
+                }
+            }
+        }
+        for (final var have : actual.objects().values()) {
+            movedOwner(have.id(), out.newIds()).ifPresent(owner -> {
+                final var wantId = new ObjectId(have.id().kind(), owner.getValue().name(),
+                        owner.getValue().parent());
+                if (!carry(have, wantId, renamed, out)) {
+                    out.annotations().put(have.id(), wantId);
+                }
+            });
+        }
+        out.drift().sort((a, b) -> ObjectIds.ORDER.compare(a.id(), b.id()));
+        return out;
+    }
+
+    private boolean carry(SchemaObject have, ObjectId wantId, List<RenameHint> renamed,
+                          CarriedChildren out) {
+        final var want = desired.objects().get(wantId);
+        if (want == null) {
+            return false;
+        }
+        out.suppressed().add(have.id());
+        out.suppressed().add(wantId);
+        out.newIds().put(have.id(), wantId);
+        if (!want.definition().equals(have.definition())
+                && !renamedText(want.definition().canonical(), renamed, RenameHint::to)
+                        .equals(renamedText(have.definition().canonical(), renamed, RenameHint::from))) {
+            out.drift().add(new Difference(wantId, DifferenceType.DRIFTED,
+                    Optional.of(want.definition()), Optional.of(have.definition())));
+        }
+        return true;
+    }
+
+    /** The rename that moves the object an annotation describes. */
+    private static Optional<Map.Entry<ObjectId, ObjectId>> movedOwner(
+            ObjectId id, Map<ObjectId, ObjectId> newIds) {
+        return !ANNOTATIONS.contains(id.kind()) || newIds.containsKey(id) ? Optional.empty()
+                : newIds.entrySet().stream().filter(e -> !ANNOTATIONS.contains(e.getKey().kind())
+                        && e.getKey().name().equals(id.name())
+                        && e.getKey().parent().equals(id.parent()))
+                        .min(Map.Entry.comparingByKey(ObjectIds.ORDER));
+    }
+
+    /**
+     * A text of a snapshot in which the renamed tables and other relations
+     * have their new names; {@code side} picks the name the text has now.
+     */
+    private String renamedText(String text, List<RenameHint> renamed,
+                               Function<RenameHint, ObjectId> side) {
         for (final var hint : renamed) {
             if (hint.from().parent().isPresent()) {
                 continue;
             }
-            parentNames.put(hint.from().name(), hint.to().name());
-            for (final var have : actual.objects().values()) {
-                if (!have.id().parent().orElse("").equals(hint.from().name())) {
+            final var now = side.apply(hint).name();
+            final var next = TOKEN + "." + dialect.quoteIdentifier(hint.to().name());
+            text = text.replace(TOKEN + "." + dialect.quoteIdentifier(now), next);
+            text = Pattern.compile(Pattern.quote(TOKEN + "." + now) + "([^A-Za-z0-9_$]|$)")
+                    .matcher(text).replaceAll(m -> Matcher.quoteReplacement(next + m.group(1)));
+        }
+        return text;
+    }
+
+    /**
+     * The actual snapshot with the moved objects under their new ids, also
+     * where others depend on them, and with their annotations moved along.
+     */
+    private SchemaSnapshot relabelled(Map<ObjectId, ObjectId> newIds) {
+        if (newIds.isEmpty()) {
+            return actual;
+        }
+        final var objects = new LinkedHashMap<ObjectId, SchemaObject>();
+        for (final var o : actual.objects().values()) {
+            var id = newIds.getOrDefault(o.id(), o.id());
+            var attributes = o.attributes();
+            final var owner = movedOwner(o.id(), newIds);
+            if (owner.isPresent()) {
+                final var from = owner.orElseThrow().getKey();
+                final var to = owner.orElseThrow().getValue();
+                id = new ObjectId(o.id().kind(), to.name(), to.parent());
+                attributes = o.attributes().entrySet().stream().collect(Collectors.toMap(
+                        Map.Entry::getKey, e -> renamedText(from.parent().isEmpty() ? e.getValue()
+                                : e.getValue().replaceFirst(
+                                        Pattern.quote(dialect.quoteIdentifier(from.name())),
+                                        Matcher.quoteReplacement(dialect.quoteIdentifier(to.name()))),
+                                activeHints, RenameHint::from)));
+            }
+            objects.put(id, new SchemaObject(id, o.definition(), o.dependsOn().stream()
+                    .map(dep -> newIds.getOrDefault(dep, dep)).collect(Collectors.toSet()), attributes));
+        }
+        return SchemaSnapshot.of(objects);
+    }
+
+    /**
+     * A rename leaves the names the database derived from the old one: a
+     * primary key a_pkey, a sequence a_id_seq. Creating the desired one beside
+     * it fails, or starts its ids again at 1, so the script has to say that it
+     * is the same object.
+     */
+    private void requireHintsForAutomaticNames(Map<ObjectId, ObjectId> newIds) {
+        final var taken = new HashSet<>(newIds.values());
+        for (final var from : newIds.keySet().stream().sorted(ObjectIds.ORDER).toList()) {
+            final var kept = automaticallyNamed(from, actual).stream()
+                    .filter(id -> !desired.objects().containsKey(id) && !newIds.containsKey(id)
+                            && !(id.kind() == ObjectKind.PRIMARY_KEY && approvedDrops.contains(id)))
+                    .sorted(ObjectIds.ORDER).toList();
+            final var wanted = automaticallyNamed(newIds.get(from), desired).stream()
+                    .filter(id -> !actual.objects().containsKey(id) && !taken.contains(id))
+                    .sorted(ObjectIds.ORDER).toList();
+            for (final var old : kept) {
+                final var next = wanted.stream().filter(id -> id.kind() == old.kind()).findFirst();
+                if (next.isEmpty() || !canRename(old, next.orElseThrow())) {
                     continue;
                 }
-                final var wantId = new ObjectId(have.id().kind(), have.id().name(),
-                        hint.to().name());
-                final var want = desired.objects().get(wantId);
-                if (want == null) {
-                    continue;
-                }
-                suppressed.add(have.id());
-                suppressed.add(wantId);
-                if (!want.definition().equals(have.definition())) {
-                    drift.add(new Difference(wantId, DifferenceType.DRIFTED,
-                            Optional.of(want.definition()),
-                            Optional.of(have.definition())));
-                }
+                final var path = next.orElseThrow().parent().map(p -> p + ".").orElse("")
+                        + next.orElseThrow().name();
+                throw new PlanningException("namespace '" + targetNamespace + "': renaming " + from
+                        + " leaves " + old + " under its old name, but the desired state has " + path
+                        + "; add \"-- @reconciler rename " + old + " -> " + path + "\"");
             }
         }
-        drift.sort((a, b) -> ObjectIds.ORDER.compare(a.id(), b.id()));
-        return new CarriedChildren(suppressed, drift, parentNames);
+    }
+
+    private Set<ObjectId> automaticallyNamed(ObjectId id, SchemaSnapshot snapshot) {
+        if (ANNOTATIONS.contains(id.kind())) {
+            return Set.of();
+        }
+        if (id.parent().isEmpty()) {
+            return snapshot.objects().keySet().stream()
+                    .filter(child -> child.kind() == ObjectKind.PRIMARY_KEY
+                            && child.parent().equals(Optional.of(id.name())))
+                    .collect(Collectors.toSet());
+        }
+        if (id.kind() != ObjectKind.COLUMN) {
+            return Set.of();
+        }
+        return dialect.coveredChildren(new Difference(id, DifferenceType.MISSING,
+                        Optional.of(snapshot.objects().get(id).definition()), Optional.empty()), snapshot)
+                .stream().filter(child -> !child.equals(id)).collect(Collectors.toSet());
+    }
+
+    private boolean canRename(ObjectId from, ObjectId to) {
+        try {
+            return !dialect.renderRename(from, to, actual, desired, targetNamespace).isEmpty();
+        } catch (PlanningException e) {
+            return false;
+        }
     }
 
     private record CarriedChildren(Set<ObjectId> suppressed, List<Difference> drift,
-                                   Map<String, String> parentNames) { }
+                                   Map<String, String> parentNames,
+                                   Map<ObjectId, ObjectId> newIds,
+                                   Map<ObjectId, ObjectId> annotations) { }
 
     /** Retire targets present in actual, after contradiction validation. */
     private List<ObjectId> activeRetireTargets() {
@@ -491,6 +649,11 @@ final class PlanBuilder {
                 options.stagedConstraints()
                         && difference.id().parent().filter(this::tableExists).isPresent(),
                 approvedDrops, activeHints);
+        final var movedTo = movedAnnotations.get(difference.id());
+        if (unexpected && movedTo != null) {
+            return renderWith(dialect, targetNamespace, new Difference(movedTo, difference.type(),
+                    Optional.empty(), difference.actual()), moved, opts);
+        }
         return renderWith(dialect, targetNamespace, difference, unexpected ? actual : from, opts);
     }
 
@@ -529,10 +692,13 @@ final class PlanBuilder {
     }
 
     /** 5.8.4: for each MISSING difference, ask the dialect which children its create covers. */
-    private Map<ObjectId, Map<ObjectId, Definition>> coverage(List<Difference> differences) {
+    private Map<ObjectId, Map<ObjectId, Definition>> coverage(List<Difference> differences,
+                                                               Map<ObjectId, ObjectId> newIds) {
         final var covered = new LinkedHashMap<ObjectId, Map<ObjectId, Definition>>();
+        final var movedIds = new HashSet<>(newIds.values());
         for (final var d : differences) {
-            if (d.type() != DifferenceType.MISSING) {
+            // a renamed object is not created, so nothing comes with it
+            if (d.type() != DifferenceType.MISSING || movedIds.contains(d.id())) {
                 continue;
             }
             final var children = dialect.coveredChildren(d, desired);
@@ -571,6 +737,11 @@ final class PlanBuilder {
         }
     }
 
+    private ObjectId tableOf(ObjectId column) {
+        final var parent = column.parent().orElseThrow();
+        return new ObjectId(ObjectKind.TABLE, renamedParents.getOrDefault(parent, parent));
+    }
+
     /** 5.5: an unexpected COLUMN on an expected table is a table-shape conflict. */
     private List<PlannedChange> tableShapeConflicts(List<Difference> differences,
                                                     Set<ObjectId> covered,
@@ -581,10 +752,8 @@ final class PlanBuilder {
                         && !covered.contains(d.id())
                         && !pruneApproved.contains(d.id())
                         && d.id().parent().isPresent())
-                .filter(d -> desired.objects().containsKey(
-                        new ObjectId(ObjectKind.TABLE, d.id().parent().get())))
-                .map(d -> new PlannedChange(0,
-                        new ObjectId(ObjectKind.TABLE, d.id().parent().get()),
+                .filter(d -> desired.objects().containsKey(tableOf(d.id())))
+                .map(d -> new PlannedChange(0, tableOf(d.id()),
                         ChangeAction.ALTER, ChangeSafety.DESTRUCTIVE, List.of(),
                         Optional.empty(), "unexpected column " + d.id().name()))
                 .toList();
@@ -598,7 +767,7 @@ final class PlanBuilder {
     private void addDependentRebuilds(List<PlannedChange> changes,
                                       Map<ObjectId, Map<ObjectId, Definition>> coveredByParent,
                                       Set<ObjectId> pruned) {
-        final var actualDeps = Dependencies.prerequisitesOf(dialect, actual);
+        final var actualDeps = Dependencies.prerequisitesOf(dialect, moved);
         final var dependents = Dependencies.reverse(actualDeps);
         rebuildAroundAlterations(changes, dependents);
 
@@ -630,7 +799,7 @@ final class PlanBuilder {
                 if (dependent.equals(dropped) || ANNOTATIONS.contains(dependent.kind())) {
                     continue;
                 }
-                final var have = actual.objects().get(dependent);
+                final var have = moved.objects().get(dependent);
                 if (have == null) {
                     continue;
                 }
@@ -743,7 +912,7 @@ final class PlanBuilder {
         if (recreated.isEmpty()) {
             return;
         }
-        for (final var have : actual.objects().values()) {
+        for (final var have : moved.objects().values()) {
             if (!ANNOTATIONS.contains(have.id().kind()) || pruned.contains(have.id())
                     || approvedDrops.contains(have.id())) {
                 continue;
@@ -764,7 +933,7 @@ final class PlanBuilder {
                     Optional.of((want == null ? have : want).definition()), Optional.empty());
             final var reason = (want == null ? "preserved on recreated " : "dependency of ")
                     + owner.orElseThrow();
-            for (final var c : render(missing, want == null ? actual : desired)) {
+            for (final var c : render(missing, want == null ? moved : desired)) {
                 changes.add(new PlannedChange(0, c.target(), c.action(), c.safety(),
                         c.statements(), c.expected(), reason, c.nonTransactional(), c.hazard()));
             }
@@ -828,7 +997,7 @@ final class PlanBuilder {
                 .collect(Collectors.toSet());
 
         final var actualByScope = new HashMap<String, List<ObjectId>>();
-        for (final var have : actual.objects().values()) {
+        for (final var have : moved.objects().values()) {
             for (final var scope : dialect.nameScopes(have.id())) {
                 actualByScope.computeIfAbsent(scope, k -> new ArrayList<>()).add(have.id());
             }
@@ -868,7 +1037,7 @@ final class PlanBuilder {
      */
     private List<PlannedChange> orderChanges(List<PlannedChange> changes,
                                              List<PlannedChange> early) {
-        final var actualDeps = Dependencies.prerequisitesOf(dialect, actual);
+        final var actualDeps = Dependencies.prerequisitesOf(dialect, moved);
         final var desiredDeps = Dependencies.withPreserved(changes,
                 Dependencies.prerequisitesOf(dialect, desired), actualDeps);
         final var actualDependents = Dependencies.reverse(actualDeps);

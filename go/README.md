@@ -13,7 +13,7 @@ for what schema reconciliation is and how the engine works.
 | `…/go/core/spi` | Dialect SPI + the `database/sql` adapter (`spi.NewDB`) |
 | `…/go/postgresql` | PostgreSQL 14+ dialect |
 | `…/go/sqlite` | SQLite 3.37+ dialect and `database/sql` session adapters |
-| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-68) |
+| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-69) |
 
 Zero runtime dependencies — the core and dialects build on `database/sql`
 alone. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are **test-only**
@@ -126,6 +126,17 @@ additions/drops on SQLite 3.53.1 and later; older supported engines use the gene
 [SPEC.md Appendix D](../SPEC.md#appendix-d-sqlite-profile). On SQLite 3.54.0+,
 direct column add/drop/rename involving `ROWID`, `_ROWID_` or `OID` is avoided
 as required by SQLite.
+
+A rebuild keeps the row ids, so full-text tables over the table stay valid.
+When a new column type converts stored values, the plan names the column and
+the conversion, for example `converts stored values of v from TEXT to INTEGER
+('007' becomes 7)`. A change that only spells a type differently, such as
+`VARCHAR(50)` to `VARCHAR(100)`, alters no value and runs under the default
+policy; the table is still copied, which takes time on a large one.
+
+Of the conformance scenarios C-01…C-69, SQLite skips C-10 and
+C-37…C-67. They cover objects SQLite does not have, such as routines,
+enums, domains, sequences, policies and grants. All others run.
 
 ### Common operations
 

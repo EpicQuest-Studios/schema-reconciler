@@ -13,7 +13,7 @@ import type { Dialect, SchemaSnapshot, SqlDataSource }
 import { TrackingDataSource } from "./TrackingDataSource.ts";
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-68.
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-69.
  * Where Java subclasses {@code DialectConformanceTest}, TypeScript calls
  * {@link dialectConformanceSuite} with the same hooks: a disposable
  * database plus per-test namespaces. Skips are permitted only for kinds
@@ -86,7 +86,7 @@ export interface ConformanceHooks {
     ownershipRoleTeardownDdl?(): MaybePromise<string | undefined>;
 }
 
-/** Registers the C-01…C-68 scenarios under one {@link describe} block. */
+/** Registers the C-01…C-69 scenarios under one {@link describe} block. */
 export function dialectConformanceSuite(hooks: ConformanceHooks,
         options?: { skip?: boolean | string }): void {
     let namespace = "";
@@ -165,7 +165,7 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
         const c = await dataSource().connect();
         try {
             const rows = await c.query<{ count: string | number }>(
-                    "SELECT count(*) FROM " + qualified(relation));
+                    "SELECT count(*) AS count FROM " + qualified(relation));
             return Number(rows[0]?.count ?? -1);
         } finally {
             await c.close();
@@ -252,7 +252,7 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
                 + JSON.stringify(changes.map(c => c.target + " "
                         + c.action + "/" + c.safety)));
 
-    describe("DialectConformanceTest (C-01…C-68)", {
+    describe("DialectConformanceTest (C-01…C-69)", {
         skip: options?.skip ?? false,
     }, () => {
         const dropNamespace = async () => {
@@ -1751,6 +1751,28 @@ CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY fam
             }
             assert.equal((await reconciler(script).applyJson(plan.toJson())).outcome,
                     ReconcileOutcome.RECONCILED);
+        });
+
+        it("C-69 a renamed table takes other changes in the same script", async (t) => {
+            if (!assumeKind(t, ObjectKind.COLUMN) || !assumeKind(t, ObjectKind.CHECK)) { return; }
+            if (!(hooks.columnAlterSupported?.() ?? false)) {
+                t.skip("dialect renders column drift as manual changes");
+                return;
+            }
+            await reconciler("CREATE TABLE a69 (id bigint, note text DEFAULT 'a',"
+                    + " CONSTRAINT gone69 CHECK (id < 100))").reconcile();
+            await execute("INSERT INTO " + qualified("a69") + " VALUES (1, 'x'), (2, 'y')");
+            const script = "-- @reconciler rename TABLE a69 -> b69\n"
+                    + "CREATE TABLE b69 (id bigint, note text DEFAULT 'b', extra text,"
+                    + " CONSTRAINT ck69 CHECK (id > 0))";
+            const approve = ReconcilePolicy.defaults().withPrune(true)
+                    .withDestructive(Decision.APPLY);
+            assert.equal((await reconciler(script, approve).reconcile()).outcome,
+                    ReconcileOutcome.RECONCILED);
+            assert.ok(!(await present(table("a69"))), "the old name must be gone");
+            assert.equal(await count("b69"), 2, "the rows must survive");
+            assert.equal((await reconciler(script, approve).reconcile()).outcome,
+                    ReconcileOutcome.UP_TO_DATE);
         });
     });
 }

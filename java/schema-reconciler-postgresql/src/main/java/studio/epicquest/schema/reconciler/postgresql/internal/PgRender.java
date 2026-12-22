@@ -1379,10 +1379,18 @@ public final class PgRender {
                         stmts, Optional.empty(), reason));
             }
             default -> {
-                final var drop = have.attributes().get(PgCatalog.DROP_SQL);
+                var drop = have.attributes().get(PgCatalog.DROP_SQL);
                 if (drop == null) {
                     throw new PlanningException("unexpected " + id
                             + " has no drop statement");
+                }
+                // a constraint, trigger, policy or rule names its table, which
+                // has its new name by now
+                final var oldParent = id.parent().orElse("");
+                final var parent = options.renamedParents().get(oldParent);
+                if (parent != null) {
+                    drop = drop.replace(TOKEN + "." + PgIdentifiers.quote(oldParent),
+                            TOKEN + "." + PgIdentifiers.quote(parent));
                 }
                 return List.of(new PlannedChange(0, id, ChangeAction.DROP, safety,
                         List.of(bind(drop, ns)), Optional.empty(), reason,

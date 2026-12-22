@@ -73,6 +73,14 @@ uses the generalized data-copying table rebuild defined by Appendix D. On SQLite
 That rebuild is `DESTRUCTIVE` and remains policy-gated even though it is
 atomic within the run's transaction.
 
+A rebuild keeps the row ids, so full-text tables over the table stay
+valid. When a new column type converts stored values, the plan names the
+column and the conversion, for example `converts stored values of v from
+TEXT to INTEGER ('007' becomes 7)`. A change that only spells a type
+differently, such as `VARCHAR(50)` to `VARCHAR(100)`, alters no value and
+runs under the default policy; the table is still copied, which takes
+time on a large one.
+
 ## Tests
 
 The suite uses embedded `node:sqlite` databases (in-memory plus
@@ -86,6 +94,10 @@ npm test -w @epicquest-studios/schema-reconciler-sqlite
 
 `npm test` at the workspace root also builds first and runs this package
 together with core, PostgreSQL and TCK tests.
+
+Of the conformance scenarios C-01…C-69, SQLite skips C-10 and
+C-37…C-67. They cover objects SQLite does not have, such as routines,
+enums, domains, sequences, policies and grants. All others run.
 
 Requires Node ≥ 22.18 (compiled ESM + `.d.ts`). Depends only on
 `@epicquest-studios/schema-reconciler-core`; `node:sqlite` is part of

@@ -114,6 +114,23 @@ export function canonicalizeWhitespace(text: string): string {
     return out.trim();
 }
 
+/** A declared type in one spelling: `decimal(10, 2)` is `DECIMAL(10,2)`. */
+export function canonicalType(type: string): string {
+    return canonicalizeWhitespace(type).replace(/ ?([(),]) ?/g, "$1");
+}
+
+export type Affinity = "INTEGER" | "TEXT" | "BLOB" | "REAL" | "NUMERIC";
+
+/** What a column does to the values stored in it (datatype3.html, 3.1). */
+export function affinity(canonicalType: string, strict: boolean): Affinity {
+    const has = (...names: string[]) => names.some(n => canonicalType.includes(n));
+    if (strict && canonicalType === "ANY") return "BLOB";
+    return has("INT") ? "INTEGER"
+            : has("CHAR", "CLOB", "TEXT") ? "TEXT"
+            : has("BLOB") || canonicalType === "" ? "BLOB"
+            : has("REAL", "FLOA", "DOUB") ? "REAL" : "NUMERIC";
+}
+
 function isWhitespace(c: string): boolean {
     return c === " " || (c >= "\t" && c <= "\r") || (c >= "\u001c" && c <= "\u001f");
 }

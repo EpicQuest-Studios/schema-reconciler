@@ -749,3 +749,140 @@ test("a constraint dropped by a rebuild is approved through its table", async ()
     assert.equal((await approving(ds, script, prune
             .withDestructiveCategory("table:alter", Decision.APPLY)).reconcile()).outcome, "RECONCILED");
 });
+
+const GAPS = "CREATE TABLE t(a TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2'), ('z', '3');"
+        + " DELETE FROM t WHERE a = 'x';";
+for (const [name, seed, desired, query, rows] of [
+    ["keeps row ids", GAPS, "CREATE TABLE t(a TEXT, b INTEGER)",
+        "SELECT rowid, a, b FROM t", [[2, "y", 2], [3, "z", 3]]],
+    ["fills an added INTEGER PRIMARY KEY from the row ids", GAPS,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)",
+        "SELECT id, a, b FROM t", [[2, "y", "2"], [3, "z", "3"]]],
+    ["keeps the ids of a dropped INTEGER PRIMARY KEY as row ids",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (5, 'x'), (9, 'y')",
+        "CREATE TABLE t(a TEXT)", "SELECT rowid, a FROM t", [[5, "x"], [9, "y"]]],
+    ["keeps row ids beside an INTEGER PRIMARY KEY DESC",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY DESC, a TEXT);"
+        + " INSERT INTO t VALUES (7, 'x'), (8, 'y'); DELETE FROM t WHERE id = 7",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY DESC, a BLOB)",
+        "SELECT rowid, id, a FROM t", [[2, 8, "y"]]],
+    ["keeps row ids when INTEGER PRIMARY KEY becomes BIGINT PRIMARY KEY",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (5), (9)",
+        "CREATE TABLE t(id BIGINT PRIMARY KEY)",
+        "SELECT rowid AS r, id FROM t ORDER BY id", [[5, 5], [9, 9]]],
+    ["takes the ids of a BIGINT PRIMARY KEY that becomes INTEGER PRIMARY KEY",
+        "CREATE TABLE t(id BIGINT PRIMARY KEY); INSERT INTO t VALUES (5), (9)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY)", "SELECT rowid AS r, id FROM t", [[5, 5], [9, 9]]],
+    ["keeps row ids beside a column named rowid",
+        "CREATE TABLE t(rowid TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2');"
+        + " DELETE FROM t WHERE b = '1'",
+        "CREATE TABLE t(rowid TEXT, b INTEGER)", "SELECT _rowid_ AS r, rowid, b FROM t", [[2, "y", 2]]],
+    ["picks the row id's name for each table",
+        "CREATE TABLE t(rowid TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2');"
+        + " DELETE FROM t WHERE b = '1'",
+        "CREATE TABLE t(_RowId_ TEXT, b TEXT)", "SELECT rowid, _rowid_, b FROM t", [[2, null, "2"]]],
+    ["keeps row ids when no column is kept", GAPS, "CREATE TABLE t(z INTEGER DEFAULT 7)",
+        "SELECT rowid, z FROM t", [[2, 7], [3, 7]]],
+    ["converts to WITHOUT ROWID", "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT);"
+        + " INSERT INTO t VALUES ('x', '1')",
+        "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID",
+        "SELECT a, b FROM t", [["x", "1"]]],
+    ["converts from WITHOUT ROWID", "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID;"
+        + " INSERT INTO t VALUES ('x', '1')",
+        "CREATE TABLE t(a TEXT PRIMARY KEY, b TEXT)", "SELECT rowid, a, b FROM t", [[1, "x", "1"]]],
+] as const) {
+    test("a rebuild " + name, async () => {
+        const done = await migrate(seed, desired, APPLY_ALL);
+        assert.equal(done.report?.outcome, "RECONCILED", String(done.error));
+        assert.deepEqual(done.query(query), rows);
+    });
+}
+
+test("a full-text index over a table still finds its rows after a rebuild", async () => {
+    const fts = "CREATE VIRTUAL TABLE f USING fts5(a, content='t');";
+    const done = await migrate(GAPS + fts + " INSERT INTO f(f) VALUES ('rebuild');",
+            "CREATE TABLE t(a TEXT, b INTEGER); " + fts, APPLY_ALL);
+    assert.equal(done.report?.outcome, "RECONCILED", String(done.error));
+    assert.deepEqual(done.query("SELECT a FROM f WHERE f MATCH 'z'"), [["z"]]);
+});
+
+async function planned(seed: string, script: string) {
+    return approving(await seeded(seed), script, APPLY_ALL).plan();
+}
+
+test("a rebuild that cannot reach the row ids says so", async () => {
+    const columns = "rowid TEXT, _rowid_ TEXT, oid TEXT, ";
+    const [change] = (await planned("CREATE TABLE t(" + columns + "v VARCHAR(5))",
+            "CREATE TABLE t(" + columns + "v VARCHAR(9))")).changes;
+    assert.equal(change!.safety, "DESTRUCTIVE");
+    assert.ok(change!.hazard.notes.includes("row ids are renumbered:"
+            + " columns are named rowid, _rowid_ and oid"), change!.hazard.notes.join());
+});
+
+for (const [from, to, options, note] of [
+    ["TEXT", "INTEGER", "", "from TEXT to INTEGER ('007' becomes 7)"],
+    ["TEXT", "DECIMAL(10,2)", "", "from TEXT to NUMERIC ('007' becomes 7)"],
+    ["TEXT", "REAL", "", "from TEXT to REAL ('007' becomes 7.0)"],
+    ["", "INTEGER", "", "from BLOB to INTEGER ('007' becomes 7)"],
+    ["INTEGER", "TEXT", "", "from INTEGER to TEXT (7 becomes '7')"],
+    ["REAL", "VARCHAR(9)", "", "from REAL to TEXT (7.0 becomes '7.0')"],
+    ["INTEGER", "DOUBLE", "", "from INTEGER to REAL (7 becomes 7.0, and large integers lose digits)"],
+    ["REAL", "INT", "", "from REAL to INTEGER (7.0 becomes 7)"],
+    ["TEXT", "INTEGER", " STRICT",
+        "from TEXT to INTEGER ('007' becomes 7; the run fails on a value that does not fit)"],
+    ["TEXT", "ANY", " STRICT", null],
+    ["ANY", "TEXT", " STRICT",
+        "from BLOB to TEXT (7 becomes '7'; the run fails on a value that does not fit)"],
+    ["TEXT", "BLOB", "", null],
+    ["INTEGER", "", "", null],
+    ["INTEGER", "DECIMAL(10,2)", "", null],
+    ["VARCHAR(5)", "TEXT", "", null],
+] as const) {
+    test("a rebuild from '" + from + "' to '" + to + "'" + options + (note === null
+            ? " mentions no conversion" : " names the conversion"), async () => {
+        const table = (type: string) =>
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v " + type + ")" + options;
+        const [change] = (await planned(table(from), table(to))).changes;
+        const converts = change!.hazard.notes.filter(n => n.startsWith("converts"));
+        assert.deepEqual(converts, note === null ? [] : ["converts stored values of v " + note]);
+        assert.equal(change!.reason, "drifted COLUMN t.v (atomic table rebuild"
+                + (note === null ? "" : "; converts stored values of v " + note) + ")");
+    });
+}
+
+for (const [from, to] of [
+    ["CREATE TABLE t(v VARCHAR(50))", "CREATE TABLE t(v VARCHAR(100))"],
+    ["CREATE TABLE t(v INT)", "CREATE TABLE t(v BIGINT)"],
+    ["CREATE TABLE t(v VARCHAR(50) PRIMARY KEY) WITHOUT ROWID",
+        "CREATE TABLE t(v VARCHAR(100) PRIMARY KEY) WITHOUT ROWID"],
+] as const) {
+    test("a type change that alters no value needs no approval: " + to, async () => {
+        const done = await migrate(from + "; INSERT INTO t VALUES (7)", to,
+                ReconcilePolicy.defaults());
+        assert.equal(done.report?.outcome, "RECONCILED", String(done.error));
+        assert.equal(done.report!.applied[0]!.safety, "REBUILD");
+        assert.equal(done.query("SELECT v FROM t").length, 1);
+    });
+}
+
+for (const [from, to] of [
+    ["CREATE TABLE t(v VARCHAR(50))", "CREATE TABLE t(v VARCHAR(100) NOT NULL)"],
+    ["CREATE TABLE t(v VARCHAR(50), w INT)", "CREATE TABLE t(v VARCHAR(100), w INT, UNIQUE (w))"],
+    ["CREATE TABLE t(v VARCHAR(50))", "CREATE TABLE t(v VARCHAR(100), w INT)"],
+    ["CREATE TABLE t(v VARCHAR(50), w INT)", "CREATE TABLE t(v VARCHAR(100))"],
+    ["CREATE TABLE t(v INT) STRICT", "CREATE TABLE t(v INTEGER) STRICT"],
+    ["CREATE TABLE t(v INTEGER PRIMARY KEY)", "CREATE TABLE t(v BIGINT PRIMARY KEY)"],
+    ["CREATE TABLE t(v BIGINT PRIMARY KEY)", "CREATE TABLE t(v INTEGER PRIMARY KEY)"],
+] as const) {
+    test("a rebuild for more than a harmless type change needs approval: " + from + " to " + to,
+            async () => {
+        const { error } = await migrate(from, to, ReconcilePolicy.defaults());
+        assert.ok(error instanceof PolicyViolationException, String(error));
+    });
+}
+
+test("spaces around a type's length are no difference", async () => {
+    const plan = await planned("CREATE TABLE t(a decimal(10, 2), b VARCHAR (50))",
+            "CREATE TABLE t(a DECIMAL( 10,2 ), b varchar(50))");
+    assert.deepEqual(plan.changes, []);
+});
