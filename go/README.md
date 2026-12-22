@@ -28,7 +28,7 @@ database:
 
 ```bash
 go env -w GOPRIVATE='github.com/EpicQuest-Studios/*'   # add to an existing value, if any
-go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.1
+go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.2
 ```
 
 Or through the **static GOPROXY on GitHub Pages** — the same mechanism
@@ -38,7 +38,7 @@ bypasses the proxy):
 ```bash
 export GOPROXY=https://epicquest-studios.github.io/schema-reconciler/go,https://proxy.golang.org,direct
 export GONOSUMDB='github.com/EpicQuest-Studios/*'
-go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.1
+go get github.com/EpicQuest-Studios/schema-reconciler/go@v0.12.2
 ```
 
 Implementing a dialect for another database? Depend on `…/go/core` +
@@ -51,9 +51,9 @@ script writes the `@v/` layout (`list`, `<version>.info`, `.mod`,
 `.zip`, `@latest`) into a checkout of the `gh-pages` branch:
 
 ```bash
-scripts/publish-pages.sh --pages <checkout-of-gh-pages> --version v0.12.1
+scripts/publish-pages.sh --pages <checkout-of-gh-pages> --version v0.12.2
 # run it from a clean checkout of the release commit, commit + push
-# gh-pages, then push the tag `go/v0.12.1` on that same commit
+# gh-pages, then push the tag `go/v0.12.2` on that same commit
 # (`go get` needs the `go/` prefix) — removal works the same as Maven:
 # git rm the version files, drop the entry from @v/list, and push
 ```

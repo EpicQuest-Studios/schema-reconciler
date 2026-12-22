@@ -5,7 +5,7 @@ This document is the normative TypeScript binding of the language-neutral [schem
 | | |
 |---|---|
 | Specification version | 0.12 |
-| Implementation version | 0.12.1 |
+| Implementation version | 0.12.2 |
 | Runtime baseline | Node.js 22.18 or later |
 | Module format | Compiled ESM plus TypeScript declarations |
 | Test runner | `node:test` |
