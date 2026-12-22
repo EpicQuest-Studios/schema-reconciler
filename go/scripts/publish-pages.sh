@@ -79,7 +79,9 @@ if [ ! -f "$prefix/LICENSE" ] && [ -f "$SELF/../LICENSE" ]; then
 fi
 rm -f "$VDIR/$version.zip"
 if command -v zip >/dev/null 2>&1; then
-    (cd "$stage" && zip -q -r -X "$VDIR/$version.zip" "$MODULE@$version")
+    # -D: Go's checksum covers every zip entry, and its own zips have no
+    # directory entries
+    (cd "$stage" && zip -q -r -X -D "$VDIR/$version.zip" "$MODULE@$version")
 else
     # portable fallback: python3's zipfile
     STAGE="$stage" OUT="$VDIR/$version.zip" python3 - <<'PY'
