@@ -30,12 +30,27 @@ test("publicEntryPointsRejectNull", () => {
     assert.throws(() => builder.lockTimeout(null!), TypeError);
     assert.throws(() => builder.statementTimeout(null!), TypeError);
     assert.throws(() => builder.listener(null!), TypeError);
+    assert.throws(() => builder.filter(null!), TypeError);
     assert.throws(() => DesiredState.ofScript(null!), TypeError);
     assert.throws(() => DesiredState.ofPath(null!), TypeError);
     assert.throws(() => new Definition(null!), TypeError);
     assert.throws(() => new ObjectId(ObjectKind.TABLE, null!), TypeError);
     assert.throws(() => new ReconcilePlan(null!, "d", "a", "b", [], []), TypeError);
     assert.throws(() => SchemaSnapshot.of(null!), TypeError);
+});
+
+test("policyRejectsAMissingDecision", () => {
+    const policy = ReconcilePolicy.defaults();
+    for (const missing of [null!, undefined!] as Decision[]) {
+        assert.throws(() => policy.withAdditive(missing), TypeError);
+        assert.throws(() => policy.withRebuild(missing), TypeError);
+        assert.throws(() => policy.withDestructive(missing), TypeError);
+        assert.throws(() => policy.withUnsupported(missing), TypeError);
+        assert.throws(() => policy.withUnsupportedCategory("comment", missing), TypeError);
+        assert.throws(() => policy.withDestructiveCategory("column:drop", missing), TypeError);
+        assert.throws(() => policy.withDestructiveObject(new ObjectId(ObjectKind.TABLE, "t"), missing),
+                TypeError);
+    }
 });
 
 test("recordsCopyTheirCollections", () => {

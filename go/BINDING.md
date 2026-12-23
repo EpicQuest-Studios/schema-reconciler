@@ -54,7 +54,7 @@ The carried data is idiomatic Go: `PolicyViolationError.Plan`, `StalePlanError.P
 | Maps | Go maps; exposed copies where mutation would violate immutability |
 | Duration | `time.Duration` |
 | Object identity | `model.ObjectId`, a comparable struct suitable as a map key |
-| Enumerations | Typed integer constants with `String`/parse support, declared in specification order |
+| Enumerations | Typed integer constants with `String`/parse support, declared in specification order. `Decision` alone starts at 1: its zero value is a missing decision, which prints as `UNSET` and is rejected |
 | Immutable structures | Exported structs treated as immutable values; constructors validate invariants, shared slices are copied, and mutation after construction is outside the API contract |
 | Invalid arguments | `model.InvalidArgumentError`/`ErrInvalidArgument` rather than a domain reconcile error |
 
@@ -83,6 +83,8 @@ The `sqlite` package contains no SQLite driver import. Tests blank-import `moder
 `core.NewBuilder()` constructs the single-namespace builder. Setters use Go capitalization: `DataSource`, `Namespace`, `DesiredState`, `Dialect`, `ScratchDataSource`, `Policy`, `LockTimeout`, `StatementTimeout`, `ConcurrentIndexes`, `DDLLockTimeout`, `DDLLockRetries`, `StagedConstraints`, `Rename`, `Retire`, `ExternalPartitions`, `ExternalPartitionsPrefix`, `ExternalPartitionsFunc`, `PruneFilter`, `Hook`, `HookStore`, `Listener` and `Filter`. `Build()` validates configuration and returns `(*SchemaReconciler, error)` without opening a connection.
 
 `ReconcilePolicy.WithDestructiveCategory(category, decision)` and `WithDestructiveObject(id, decision)` narrow the destructive decision, and `WithApprovedChange(code)` approves the one change whose `PlannedChange.ApprovalCode` (empty when absent, set by the core) is `code`. Unlike the other `With...` methods they return `(ReconcilePolicy, error)`, because an unknown category, an invalid object id or a malformed code is rejected. `ApprovedChanges()` returns the codes, sorted. `DestructiveAction` has the values `DestructiveCreate`, `DestructiveAlter`, `DestructiveDrop` and `DestructiveRecreate`. Cancelling the context ends the wait before a lock-timeout retry.
+
+The zero values `ReconcilePolicy{}` and `DesiredState{}` count as missing (SPEC.md 3.1, 3.3), not as defaults. The functions that fail return them, so an ignored error is caught as well. `Build()` rejects both with `ConfigurationError`, along with a policy that lacks one of its four decisions, and so does the multi-namespace builder. The policy functions that return an error reject a missing decision with `ErrInvalidArgument`; `WithAdditive`, `WithRebuild` and `WithDestructive` leave it to `Build()`. `Filter(nil)` and `PruneFilter(nil)` fail at `Build()`; `Listener(nil)` keeps the listener that is set.
 
 `SchemaReconciler` operations are `Plan(ctx)`, `PlanTimed(ctx)`, `Reconcile(ctx)`, `Apply(ctx, plan)`, `ApplyJSON(ctx, serializedPlan)` and `Dump(ctx)`. `DesiredStateOfScript`, `DesiredStateOfReader` and `DesiredStateOfPath` construct desired state.
 

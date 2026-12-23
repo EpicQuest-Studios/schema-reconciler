@@ -111,6 +111,27 @@ func reconcileScript(t *testing.T, db *sql.DB, script string, policy core.Reconc
 	return err
 }
 
+func TestAnIgnoredPolicyErrorApprovesNothing(t *testing.T) {
+	db := openFileDB(t)
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, '007')"); err != nil {
+		t.Fatal(err)
+	}
+	policy, _ := core.DefaultPolicy().WithApprovedChange("3F9A")
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+		DesiredState(core.DesiredStateOfScript("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")).
+		Policy(policy).Build()
+	if err == nil {
+		_, err = r.Reconcile(context.Background())
+	}
+	if !errors.Is(err, core.ErrConfiguration) {
+		t.Errorf("err = %v, want ErrConfiguration", err)
+	}
+	var v any
+	if err := db.QueryRow("SELECT v FROM t").Scan(&v); err != nil || v != "007" {
+		t.Errorf("v = %#v, %v, want the text 007", v, err)
+	}
+}
+
 func TestUnexpectedDependentBlocksTableRebuildWhenPruneFalse(t *testing.T) {
 	db := openFileDB(t)
 	if _, err := db.Exec("CREATE TABLE users(id integer primary key, name text); CREATE INDEX keep_idx ON users(name)"); err != nil {

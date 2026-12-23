@@ -34,6 +34,7 @@ class ApiRulesTest {
         assertThrows(NullPointerException.class, () -> builder.lockTimeout(null));
         assertThrows(NullPointerException.class, () -> builder.statementTimeout(null));
         assertThrows(NullPointerException.class, () -> builder.listener(null));
+        assertThrows(NullPointerException.class, () -> builder.filter(null));
         assertThrows(NullPointerException.class, () -> DesiredState.ofScript(null));
         assertThrows(NullPointerException.class, () -> DesiredState.ofPath(null));
         assertThrows(NullPointerException.class, () -> DesiredState.ofResource(null, "x"));
@@ -43,6 +44,21 @@ class ApiRulesTest {
         assertThrows(NullPointerException.class, () -> new ReconcilePlan(
                 null, "d", "a", "b", List.of(), List.of()));
         assertThrows(NullPointerException.class, () -> SchemaSnapshot.of(null));
+    }
+
+    @Test
+    void policyRejectsAMissingDecision() {
+        final var policy = ReconcilePolicy.defaults();
+        assertThrows(NullPointerException.class, () -> policy.withAdditive(null));
+        assertThrows(NullPointerException.class, () -> policy.withRebuild(null));
+        assertThrows(NullPointerException.class, () -> policy.withDestructive(null));
+        assertThrows(NullPointerException.class, () -> policy.withUnsupported(null));
+        assertThrows(NullPointerException.class,
+                () -> policy.withUnsupportedCategory("comment", null));
+        assertThrows(NullPointerException.class,
+                () -> policy.withDestructiveCategory("column:drop", null));
+        assertThrows(NullPointerException.class, () -> policy.withDestructiveObject(
+                new ObjectId(ObjectKind.TABLE, "t", Optional.empty()), null));
     }
 
     @Test

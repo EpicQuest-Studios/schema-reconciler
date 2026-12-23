@@ -159,7 +159,8 @@ func (b *MultiNamespaceBuilder) Dialect(d spi.Dialect) *MultiNamespaceBuilder {
 	return b
 }
 
-// Policy sets the shared reconcile policy; the default is DefaultPolicy.
+// Policy sets the shared reconcile policy; the default is DefaultPolicy. See
+// Builder.Policy.
 func (b *MultiNamespaceBuilder) Policy(policy ReconcilePolicy) *MultiNamespaceBuilder {
 	b.policy = policy
 	return b
@@ -189,9 +190,11 @@ func (b *MultiNamespaceBuilder) Listener(listener ReconcileListener) *MultiNames
 // Filter limits which catalog objects participate in reconciliation; the
 // default includes every object.
 func (b *MultiNamespaceBuilder) Filter(include ObjectFilter) *MultiNamespaceBuilder {
-	if include != nil {
-		b.filter = include
+	if include == nil {
+		b.err = NewConfigurationError("filter must not be nil")
+		return b
 	}
+	b.filter = include
 	return b
 }
 

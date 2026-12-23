@@ -27,7 +27,9 @@ import (
 //
 // Build policies from DefaultPolicy or ReportOnlyPolicy and adjust them with
 // the WithXxx methods, or validate a fully specified policy with
-// NewReconcilePolicy.
+// NewReconcilePolicy. The zero value is not a policy: it has no decisions, and
+// Builder.Build rejects it. A WithXxx method that fails returns it too, so an
+// ignored error cannot approve anything.
 type ReconcilePolicy struct {
 	additive              Decision
 	rebuild               Decision
@@ -71,27 +73,58 @@ func validDestructiveCategory(category string) bool {
 	return false
 }
 
-// NewReconcilePolicy validates a fully specified policy: Unsupported and
-// every UnsupportedCategories value must not be DecisionApply
-// (ErrInvalidArgument). unsupportedCategories may be nil.
+// NewReconcilePolicy validates a fully specified policy: every decision must be
+// set, and Unsupported and every UnsupportedCategories value must not be
+// DecisionApply (ErrInvalidArgument). unsupportedCategories may be nil.
 func NewReconcilePolicy(additive, rebuild, destructive, unsupported Decision,
 	unsupportedCategories map[string]Decision, prune bool) (ReconcilePolicy, error) {
-	if unsupported == DecisionApply {
-		return ReconcilePolicy{}, model.InvalidArgumentErrorf("unsupported must not be APPLY")
-	}
-	for _, v := range unsupportedCategories {
-		if v == DecisionApply {
-			return ReconcilePolicy{}, model.InvalidArgumentErrorf("unsupported categories must not be APPLY")
-		}
-	}
-	return ReconcilePolicy{
+	p := ReconcilePolicy{
 		additive:              additive,
 		rebuild:               rebuild,
 		destructive:           destructive,
 		unsupported:           unsupported,
 		unsupportedCategories: cloneMap(unsupportedCategories),
 		prune:                 prune,
-	}, nil
+	}
+	if name, d := p.missingDecision(); name != "" {
+		return ReconcilePolicy{}, requireDecision(name, d)
+	}
+	if unsupported == DecisionApply {
+		return ReconcilePolicy{}, model.InvalidArgumentErrorf("unsupported must not be APPLY")
+	}
+	for category, d := range unsupportedCategories {
+		if err := requireUnsupportedCategory(category, d); err != nil {
+			return ReconcilePolicy{}, err
+		}
+	}
+	return p, nil
+}
+
+// missingDecision names the first of the four decisions that was never set or
+// is unknown, or returns "".
+func (p ReconcilePolicy) missingDecision() (string, Decision) {
+	for _, c := range []struct {
+		name     string
+		decision Decision
+	}{
+		{"additive", p.additive}, {"rebuild", p.rebuild},
+		{"destructive", p.destructive}, {"unsupported", p.unsupported},
+	} {
+		if !c.decision.valid() {
+			return c.name, c.decision
+		}
+	}
+	return "", 0
+}
+
+func requireUnsupportedCategory(category string, d Decision) error {
+	if err := requireDecision("unsupported category '"+category+"'", d); err != nil {
+		return err
+	}
+	if d == DecisionApply {
+		return model.InvalidArgumentErrorf("unsupported categories must not be APPLY")
+	}
+	return nil
 }
 
 // DefaultPolicy is the spec's ReconcilePolicy.defaults(): APPLY additive,
@@ -171,6 +204,7 @@ func (p ReconcilePolicy) copy() ReconcilePolicy {
 }
 
 // WithAdditive returns a copy with the additive decision replaced.
+// Builder.Build rejects a decision that was never set.
 func (p ReconcilePolicy) WithAdditive(d Decision) ReconcilePolicy {
 	q := p.copy()
 	q.additive = d
@@ -178,6 +212,7 @@ func (p ReconcilePolicy) WithAdditive(d Decision) ReconcilePolicy {
 }
 
 // WithRebuild returns a copy with the rebuild decision replaced.
+// Builder.Build rejects a decision that was never set.
 func (p ReconcilePolicy) WithRebuild(d Decision) ReconcilePolicy {
 	q := p.copy()
 	q.rebuild = d
@@ -185,6 +220,7 @@ func (p ReconcilePolicy) WithRebuild(d Decision) ReconcilePolicy {
 }
 
 // WithDestructive returns a copy with the destructive decision replaced.
+// Builder.Build rejects a decision that was never set.
 func (p ReconcilePolicy) WithDestructive(d Decision) ReconcilePolicy {
 	q := p.copy()
 	q.destructive = d
@@ -201,6 +237,9 @@ func (p ReconcilePolicy) WithDestructiveCategory(category string, d Decision) (R
 		return ReconcilePolicy{}, model.InvalidArgumentErrorf("unknown destructive category '%s',"+
 			" expected <kind> or <kind>:<create|alter|drop|recreate>", category)
 	}
+	if err := requireDecision("destructive category '"+category+"'", d); err != nil {
+		return ReconcilePolicy{}, err
+	}
 	q := p.copy()
 	q.destructiveCategories[category] = d
 	return q, nil
@@ -210,6 +249,9 @@ func (p ReconcilePolicy) WithDestructiveCategory(category string, d Decision) (R
 // one object; an id that breaks the ObjectId contract is rejected.
 func (p ReconcilePolicy) WithDestructiveObject(id model.ObjectId, d Decision) (ReconcilePolicy, error) {
 	if err := id.Validate(); err != nil {
+		return ReconcilePolicy{}, err
+	}
+	if err := requireDecision("decision for "+id.String(), d); err != nil {
 		return ReconcilePolicy{}, err
 	}
 	q := p.copy()
@@ -244,6 +286,9 @@ func (p ReconcilePolicy) approves(change model.PlannedChange) bool {
 // WithUnsupported returns a copy with the unsupported decision replaced;
 // DecisionApply is rejected.
 func (p ReconcilePolicy) WithUnsupported(d Decision) (ReconcilePolicy, error) {
+	if err := requireDecision("unsupported", d); err != nil {
+		return ReconcilePolicy{}, err
+	}
 	if d == DecisionApply {
 		return ReconcilePolicy{}, model.InvalidArgumentErrorf("unsupported must not be APPLY")
 	}
@@ -255,8 +300,8 @@ func (p ReconcilePolicy) WithUnsupported(d Decision) (ReconcilePolicy, error) {
 // WithUnsupportedCategory overrides the unsupported decision for one
 // difference category; DecisionApply is rejected.
 func (p ReconcilePolicy) WithUnsupportedCategory(category string, d Decision) (ReconcilePolicy, error) {
-	if d == DecisionApply {
-		return ReconcilePolicy{}, model.InvalidArgumentErrorf("unsupported categories must not be APPLY")
+	if err := requireUnsupportedCategory(category, d); err != nil {
+		return ReconcilePolicy{}, err
 	}
 	q := p.copy()
 	q.unsupportedCategories[category] = d

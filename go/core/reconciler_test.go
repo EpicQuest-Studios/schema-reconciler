@@ -3,6 +3,8 @@ package reconciler_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,4 +233,186 @@ func TestMultiNamespaceBuilderValidation(t *testing.T) {
 	if len(got) != 2 || got[0] != "b" || got[1] != "a" {
 		t.Fatalf("registration order not preserved: %v", got)
 	}
+}
+
+// failed is the policy a caller holds after ignoring the error of a With...
+// call.
+func failed(p reconciler.ReconcilePolicy, _ error) reconciler.ReconcilePolicy { return p }
+
+// buildBoth builds with one namespace and through the multi-namespace builder,
+// which must judge a setting the same way.
+func buildBoth(policy *reconciler.ReconcilePolicy, state *reconciler.DesiredState,
+	filter *reconciler.ObjectFilter) map[string]error {
+	db, d := spi.NewDB(nil, nil), stubDialect{id: "s"}
+	one := reconciler.NewBuilder().DataSource(db).Namespace("app").Dialect(d)
+	many := reconciler.NewMultiNamespaceBuilder().DataSource(db).Dialect(d)
+	var options []reconciler.NamespaceOption
+	if policy != nil {
+		one.Policy(*policy)
+		many.Policy(*policy)
+	}
+	if filter != nil {
+		one.Filter(*filter)
+		many.Filter(*filter)
+	}
+	if state != nil {
+		one.DesiredState(*state)
+		options = append(options, reconciler.WithDesiredState(*state))
+	}
+	_, oneErr := one.Build()
+	_, manyErr := many.Namespace("app", options...).Build()
+	return map[string]error{"Builder": oneErr, "MultiNamespaceBuilder": manyErr}
+}
+
+func wantConfigurationErrors(t *testing.T, errs map[string]error, message string) {
+	t.Helper()
+	for builder, err := range errs {
+		if !errors.Is(err, reconciler.ErrConfiguration) || !strings.Contains(err.Error(), message) {
+			t.Errorf("%s: err = %v, want a ConfigurationError containing %q", builder, err, message)
+		}
+	}
+}
+
+func TestAPolicyWithAMissingDecisionIsRefused(t *testing.T) {
+	var unset reconciler.Decision
+	base := reconciler.DefaultPolicy()
+	for name, c := range map[string]struct {
+		policy  reconciler.ReconcilePolicy
+		missing string
+	}{
+		"empty":                     {reconciler.ReconcilePolicy{}, "additive"},
+		"empty with prune":          {reconciler.ReconcilePolicy{}.WithPrune(true), "additive"},
+		"malformed approval code":   {failed(base.WithApprovedChange("3F9A")), "additive"},
+		"misspelt category":         {failed(base.WithDestructiveCategory("colum:drop", reconciler.DecisionFail)), "additive"},
+		"invalid object":            {failed(base.WithDestructiveObject(model.ObjectId{}, reconciler.DecisionFail)), "additive"},
+		"unsupported set to apply":  {failed(base.WithUnsupported(reconciler.DecisionApply)), "additive"},
+		"additive unset":            {base.WithAdditive(unset), "additive"},
+		"rebuild unset":             {base.WithRebuild(unset), "rebuild"},
+		"destructive unset":         {base.WithDestructive(unset), "destructive"},
+		"destructive from a map":    {base.WithDestructive(map[string]reconciler.Decision{}["staging"]), "destructive"},
+		"destructive unknown":       {base.WithDestructive(reconciler.Decision(7)), "destructive"},
+		"only unsupported left out": {reconciler.ReconcilePolicy{}.WithAdditive(reconciler.DecisionApply).WithRebuild(reconciler.DecisionApply).WithDestructive(reconciler.DecisionFail), "unsupported"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantConfigurationErrors(t, buildBoth(&c.policy, nil, nil), "policy has no "+c.missing+" decision")
+		})
+	}
+
+	var zero reconciler.Builder
+	_, err := zero.DataSource(spi.NewDB(nil, nil)).Namespace("app").Dialect(stubDialect{id: "s"}).
+		LockTimeout(time.Second).Build()
+	wantConfigurationErrors(t, map[string]error{"zero Builder": err}, "policy has no additive decision")
+}
+
+func TestOnlyTheFinalPolicyCounts(t *testing.T) {
+	db, d := spi.NewDB(nil, nil), stubDialect{id: "s"}
+	if _, err := reconciler.NewBuilder().DataSource(db).Namespace("app").Dialect(d).
+		Policy(reconciler.ReconcilePolicy{}).Policy(reconciler.DefaultPolicy()).Build(); err != nil {
+		t.Fatalf("a later policy must replace an empty one: %v", err)
+	}
+	if _, err := reconciler.NewMultiNamespaceBuilder().DataSource(db).Dialect(d).
+		Policy(reconciler.ReconcilePolicy{}).
+		Namespace("app", reconciler.WithCustomize(func(b *reconciler.Builder) {
+			b.Policy(reconciler.ReportOnlyPolicy())
+		})).Build(); err != nil {
+		t.Fatalf("a namespace's own policy must replace an empty shared one: %v", err)
+	}
+}
+
+func TestPolicyOperationsRejectAMissingDecision(t *testing.T) {
+	const apply, fail = reconciler.DecisionApply, reconciler.DecisionFail
+	base := reconciler.DefaultPolicy()
+	column := model.MustObjectId(model.KindColumn, "v", "t")
+	for _, bad := range []reconciler.Decision{0, -1, 7} {
+		for name, call := range map[string]func() (reconciler.ReconcilePolicy, error){
+			"additive": func() (reconciler.ReconcilePolicy, error) {
+				return reconciler.NewReconcilePolicy(bad, apply, fail, fail, nil, false)
+			},
+			"rebuild": func() (reconciler.ReconcilePolicy, error) {
+				return reconciler.NewReconcilePolicy(apply, bad, fail, fail, nil, false)
+			},
+			"destructive": func() (reconciler.ReconcilePolicy, error) {
+				return reconciler.NewReconcilePolicy(apply, apply, bad, fail, nil, false)
+			},
+			"unsupported": func() (reconciler.ReconcilePolicy, error) {
+				return reconciler.NewReconcilePolicy(apply, apply, fail, bad, nil, false)
+			},
+			"unsupportedCategories": func() (reconciler.ReconcilePolicy, error) {
+				return reconciler.NewReconcilePolicy(apply, apply, fail, fail,
+					map[string]reconciler.Decision{"comment": bad}, false)
+			},
+			"WithDestructiveCategory": func() (reconciler.ReconcilePolicy, error) {
+				return base.WithDestructiveCategory("column:drop", bad)
+			},
+			"WithDestructiveObject": func() (reconciler.ReconcilePolicy, error) {
+				return base.WithDestructiveObject(column, bad)
+			},
+			"WithUnsupported": func() (reconciler.ReconcilePolicy, error) {
+				return base.WithUnsupported(bad)
+			},
+			"WithUnsupportedCategory": func() (reconciler.ReconcilePolicy, error) {
+				return base.WithUnsupportedCategory("comment", bad)
+			},
+		} {
+			if _, err := call(); !errors.Is(err, model.ErrInvalidArgument) {
+				t.Errorf("%s with %s: err = %v, want ErrInvalidArgument", name, bad, err)
+			}
+		}
+	}
+}
+
+func TestDecisionText(t *testing.T) {
+	for d, name := range map[reconciler.Decision]string{reconciler.DecisionApply: "APPLY",
+		reconciler.DecisionReport: "REPORT", reconciler.DecisionFail: "FAIL"} {
+		text, err := d.MarshalText()
+		if err != nil || string(text) != name {
+			t.Errorf("MarshalText = %q, %v, want %q", text, err, name)
+		}
+		var back reconciler.Decision
+		if err := back.UnmarshalText(text); err != nil || back != d {
+			t.Errorf("UnmarshalText(%q) = %s, %v", text, back, err)
+		}
+	}
+	var unset reconciler.Decision
+	if unset.String() != "UNSET" {
+		t.Errorf("unset decision prints as %q", unset)
+	}
+	for _, bad := range []reconciler.Decision{unset, -1, 7} {
+		if _, err := bad.MarshalText(); !errors.Is(err, model.ErrInvalidArgument) {
+			t.Errorf("MarshalText of %s: err = %v, want ErrInvalidArgument", bad, err)
+		}
+	}
+	for _, bad := range []string{"", "UNSET", "apply"} {
+		if d, err := reconciler.ParseDecision(bad); !errors.Is(err, model.ErrInvalidArgument) {
+			t.Errorf("ParseDecision(%q) = %s, %v, want ErrInvalidArgument", bad, d, err)
+		}
+	}
+}
+
+func TestAnUnreadDesiredStateIsRefused(t *testing.T) {
+	unread, err := reconciler.DesiredStateOfPath(filepath.Join(t.TempDir(), "missing.sql"))
+	if !errors.Is(err, reconciler.ErrDesiredState) {
+		t.Fatalf("missing file: %v", err)
+	}
+	for _, state := range []reconciler.DesiredState{unread, {}} {
+		wantConfigurationErrors(t, buildBoth(nil, &state, nil), "desiredState was never read")
+	}
+	fromReader, err := reconciler.DesiredStateOfReader(strings.NewReader(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := reconciler.DesiredStateOfScript("")
+	for name, state := range map[string]*reconciler.DesiredState{
+		"empty script": &empty, "empty reader": &fromReader, "left out": nil} {
+		for builder, err := range buildBoth(nil, state, nil) {
+			if err != nil {
+				t.Errorf("%s, %s: %v", builder, name, err)
+			}
+		}
+	}
+}
+
+func TestANilFilterIsRefused(t *testing.T) {
+	var none reconciler.ObjectFilter
+	wantConfigurationErrors(t, buildBoth(nil, nil, &none), "filter must not be nil")
 }

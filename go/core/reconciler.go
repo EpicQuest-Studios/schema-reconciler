@@ -87,7 +87,8 @@ func (b *Builder) Namespace(targetNamespace string) *Builder {
 
 // DesiredState sets the desired-state script. Required for Plan, Reconcile
 // and Apply; may be omitted when the reconciler is built for Dump alone —
-// the other methods then fail with ConfigurationError (spec 3.1).
+// the other methods then fail with ConfigurationError (spec 3.1). Build rejects
+// a DesiredState that was never read.
 func (b *Builder) DesiredState(desiredState DesiredState) *Builder {
 	b.cfg.desiredState = &desiredState
 	return b
@@ -107,7 +108,8 @@ func (b *Builder) ScratchDataSource(db spi.DB) *Builder {
 	return b
 }
 
-// Policy sets the reconcile policy; the default is DefaultPolicy.
+// Policy sets the reconcile policy; the default is DefaultPolicy. Build rejects
+// a policy without a decision for every class, such as ReconcilePolicy{}.
 func (b *Builder) Policy(policy ReconcilePolicy) *Builder {
 	b.cfg.policy = policy
 	return b
@@ -259,9 +261,11 @@ func (b *Builder) Listener(listener ReconcileListener) *Builder {
 // Filter limits which catalog objects participate in reconciliation;
 // the default includes every object.
 func (b *Builder) Filter(include ObjectFilter) *Builder {
-	if include != nil {
-		b.cfg.filter = include
+	if include == nil {
+		b.hintErr = NewConfigurationError("filter must not be nil")
+		return b
 	}
+	b.cfg.filter = include
 	return b
 }
 
@@ -278,6 +282,15 @@ func (b *Builder) Build() (*SchemaReconciler, error) {
 	}
 	if b.cfg.namespace == "" {
 		return nil, NewConfigurationError("namespace is required")
+	}
+	if name, _ := b.cfg.policy.missingDecision(); name != "" {
+		return nil, NewConfigurationErrorf(
+			"policy has no %s decision; start from DefaultPolicy() or ReportOnlyPolicy()"+
+				" and check the errors of its With... methods", name)
+	}
+	if b.cfg.desiredState != nil && !b.cfg.desiredState.read {
+		return nil, NewConfigurationError("desiredState was never read;" +
+			" check the error of DesiredStateOfPath or DesiredStateOfReader")
 	}
 	if b.cfg.lockTimeout <= 0 {
 		return nil, NewConfigurationError("lockTimeout must be positive")

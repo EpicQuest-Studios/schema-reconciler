@@ -66,15 +66,24 @@ To remove a version, `git rm` its files on `gh-pages`, drop the entry from
 db, _ := sql.Open("pgx", "postgres://app:app@localhost/appdb")
 ds := spi.NewDB(db, postgresql.MetadataProbe)
 
-desired, _ := core.DesiredStateOfPath("db/schema.sql")
-reconciler, _ := core.NewBuilder().
+desired, err := core.DesiredStateOfPath("db/schema.sql")
+if err != nil {
+	log.Fatal(err)
+}
+reconciler, err := core.NewBuilder().
 	DataSource(ds).
 	Namespace("svc").
 	DesiredState(desired).
 	Dialect(postgresql.Dialect{}).
 	Build()
+if err != nil {
+	log.Fatal(err)
+}
 
-report, _ := reconciler.Reconcile(context.Background())
+report, err := reconciler.Reconcile(context.Background())
+if err != nil {
+	log.Fatal(err)
+}
 fmt.Printf("schema svc: %d applied, %d reported, %d unexpected\n",
 	len(report.Applied), len(report.Reported), len(report.Unexpected))
 ```
@@ -89,15 +98,24 @@ repository's tests blank-import `modernc.org/sqlite`, whose driver name is
 db, _ := sql.Open("sqlite", "file:app.db")
 ds := sqlite.NewDB(db)
 
-desired, _ := core.DesiredStateOfPath("db/schema.sql")
-sqliteReconciler, _ := core.NewBuilder().
+desired, err := core.DesiredStateOfPath("db/schema.sql")
+if err != nil {
+	log.Fatal(err)
+}
+sqliteReconciler, err := core.NewBuilder().
 	DataSource(ds).
 	Namespace("main").
 	DesiredState(desired).
 	Dialect(sqlite.New()).
 	Build()
+if err != nil {
+	log.Fatal(err)
+}
 
-report, _ := sqliteReconciler.Reconcile(context.Background())
+report, err := sqliteReconciler.Reconcile(context.Background())
+if err != nil {
+	log.Fatal(err)
+}
 fmt.Printf("schema main: %d applied, %d reported, %d unexpected\n",
 	len(report.Applied), len(report.Reported), len(report.Unexpected))
 ```
@@ -171,6 +189,10 @@ does the saved plan. Pass the code to approve that one change:
 policy, err := core.DefaultPolicy().WithPrune(true).
 	WithApprovedChange("<approval code>")
 ```
+
+Start every policy from `core.DefaultPolicy()` or `core.ReportOnlyPolicy()`, and check the errors. An empty
+`core.ReconcilePolicy{}` is not the default policy. It has no decisions, and a `With...` call that fails
+returns it, so `Build()` refuses it. `Build()` also refuses a `DesiredState` that could not be read.
 
 A change from another old definition or to another new one has another code and is refused again. Codes that
 no longer match anything do no harm, so they can stay in the policy. Three limits:
