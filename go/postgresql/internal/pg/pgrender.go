@@ -1030,6 +1030,8 @@ func drifted(id model.ObjectId, want model.SchemaObject,
 			bind("ALTER SEQUENCE "+ref+" "+optionsSQL, qns))
 		if owned, ok := want.Attributes[AttrOwnedSQL]; ok {
 			statements = append(statements, bind(owned, qns))
+		} else if strings.Contains(actualCanonical(difference), ";owned_by=") {
+			statements = append(statements, bind("ALTER SEQUENCE "+ref+" OWNED BY NONE", qns))
 		}
 		// persistence is not an ALTER SEQUENCE option — it has its own
 		// SET LOGGED/UNLOGGED form (since PostgreSQL 10)

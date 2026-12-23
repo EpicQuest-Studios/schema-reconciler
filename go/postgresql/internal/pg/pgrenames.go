@@ -27,8 +27,8 @@ var (
 	policyClause     = regexp.MustCompile(`;(?:using|check)=`)
 	sequenceOwner    = regexp.MustCompile(`;owned_by=` + namespacePattern + aName + `\.` + aName + `$`)
 	regclass         = regexp.MustCompile(`('(?:` + namespacePattern + `)?)` + aName + `('::regclass)`)
-	statisticsParts  = regexp.MustCompile(`(?s)^(CREATE STATISTICS ` + namespacePattern + anyName +
-		`(?: \([a-z_, ]*\))? ON )(.*)( FROM (?:` + namespacePattern + `)?)` + aName + `$`)
+	statisticsParts  = regexp.MustCompile(`(?s)^(CREATE STATISTICS ` + namespacePattern + `)` + anyName +
+		`((?: \([a-z_, ]*\))? ON )(.*)( FROM (?:` + namespacePattern + `)?)` + aName + `$`)
 	triggerParts = regexp.MustCompile(`(?s)^(CREATE (?:CONSTRAINT )?TRIGGER ` + anyName +
 		` (?:BEFORE|AFTER|INSTEAD OF) )(.*?)( ON (?:` + namespacePattern + `)?)` + aName + `( .*)$`)
 	ruleParts = regexp.MustCompile(`(?s)^(CREATE RULE ` + anyName + ` AS ON [A-Z]+ TO (?:` +
@@ -142,20 +142,20 @@ func (r *objectRenames) other(id model.ObjectId, text string, spelled func(strin
 		}
 		return text[:at] + query(text[at:], id.Parent, namedSource{old, querySource{id.Parent, true}})
 	case model.KindStatistics:
-		return r.statistics(text, spelled)
+		return r.statistics(id.Name, text, spelled)
 	}
 	return text
 }
 
 // statistics lists the columns first, by name, and then the expressions.
-func (r *objectRenames) statistics(text string, spelled func(string) string) string {
+func (r *objectRenames) statistics(name, text string, spelled func(string) string) string {
 	m := statisticsParts.FindStringSubmatch(text)
 	if m == nil {
 		return text
 	}
-	table := r.relation(unquotedName(m[4]))
+	table := r.relation(unquotedName(m[5]))
 	var columns, expressions []string
-	for _, item := range listItems(m[2]) {
+	for _, item := range listItems(m[3]) {
 		item = withColumns(item, r.columns(table), spelled)
 		if plainColumn.MatchString(item) {
 			columns = append(columns, item)
@@ -164,7 +164,7 @@ func (r *objectRenames) statistics(text string, spelled func(string) string) str
 		}
 	}
 	slices.SortFunc(columns, func(a, b string) int { return strings.Compare(unquotedName(a), unquotedName(b)) })
-	return m[1] + strings.Join(append(columns, expressions...), ", ") + m[3] + spelled(table)
+	return m[1] + spelled(name) + m[2] + strings.Join(append(columns, expressions...), ", ") + m[4] + spelled(table)
 }
 
 // view is the definition of a view, which keeps the names of its output

@@ -50,8 +50,8 @@ final class PgRenames {
             Pattern.compile(";owned_by=" + NAMESPACE + ONE + "\\." + ONE + "$");
     private static final Pattern REGCLASS =
             Pattern.compile("('(?:" + NAMESPACE + ")?)" + ONE + "('::regclass)");
-    private static final Pattern STATISTICS = Pattern.compile("(CREATE STATISTICS " + NAMESPACE + ANY
-            + "(?: \\([a-z_, ]*\\))? ON )(.*)( FROM (?:" + NAMESPACE + ")?)" + ONE, Pattern.DOTALL);
+    private static final Pattern STATISTICS = Pattern.compile("(CREATE STATISTICS " + NAMESPACE + ")" + ANY
+            + "((?: \\([a-z_, ]*\\))? ON )(.*)( FROM (?:" + NAMESPACE + ")?)" + ONE, Pattern.DOTALL);
     private static final Pattern TRIGGER = Pattern.compile("(CREATE (?:CONSTRAINT )?TRIGGER " + ANY
             + " (?:BEFORE|AFTER|INSTEAD OF) )(.*?)( ON (?:" + NAMESPACE + ")?)" + ONE + "( .*)", Pattern.DOTALL);
     private static final Pattern RULE = Pattern.compile("(CREATE RULE " + ANY + " AS ON [A-Z]+ TO (?:"
@@ -148,7 +148,7 @@ final class PgRenames {
                 yield text.substring(0, at) + query(text.substring(at), Map.of(old, new Source(parent, true)),
                         parent, spelled);
             }
-            case STATISTICS -> statistics(text, spelled);
+            case STATISTICS -> statistics(id.name(), text, spelled);
             default -> text;
         };
     }
@@ -168,18 +168,18 @@ final class PgRenames {
     }
 
     /** The columns come first, by name, and then the expressions. */
-    private String statistics(String text, UnaryOperator<String> spelled) {
+    private String statistics(String name, String text, UnaryOperator<String> spelled) {
         final var m = STATISTICS.matcher(text);
         if (!m.matches()) {
             return text;
         }
-        final var table = relation(unquoted(m.group(4)));
-        final var items = PgQueryRenames.listItems(m.group(2)).stream()
+        final var table = relation(unquoted(m.group(5)));
+        final var items = PgQueryRenames.listItems(m.group(3)).stream()
                 .map(item -> withColumns(item, columns(table), spelled))
                 .collect(Collectors.partitioningBy(item -> PLAIN_COLUMN.matcher(item).matches()));
-        return m.group(1) + Stream.concat(
+        return m.group(1) + spelled.apply(name) + m.group(2) + Stream.concat(
                 items.get(true).stream().sorted(Comparator.comparing(PgQueryRenames::unquoted)),
-                items.get(false).stream()).collect(Collectors.joining(", ")) + m.group(3) + spelled.apply(table);
+                items.get(false).stream()).collect(Collectors.joining(", ")) + m.group(4) + spelled.apply(table);
     }
 
     /**

@@ -39,6 +39,10 @@ var namespaceLocks sync.Map // spi.Conn -> int64
 // sessionPaths is the search_path a session had before BindDeferredNamespace.
 var sessionPaths sync.Map // spi.Conn -> string
 
+// sessionTimeouts is the statement_timeout a session had before
+// BindDeferredStatementTimeout.
+var sessionTimeouts sync.Map // spi.Conn -> string
+
 // Dialect is the PostgreSQL dialect of spec Appendix A — stateless,
 // safe to share. It implements spi.Dialect plus the optional
 // CoreVersioner, SessionNamespaceBinder, StatementTimeoutSetter,
@@ -47,17 +51,18 @@ var sessionPaths sync.Map // spi.Conn -> string
 type Dialect struct{}
 
 var (
-	_ spi.Dialect                = Dialect{}
-	_ spi.CoreVersioner          = Dialect{}
-	_ spi.SessionNamespaceBinder = Dialect{}
-	_ spi.StatementTimeoutSetter = Dialect{}
-	_ spi.AccessChecker          = Dialect{}
-	_ spi.ActualRenderer         = Dialect{}
-	_ spi.RenameRenderer         = Dialect{}
-	_ spi.StatementDumper        = Dialect{}
-	_ spi.ChildrenCoverer        = Dialect{}
-	_ spi.NameScoper             = Dialect{}
-	_ spi.FirstCommitter         = Dialect{}
+	_ spi.Dialect                        = Dialect{}
+	_ spi.CoreVersioner                  = Dialect{}
+	_ spi.SessionNamespaceBinder         = Dialect{}
+	_ spi.StatementTimeoutSetter         = Dialect{}
+	_ spi.DeferredStatementTimeoutBinder = Dialect{}
+	_ spi.AccessChecker                  = Dialect{}
+	_ spi.ActualRenderer                 = Dialect{}
+	_ spi.RenameRenderer                 = Dialect{}
+	_ spi.StatementDumper                = Dialect{}
+	_ spi.ChildrenCoverer                = Dialect{}
+	_ spi.NameScoper                     = Dialect{}
+	_ spi.FirstCommitter                 = Dialect{}
 )
 
 // init registers the dialect so engine dialect selection finds it on a
@@ -200,7 +205,7 @@ func (Dialect) BindDeferredNamespace(ctx context.Context, conn spi.Conn, namespa
 		return err
 	}
 	sessionPaths.Store(conn, path)
-	return setSearchPath(ctx, conn, q)
+	return setSessionSetting(ctx, conn, "search_path", q)
 }
 
 // UnbindDeferredNamespace restores the remembered search_path.
@@ -209,11 +214,11 @@ func (Dialect) UnbindDeferredNamespace(ctx context.Context, conn spi.Conn) error
 	if !ok {
 		return nil
 	}
-	return setSearchPath(ctx, conn, path.(string))
+	return setSessionSetting(ctx, conn, "search_path", path.(string))
 }
 
-func setSearchPath(ctx context.Context, conn spi.Conn, path string) error {
-	_, err := conn.ExecContext(ctx, "SELECT set_config('search_path', $1, false)", path)
+func setSessionSetting(ctx context.Context, conn spi.Conn, name, value string) error {
+	_, err := conn.ExecContext(ctx, "SELECT set_config($1, $2, false)", name, value)
 	return err
 }
 
@@ -247,6 +252,26 @@ func (Dialect) SetStatementTimeout(ctx context.Context, conn spi.Conn,
 	_, err := conn.ExecContext(ctx, "SET LOCAL statement_timeout = '"+
 		itoaMillis(millisBounded(timeout))+"ms'")
 	return err
+}
+
+// BindDeferredStatementTimeout remembers the session's statement_timeout and
+// sets the bound for the whole session.
+func (Dialect) BindDeferredStatementTimeout(ctx context.Context, conn spi.Conn, timeout time.Duration) error {
+	var own string
+	if err := conn.QueryRowContext(ctx, "SELECT current_setting('statement_timeout')").Scan(&own); err != nil {
+		return err
+	}
+	sessionTimeouts.Store(conn, own)
+	return setSessionSetting(ctx, conn, "statement_timeout", itoaMillis(millisBounded(timeout))+"ms")
+}
+
+// UnbindDeferredStatementTimeout restores the remembered statement_timeout.
+func (Dialect) UnbindDeferredStatementTimeout(ctx context.Context, conn spi.Conn) error {
+	own, ok := sessionTimeouts.LoadAndDelete(conn)
+	if !ok {
+		return nil
+	}
+	return setSessionSetting(ctx, conn, "statement_timeout", own.(string))
 }
 
 // ---- A.3 scratch namespace -------------------------------------------------

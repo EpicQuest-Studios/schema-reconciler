@@ -14,7 +14,7 @@ import java.util.Optional;
  * @param nonTransactional the change cannot run inside a transaction —
  *        the engine applies it after the transactional phase commits
  * @param hazard lock/rewrite/validation metadata of the statements
- * @param approvalCode identifies this exact change in
+ * @param approvalCode identifies the change of one definition into another in
  *        {@code ReconcilePolicy.withApprovedChange}; set by the core, on
  *        executable {@code DESTRUCTIVE} changes only
  */

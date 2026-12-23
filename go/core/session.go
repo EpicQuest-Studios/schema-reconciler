@@ -62,6 +62,7 @@ type engineSession struct {
 	conn              spi.Conn
 	cfg               sessionConfig
 	restoreAutoCommit bool
+	deferredBound     bool
 	closed            bool
 	// committed: this run has committed something and can no longer start over
 	committed bool
@@ -149,6 +150,36 @@ func (s *engineSession) boundStatements(ctx context.Context) error {
 		return nil
 	}
 	return spi.SetStatementTimeout(ctx, s.dialect, s.conn, *s.cfg.statementTimeout)
+}
+
+// boundDeferredStatements keeps the bound after the commit; close restores the
+// session's own setting.
+func (s *engineSession) boundDeferredStatements(ctx context.Context) error {
+	binder, ok := s.dialect.(spi.DeferredStatementTimeoutBinder)
+	if !ok || s.cfg.statementTimeout == nil {
+		return nil
+	}
+	s.deferredBound = true
+	if err := binder.BindDeferredStatementTimeout(ctx, s.conn, *s.cfg.statementTimeout); err != nil {
+		return NewSchemaReconcilerError("namespace '%s': could not bound the statement time",
+			s.cfg.namespace).WithCause(err)
+	}
+	return nil
+}
+
+// restoreStatements undoes boundDeferredStatements. In a transaction, a later
+// rollback would undo the restore.
+func (s *engineSession) restoreStatements(ctx context.Context) error {
+	if !s.deferredBound {
+		return nil
+	}
+	if err := s.conn.SetAutoCommit(ctx, true); err != nil {
+		return err
+	}
+	if err := s.dialect.(spi.DeferredStatementTimeoutBinder).UnbindDeferredStatementTimeout(ctx, s.conn); err != nil {
+		return err
+	}
+	return s.conn.SetAutoCommit(ctx, false)
 }
 
 // readActual reads and filters the actual snapshot.
@@ -289,6 +320,9 @@ func (s *engineSession) close(ctx context.Context) {
 	namespace := s.cfg.namespace
 	if err := s.conn.Rollback(ctx); err != nil {
 		warnf("rollback failed: %s", err)
+	}
+	if err := s.restoreStatements(ctx); err != nil {
+		warnf("restoring the session's statement timeout failed: %s", err)
 	}
 	if err := s.dialect.ReleaseLock(ctx, s.conn, namespace); err != nil {
 		warnf("lock release failed: %s", err)

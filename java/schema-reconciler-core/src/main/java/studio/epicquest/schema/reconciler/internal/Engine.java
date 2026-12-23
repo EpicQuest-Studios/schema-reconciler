@@ -556,6 +556,7 @@ public final class Engine {
             session.autoCommit(true);
             final var phase1Count = applied.size();
             try {
+                session.boundDeferredStatements();
                 if (!deferred.isEmpty()) {
                     session.inDeferredNamespace(() ->
                             deferred.forEach(change -> executeChange(session, change, applied)));
@@ -1000,6 +1001,7 @@ public final class Engine {
         private final Dialect dialect;
         private final Connection conn;
         private boolean restoreAutoCommit;
+        private boolean deferredBound;
         private boolean closed;
         /** Whether this run has committed anything; it can then no longer start over. */
         private boolean committed;
@@ -1052,6 +1054,20 @@ public final class Engine {
         private void boundStatements() throws SQLException {
             if (statementTimeout != null) {
                 dialect.statementTimeout(conn, statementTimeout);
+            }
+        }
+
+        /** Keeps the bound after the commit; {@link #close} restores the session's own setting. */
+        void boundDeferredStatements() {
+            if (statementTimeout == null) {
+                return;
+            }
+            deferredBound = true;
+            try {
+                dialect.bindDeferredStatementTimeout(conn, statementTimeout);
+            } catch (SQLException e) {
+                throw new SchemaReconcilerException("namespace '" + namespace
+                        + "': could not bound the statement time", e);
             }
         }
 
@@ -1183,6 +1199,17 @@ public final class Engine {
                     conn.rollback();
                 } catch (SQLException e) {
                     LOG.log(System.Logger.Level.WARNING, "rollback failed", e);
+                }
+                if (deferredBound) {
+                    try {
+                        // in a transaction, a later rollback would undo the restore
+                        conn.setAutoCommit(true);
+                        dialect.unbindDeferredStatementTimeout(conn);
+                        conn.setAutoCommit(false);
+                    } catch (SQLException | RuntimeException e) {
+                        LOG.log(System.Logger.Level.WARNING,
+                                "restoring the session's statement timeout failed", e);
+                    }
                 }
                 try {
                     dialect.releaseLock(conn, namespace);

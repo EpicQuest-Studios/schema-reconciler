@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -512,7 +513,7 @@ const indexedScript = "CREATE TABLE t (name text); CREATE FUNCTION up(text) RETU
 
 const sessionPath = `pg_catalog, "$user"`
 
-// pooledSession is a pool of exactly one session with its own search_path.
+// pooledSession is a pool of exactly one session with its own settings.
 func (r changeRun) pooledSession() *sql.DB {
 	r.t.Helper()
 	pool, err := sql.Open("pgx", testURL())
@@ -521,7 +522,7 @@ func (r changeRun) pooledSession() *sql.DB {
 	}
 	pool.SetMaxOpenConns(1)
 	r.t.Cleanup(func() { pool.Close() })
-	if _, err := pool.Exec("SET search_path = " + sessionPath); err != nil {
+	if _, err := pool.Exec("SET search_path = " + sessionPath + "; SET statement_timeout = '7min'"); err != nil {
 		r.t.Fatal(err)
 	}
 	return pool
@@ -531,14 +532,20 @@ func (r changeRun) onPooledSession(pool *sql.DB) error {
 	r.t.Helper()
 	_, err := r.reconcile(r.builder(indexedScript, core.DefaultPolicy()).ConcurrentIndexes(true).
 		DataSource(spi.NewDB(pool, postgresql.MetadataProbe)))
-	var path string
-	if scanErr := pool.QueryRow("SELECT current_setting('search_path')").Scan(&path); scanErr != nil {
-		r.t.Fatal(scanErr)
-	}
-	if path != sessionPath {
-		r.t.Errorf("search_path left as %s, want %s", path, sessionPath)
-	}
+	r.settingsKept(pool)
 	return err
+}
+
+func (r changeRun) settingsKept(pool *sql.DB) {
+	r.t.Helper()
+	var path, timeout string
+	if err := pool.QueryRow("SELECT current_setting('search_path'), current_setting('statement_timeout')").
+		Scan(&path, &timeout); err != nil {
+		r.t.Fatal(err)
+	}
+	if path != sessionPath || timeout != "7min" {
+		r.t.Errorf("session left with search_path %s and statement_timeout %s", path, timeout)
+	}
 }
 
 func TestChangeAConcurrentIndexMayCallAFunctionOfTheNamespace(t *testing.T) {
@@ -559,6 +566,92 @@ func TestChangeAFailedConcurrentIndexRestoresTheSearchPath(t *testing.T) {
 	if !errors.Is(err, core.ErrApply) || !strings.Contains(err.Error(), "could not create unique index") {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+// ---- 5.1: statementTimeout after the commit --------------------------------
+
+// The limit also covers catalog reads, and a concurrent build waits for other
+// transactions of the database, so both waits are far from the limit.
+const slowScript = "CREATE FUNCTION slow(int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql" +
+	" AS 'BEGIN PERFORM pg_sleep($1); RETURN true; END'; CREATE TABLE t (v int"
+
+func TestChangeStatementTimeoutBoundsOnlineWorkAndALaterRunCompletesIt(t *testing.T) {
+	for name, script := range map[string]string{
+		"constraint validation":  slowScript + ", CONSTRAINT c CHECK (slow(v)))",
+		"concurrent index build": slowScript + "); CREATE INDEX i ON t (slow(v))",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newChangeRun(t)
+			if _, err := r.reconcile(r.builder(slowScript+")", core.DefaultPolicy())); err != nil {
+				t.Fatal(err)
+			}
+			r.setup("INSERT INTO t VALUES (60)")
+			pool := r.pooledSession()
+			run := func(limit time.Duration) error {
+				_, err := r.reconcile(r.builder(script, core.DefaultPolicy()).StagedConstraints(true).
+					ConcurrentIndexes(true).StatementTimeout(limit).
+					DataSource(spi.NewDB(pool, postgresql.MetadataProbe)))
+				r.settingsKept(pool)
+				return err
+			}
+			if err := run(5 * time.Second); !errors.Is(err, core.ErrApply) ||
+				!strings.Contains(err.Error(), "statement timeout") {
+				t.Fatalf("err = %v, want a statement timeout", err)
+			}
+			r.setup("UPDATE t SET v = 0")
+			if err := run(120 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			again, err := r.reconcile(r.builder(script, core.DefaultPolicy()))
+			if err != nil || again.Outcome != core.OutcomeUpToDate {
+				t.Fatalf("third run: %v %v", again.Outcome, err)
+			}
+		})
+	}
+}
+
+// slowCheck reads the snapshot slowly once the constraint d is validated.
+type slowCheck struct {
+	postgresql.Dialect
+	table string
+}
+
+func (d slowCheck) ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.SchemaSnapshot, error) {
+	if _, err := conn.ExecContext(ctx, "SELECT pg_sleep(60) FROM pg_constraint"+
+		" WHERE conrelid = to_regclass('"+d.table+"') AND conname = 'd' AND convalidated"); err != nil {
+		return model.SchemaSnapshot{}, err
+	}
+	return d.Dialect.ReadSnapshot(ctx, conn, namespace)
+}
+
+func TestChangeStatementTimeoutBoundsTheCheckAfterTheCommitAndPostCommitHooks(t *testing.T) {
+	r := newChangeRun(t)
+	const table = "CREATE TABLE t (v int)"
+	if _, err := r.reconcile(r.builder(table, core.DefaultPolicy())); err != nil {
+		t.Fatal(err)
+	}
+	pool := r.pooledSession()
+	online := func(script string) *core.Builder {
+		return r.builder(script, core.DefaultPolicy()).StagedConstraints(true).StatementTimeout(5 * time.Second).
+			DataSource(spi.NewDB(pool, postgresql.MetadataProbe))
+	}
+	var seen string
+	const checked = "CREATE TABLE t (v int, CONSTRAINT c CHECK (v > 0)"
+	if _, err := r.reconcile(online(checked + ")").Hook(core.SchemaHook{ID: "look", Phase: core.HookPostCommit,
+		Run: func(ctx context.Context, c core.HookContext) error {
+			return c.Conn.QueryRowContext(ctx, "SHOW statement_timeout").Scan(&seen)
+		}})); err != nil {
+		t.Fatal(err)
+	}
+	if seen != "5s" {
+		t.Errorf("a hook saw statement_timeout %s, want 5s", seen)
+	}
+	r.settingsKept(pool)
+	_, err := r.reconcile(online(checked + ", CONSTRAINT d CHECK (v > 1))").Dialect(slowCheck{table: r.ns + ".t"}))
+	if err == nil || !strings.Contains(fmt.Sprint(err, errors.Unwrap(err)), "statement timeout") {
+		t.Errorf("err = %v, want a statement timeout", err)
+	}
+	r.settingsKept(pool)
 }
 
 // A run whose context ends after the commit still releases its lock.
@@ -657,6 +750,29 @@ func TestPublicationBindingConvergesOnEveryVersion(t *testing.T) {
 		}
 	}()
 	r.converges("CREATE TABLE t (a int); ALTER PUBLICATION "+pub+" ADD TABLE t", core.DefaultPolicy())
+}
+
+// A publication of everything belongs to no namespace, not even through the
+// tables it excludes on PostgreSQL 19+ (5.4).
+func TestPublicationOfEverythingBelongsToNoNamespace(t *testing.T) {
+	r := newChangeRun(t)
+	ctx := context.Background()
+	if major, err := serverMajor(ctx); err != nil || major < 19 {
+		t.Skipf("EXCEPT and ALL SEQUENCES exist on PostgreSQL 19+ (server %d, %v)", major, err)
+	}
+	pub := quoteID(t, postgresql.Dialect{}, "pub_"+r.ns)
+	r.setup("CREATE TABLE t (id serial)")
+	// published updates and deletes would need a replica identity in all other tests
+	r.setup("CREATE PUBLICATION " + pub + " FOR ALL TABLES EXCEPT (TABLE t), ALL SEQUENCES WITH (publish = 'insert')")
+	defer func() {
+		if err := execute(ctx, "DROP PUBLICATION "+pub); err != nil {
+			t.Error(err)
+		}
+	}()
+	report, err := r.reconcile(r.builder("CREATE TABLE t (id serial)", core.DefaultPolicy()))
+	if err != nil || report.Outcome != core.OutcomeUpToDate || len(report.Unexpected) != 0 {
+		t.Errorf("report = %v %v, want nothing to do and nothing unexpected", report, err)
+	}
 }
 
 // A dump has to load on the version it came from: PostgreSQL 14 and 15 have no

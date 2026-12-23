@@ -724,6 +724,8 @@ function drifted(id: ObjectId, want: SchemaObject,
             const owned = want.attributes.get(PgCatalog.OWNED_SQL);
             if (owned !== undefined) {
                 statements.push(bind(owned, ns));
+            } else if (difference.actual?.canonical.includes(";owned_by=")) {
+                statements.push(bind("ALTER SEQUENCE " + seqRef(id) + " OWNED BY NONE", ns));
             }
             // persistence is not an ALTER SEQUENCE option — it has its own
             // SET LOGGED/UNLOGGED form (since PostgreSQL 10)

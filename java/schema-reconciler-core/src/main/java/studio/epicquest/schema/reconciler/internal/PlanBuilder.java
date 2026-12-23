@@ -623,14 +623,16 @@ final class PlanBuilder {
      * A rename leaves the names the database derived from the old one: a
      * primary key a_pkey, a sequence a_id_seq. Creating the desired one beside
      * it fails, or starts its ids again at 1, so the script has to say that it
-     * is the same object.
+     * is the same object. That goes for every sequence a column takes its
+     * default from, owned or not, unless the old one is retired.
      */
     private void requireHintsForAutomaticNames(Map<ObjectId, ObjectId> newIds) {
         final var taken = new HashSet<>(newIds.values());
         for (final var from : newIds.keySet().stream().sorted(ObjectIds.ORDER).toList()) {
             final var kept = automaticallyNamed(from, actual).stream()
                     .filter(id -> !desired.objects().containsKey(id) && !newIds.containsKey(id)
-                            && !(id.kind() == ObjectKind.PRIMARY_KEY && approvedDrops.contains(id)))
+                            && !(id.kind() == ObjectKind.PRIMARY_KEY && approvedDrops.contains(id))
+                            && !retireTargets.contains(id))
                     .sorted(ObjectIds.ORDER).toList();
             final var wanted = automaticallyNamed(newIds.get(from), desired).stream()
                     .filter(id -> !actual.objects().containsKey(id) && !taken.contains(id))
@@ -662,9 +664,12 @@ final class PlanBuilder {
         if (id.kind() != ObjectKind.COLUMN) {
             return Set.of();
         }
-        return dialect.coveredChildren(new Difference(id, DifferenceType.MISSING,
-                        Optional.of(snapshot.objects().get(id).definition()), Optional.empty()), snapshot)
-                .stream().filter(child -> !child.equals(id)).collect(Collectors.toSet());
+        final var column = snapshot.objects().get(id);
+        return Stream.concat(
+                dialect.coveredChildren(new Difference(id, DifferenceType.MISSING,
+                        Optional.of(column.definition()), Optional.empty()), snapshot).stream(),
+                column.dependsOn().stream().filter(on -> on.kind() == ObjectKind.SEQUENCE))
+                .filter(child -> !child.equals(id)).collect(Collectors.toSet());
     }
 
     private boolean canRename(ObjectId from, ObjectId to) {

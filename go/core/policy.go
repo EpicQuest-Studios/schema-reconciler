@@ -259,7 +259,7 @@ func (p ReconcilePolicy) WithDestructiveObject(id model.ObjectId, d Decision) (R
 	return q, nil
 }
 
-// WithApprovedChange approves one exact DESTRUCTIVE change by its
+// WithApprovedChange approves one DESTRUCTIVE change of one object by its
 // PlannedChange.ApprovalCode, whatever the other entries say. A change from or
 // to another definition has another code. A malformed code is rejected
 // (ErrInvalidArgument).

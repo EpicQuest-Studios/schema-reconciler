@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks what a release commit changes on gh-pages, and lists the SHA-256 of
-# every package in it.
+# every file it adds or changes: the packages, their checksums and the indexes.
 #
 #   check-release.sh <base> <release> <version> <checksum file> [--rehearsal]
 #
@@ -25,6 +25,7 @@ for p in core postgresql sqlite tck; do
 done
 
 problems=0
+changed=()
 problem() { echo "$1" >&2; problems=$((problems + 1)); }
 
 is_package() {
@@ -41,6 +42,7 @@ is_index() {
 }
 
 while IFS=$'\t' read -r status path; do
+    [ "$status" = D ] || changed+=("$path")
     case "$status" in
         A) is_package "$path" || is_index "$path" || problem "unexpected new file: $path" ;;
         M) is_index "$path" || problem "changes a published file: $path" ;;
@@ -66,12 +68,11 @@ done
 if command -v sha256sum >/dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi
 : > "$sums"
 for p in "${packages[@]}"; do
-    if git cat-file -e "$release:$p" 2>/dev/null; then
-        echo "$(git show "$release:$p" | "${sha[@]}" | cut -d' ' -f1)  $p" >> "$sums"
-    else
-        echo "missing: $p" >&2
-        exit 1
-    fi
+    git cat-file -e "$release:$p" 2>/dev/null || { echo "missing: $p" >&2; exit 1; }
 done
-echo "$(wc -l < "$sums" | tr -d ' ') packages, $problems problems"
+# A rehearsal of a published version may leave packages as they are.
+while read -r p; do
+    echo "$(git show "$release:$p" | "${sha[@]}" | cut -d' ' -f1)  $p" >> "$sums"
+done < <(printf '%s\n' "${packages[@]}" ${changed[@]+"${changed[@]}"} | LC_ALL=C sort -u)
+echo "$(wc -l < "$sums" | tr -d ' ') files, ${#packages[@]} of them packages, $problems problems"
 [ "$problems" = 0 ] || [ "$rehearsal" = --rehearsal ]

@@ -319,27 +319,25 @@ GRANT SELECT ON \${namespace}.i TO rcl_tmp_role;`, policy).reconcile();
         }
     });
 
-    it("a sequence bound to a publication is detected on PostgreSQL 19"
-            + " (5.4)", async (t) => {
+    it("a publication of everything belongs to no namespace, not even through"
+            + " the tables it excludes on PostgreSQL 19+ (5.4)", async (t) => {
         if (await serverMajor(ds) < 19) {
-            t.skip("pg_publication_sequences exists on PostgreSQL 19+");
+            t.skip("EXCEPT and ALL SEQUENCES exist on PostgreSQL 19+");
             return;
         }
         const ns = await namespace();
+        const q = dialect.quoteIdentifier(ns);
         try {
-            await execute(ds, "CREATE SEQUENCE " + dialect.quoteIdentifier(ns)
-                    + ".sq");
-            await execute(ds, "CREATE PUBLICATION dep_pub FOR SEQUENCE "
-                    + dialect.quoteIdentifier(ns) + ".sq");
+            await execute(ds, `CREATE TABLE ${q}.t (id serial)`);
+            // published updates and deletes would need a replica identity in all other tests
+            await execute(ds, "CREATE PUBLICATION dep_pub FOR ALL TABLES"
+                    + ` EXCEPT (TABLE ${q}.t), ALL SEQUENCES WITH (publish = 'insert')`);
             const conn = await ds.connect();
             try {
                 await conn.setAutoCommit(false);
                 const snap = await dialect.readSnapshot(conn, ns);
-                assert.ok([...snap.objects.keys()].some(id =>
-                        id.kind === ObjectKind.PUBLICATION
-                        && id.name === "dep_pub"),
-                        "sequence publication binding missing: "
-                        + JSON.stringify([...snap.objects.keys()]));
+                assert.deepEqual([...snap.objects.keys()].map(String).sort(),
+                        ["COLUMN t.id", "SEQUENCE t_id_seq", "TABLE t"]);
             } finally {
                 await conn.rollback();
                 await conn.close();

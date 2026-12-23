@@ -60,7 +60,7 @@ The whole PostgreSQL desired script is submitted through JDBC in one `Statement.
 
 ## Dialect SPI and discovery
 
-Dialect implementers implement `studio.epicquest.schema.reconciler.spi.Dialect`. Java `default` methods provide the specification's optional operations (`coreMajorVersion`, `bindSessionNamespace`, `bindDeferredNamespace` with `unbindDeferredNamespace`, `statementTimeout`, `ddlLockTimeout`, `isLockTimeout`, `keepsObject`, `mustRebuildAround`, `approvalTarget`, `commitsFirst`, `checkAccess`, options-aware `render`, `renderWithActual`, `renderRename`, `dumpStatements`, `coveredChildren` and `nameScopes`). A dialect that implements `ddlLockTimeout` and `isLockTimeout` must also return true from `supportsDdlLockTimeout()`; Java cannot otherwise tell an implementation from the default. `RenderOptions` is a record containing `concurrentIndexes`, `renamedParents`, `stagedConstraints`, `approvedDrops` and `renames`. The Java core has no compound changes, so it does not offer `renderWithActual`, `coveredByCompoundChange`, `validateChange` or `validateApplied`; a dialect that needs them, such as SQLite, exists only in TypeScript and Go.
+Dialect implementers implement `studio.epicquest.schema.reconciler.spi.Dialect`. Java `default` methods provide the specification's optional operations (`coreMajorVersion`, `bindSessionNamespace`, `bindDeferredNamespace` with `unbindDeferredNamespace`, `statementTimeout`, `bindDeferredStatementTimeout` with `unbindDeferredStatementTimeout`, `ddlLockTimeout`, `isLockTimeout`, `keepsObject`, `mustRebuildAround`, `approvalTarget`, `commitsFirst`, `checkAccess`, options-aware `render`, `renderWithActual`, `renderRename`, `dumpStatements`, `coveredChildren` and `nameScopes`). A dialect that implements `ddlLockTimeout` and `isLockTimeout` must also return true from `supportsDdlLockTimeout()`; Java cannot otherwise tell an implementation from the default. `RenderOptions` is a record containing `concurrentIndexes`, `renamedParents`, `stagedConstraints`, `approvedDrops` and `renames`. The Java core has no compound changes, so it does not offer `renderWithActual`, `coveredByCompoundChange`, `validateChange` or `validateApplied`; a dialect that needs them, such as SQLite, exists only in TypeScript and Go.
 
 Automatic selection uses `ServiceLoader.load(Dialect.class)`: when no dialect is configured explicitly, the single candidate whose `supports(DatabaseMetaData)` accepts the target connection is selected on first use. Zero or several matches, or a mismatch by an explicitly configured dialect, is a `ConfigurationException`.
 
@@ -356,7 +356,7 @@ public record PlannedChange(
         String reason,                      // human-readable cause, e.g. "definition drift", "dependency of <id>"
         boolean nonTransactional,           // true when change must run post-commit with autoCommit=true (e.g. CONCURRENTLY)
         ChangeHazard hazard,                // estimated lock/rewrite/validation hazard metadata
-        Optional<String> approvalCode) { }  // identifies this exact change (SPEC.md 5.7); set by the core; the shorter constructors leave it empty
+        Optional<String> approvalCode) { }  // identifies the change of one definition into another (SPEC.md 5.7); set by the core; the shorter constructors leave it empty
 
 public record ReconcilePlan(
         String targetNamespace,
@@ -424,11 +424,18 @@ public interface Dialect {
 
     /**
      * Bounds how long any single statement may run during this run (for
-     * example SET LOCAL statement_timeout). Called once after the namespace
-     * lock is acquired, so it never bounds the lock wait itself. A no-op for
-     * dialects that cannot express the bound.
+     * example SET LOCAL statement_timeout). Called after the namespace lock
+     * is acquired, so it never bounds the lock wait itself, and again in every
+     * later transaction before the final commit. A no-op for dialects that
+     * cannot express the bound.
      */
     default void statementTimeout(Connection connection, Duration timeout) throws SQLException { }
+
+    /** Applies the same bound to what runs after the final commit (5.1 step 10). */
+    default void bindDeferredStatementTimeout(Connection connection, Duration timeout) throws SQLException { }
+
+    /** Restores what the session had before; called on every exit path, outside a transaction. */
+    default void unbindDeferredStatementTimeout(Connection connection) throws SQLException { }
 
     /** Whether ddlLockTimeout and isLockTimeout are implemented. */
     default boolean supportsDdlLockTimeout() { return false; }

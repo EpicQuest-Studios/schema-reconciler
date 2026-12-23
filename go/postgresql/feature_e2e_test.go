@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -1155,6 +1156,55 @@ func TestFeatureTableRenameNamesTheHintForAnAutomaticNameWithAnotherDefinition(t
 	}
 }
 
+func TestFeatureTableRenameNamesTheHintForASequenceThatItsColumnDoesNotOwn(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	table := func(name string, owned bool) string {
+		if owned {
+			return "CREATE TABLE " + name + " (id serial, v int)"
+		}
+		return strings.ReplaceAll("CREATE SEQUENCE $t_id_seq AS integer;"+
+			" CREATE TABLE $t (id int NOT NULL DEFAULT nextval('$t_id_seq'), v int)", "$t", name)
+	}
+	for _, owned := range [][2]bool{{true, false}, {false, true}, {false, false}} {
+		for answer, want := range map[string]int{"rename SEQUENCE a_id_seq -> b_id_seq": 3, "retire SEQUENCE a_id_seq": 1} {
+			t.Run(fmt.Sprint(owned, answer), func(t *testing.T) {
+				ns := createFeatureNamespace(t)
+				defer dropFeatureNamespace(t, ns)
+				schema := quoteID(t, postgresql.Dialect{}, ns)
+				featureOutcome(t, ns, table("a", owned[0]), core.OutcomeReconciled)
+				if err := execute(ctx, "INSERT INTO "+schema+".a (v) VALUES (1), (2)"); err != nil {
+					t.Fatal(err)
+				}
+				script := "-- @reconciler rename TABLE a -> b\n" + table("b", owned[1])
+				_, err := featureReconciler(t, ns, script, false).Plan(ctx)
+				if !errors.Is(err, core.ErrPlanning) ||
+					!strings.HasSuffix(err.Error(), `add "-- @reconciler rename SEQUENCE a_id_seq -> b_id_seq"`) {
+					t.Fatalf("err = %v, want a planning error with the hint", err)
+				}
+				r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).Dialect(postgresql.Dialect{}).
+					Policy(core.DefaultPolicy().WithDestructive(core.DecisionApply)).
+					DesiredState(core.DesiredStateOfScript("-- @reconciler " + answer + "\n" + script)).Build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Reconcile(ctx); err != nil {
+					t.Fatal(err)
+				}
+				featureOutcome(t, ns, table("b", owned[1]), core.OutcomeUpToDate)
+				var id int
+				if err := scratchPool.QueryRowContext(ctx, "INSERT INTO "+schema+
+					".b (v) VALUES (3) RETURNING id").Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				if id != want {
+					t.Errorf("id = %d, want %d", id, want)
+				}
+			})
+		}
+	}
+}
+
 func TestFeatureRenamedIndexThatAlsoChangesKeepsACommentTheScriptDoesNotHave(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
@@ -1230,6 +1280,12 @@ func TestFeatureWhatUsesARenamedColumnIsNotBuiltAgain(t *testing.T) {
 			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int UNIQUE)", 2},
 		{"CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
 			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3},
+		{"CREATE TABLE t (a int, b int); CREATE STATISTICS s ON a, b FROM t",
+			"-- @reconciler rename COLUMN t.a -> z\n-- @reconciler rename STATISTICS s -> \"R\"\nCREATE TABLE t (z int, b int); CREATE STATISTICS \"R\" ON z, b FROM t", 2},
+		{"CREATE TABLE t (a int, b int); CREATE STATISTICS t_a_b_stat (mcv) ON a, b FROM t",
+			"-- @reconciler rename COLUMN t.a -> z\nCREATE TABLE t (z int, b int); CREATE STATISTICS t_z_b_stat (mcv) ON z, b FROM t", 2},
+		{"CREATE TABLE t (a int, b int); CREATE STATISTICS t_a_expr_stat ON a, (b + 1) FROM t",
+			"-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.a -> u.c\nCREATE TABLE u (c int, b int); CREATE STATISTICS u_c_expr_stat ON c, (b + 1) FROM u", 3},
 	} {
 		t.Run(c.after, func(t *testing.T) {
 			ns := createFeatureNamespace(t)

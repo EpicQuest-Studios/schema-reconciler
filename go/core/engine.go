@@ -604,6 +604,9 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 					err = restoreErr
 				}
 			}()
+			if err := session.boundDeferredStatements(ctx); err != nil {
+				return err
+			}
 			if len(deferred) > 0 {
 				if err := session.inDeferredNamespace(ctx, func() error {
 					for _, change := range deferred {

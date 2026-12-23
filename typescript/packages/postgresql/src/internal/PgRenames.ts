@@ -113,23 +113,23 @@ export class PgRenames {
                         [[old, { relation: id.parent!, own: true }]], id.parent)?.text ?? text.substring(at));
             }
             case ObjectKind.STATISTICS:
-                return this.statistics(text, spelled);
+                return this.statistics(id.name, text, spelled);
             default:
                 return text;
         }
     }
 
     /** The columns come first, by name, and then the expressions. */
-    private statistics(text: string, spelled: (name: string) => string): string {
+    private statistics(name: string, text: string, spelled: (name: string) => string): string {
         const m = STATISTICS.exec(text);
         if (m === null) {
             return text;
         }
-        const table = this.relation(unquoted(m[4]!));
-        const items = listItems(m[2]!).map(item => withColumns(item, this.columns(table), spelled));
+        const table = this.relation(unquoted(m[5]!));
+        const items = listItems(m[3]!).map(item => withColumns(item, this.columns(table), spelled));
         const isColumn = (item: string) => /^(?:"(?:[^"]|"")*"|[^\s"()]+)$/.test(item);
-        return m[1] + [...items.filter(isColumn).sort((a, b) => unquoted(a) < unquoted(b) ? -1 : 1),
-            ...items.filter(item => !isColumn(item))].join(", ") + m[3] + spelled(table);
+        return m[1] + spelled(name) + m[2] + [...items.filter(isColumn).sort((a, b) => unquoted(a) < unquoted(b) ? -1 : 1),
+            ...items.filter(item => !isColumn(item))].join(", ") + m[4] + spelled(table);
     }
 
     /**
@@ -223,7 +223,7 @@ const ANY = NAME.replace("(", "(?:");
 const NAMESPACE = "\\$\\{namespace\\}\\.";
 const OWNER = new RegExp(`;owned_by=${NAMESPACE}${NAME}\\.${NAME}$`);
 const REGCLASS = new RegExp(`('(?:${NAMESPACE})?)${NAME}('::regclass)`, "g");
-const STATISTICS = new RegExp(`^(CREATE STATISTICS ${NAMESPACE}${ANY}(?: \\([a-z_, ]*\\))? ON )(.*)`
+const STATISTICS = new RegExp(`^(CREATE STATISTICS ${NAMESPACE})${ANY}((?: \\([a-z_, ]*\\))? ON )(.*)`
         + `( FROM (?:${NAMESPACE})?)${NAME}$`, "s");
 const TRIGGER = new RegExp(`^(CREATE (?:CONSTRAINT )?TRIGGER ${ANY} (?:BEFORE|AFTER|INSTEAD OF) )(.*?)`
         + `( ON (?:${NAMESPACE})?)${NAME}( .*)$`, "s");

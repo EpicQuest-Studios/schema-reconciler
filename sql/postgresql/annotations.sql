@@ -170,6 +170,7 @@ WHERE n.nspname = ? AND n.nspacl IS NOT NULL
 
 -- name: publication_rel
 -- PostgreSQL 15+ binding row incl. the row filter and column list
+-- (the rows of a FOR ALL TABLES publication are what it excludes, 19+)
 SELECT p.pubname, c.relname, c.oid,
        pg_get_expr(pr.prqual, pr.prrelid) AS qual,
        (SELECT string_agg(a.attname, ',' ORDER BY u.ord)
@@ -180,7 +181,7 @@ SELECT p.pubname, c.relname, c.oid,
 FROM pg_publication_rel pr
 JOIN pg_class c ON c.oid = pr.prrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = ?
-JOIN pg_publication p ON p.oid = pr.prpubid
+JOIN pg_publication p ON p.oid = pr.prpubid AND NOT p.puballtables
 ORDER BY 1, 2
 
 -- name: publication_rel_pre15

@@ -5,6 +5,8 @@ import { Decision } from "../src/Decision.ts";
 import { DesiredState } from "../src/DesiredState.ts";
 import { Duration } from "../src/Duration.ts";
 import { IllegalArgumentError } from "../src/IllegalArgumentError.ts";
+import { MultiReconcileReport } from "../src/MultiReconcileReport.ts";
+import { ReconcileOutcome } from "../src/ReconcileOutcome.ts";
 import { ReconcilePlan } from "../src/model/ReconcilePlan.ts";
 import { ReconcilePolicy } from "../src/ReconcilePolicy.ts";
 import { SchemaReconciler } from "../src/SchemaReconciler.ts";
@@ -114,6 +116,51 @@ test("policyRejectsApplyForUnsupported", () => {
             IllegalArgumentError);
     assert.throws(() => ReconcilePolicy.defaults()
             .withUnsupportedCategory("extension", Decision.APPLY), IllegalArgumentError);
+});
+
+test("policyRejectsAnUnknownDecision", () => {
+    const policy = ReconcilePolicy.defaults();
+    const id = new ObjectId(ObjectKind.TABLE, "t");
+    for (const bad of ["aply", "apply", "", 1, {}] as unknown as Decision[]) {
+        for (const build of [
+            () => policy.withAdditive(bad), () => policy.withRebuild(bad),
+            () => policy.withDestructive(bad), () => policy.withUnsupported(bad),
+            () => policy.withDestructiveCategory("table:drop", bad),
+            () => policy.withDestructiveObject(id, bad),
+            () => policy.withUnsupportedCategory("comment", bad),
+            () => new ReconcilePolicy(bad, Decision.APPLY, Decision.FAIL, Decision.FAIL),
+            () => new ReconcilePolicy(Decision.APPLY, Decision.APPLY, Decision.FAIL, Decision.FAIL,
+                    new Map([["comment", bad]])),
+            () => new ReconcilePolicy(Decision.APPLY, Decision.APPLY, Decision.FAIL, Decision.FAIL,
+                    undefined, false, new Map([["table", bad]])),
+            () => new ReconcilePolicy(Decision.APPLY, Decision.APPLY, Decision.FAIL, Decision.FAIL,
+                    undefined, false, undefined, [[id, bad]]),
+        ]) {
+            assert.throws(build, IllegalArgumentError, build + " with " + JSON.stringify(bad));
+        }
+    }
+});
+
+test("policyAndReportCannotBeChangedThroughTheirCollections", () => {
+    const id = new ObjectId(ObjectKind.TABLE, "t");
+    const code = "0".repeat(32);
+    const policy = ReconcilePolicy.defaults().withDestructiveCategory("table", Decision.FAIL)
+            .withUnsupportedCategory("comment", Decision.FAIL);
+    (policy.destructiveCategories as Map<string, Decision>).set("table", Decision.APPLY);
+    (policy.unsupportedCategories as Map<string, Decision>).set("comment", Decision.APPLY);
+    (policy.approvedChanges as Set<string>).add(code);
+    assert.deepEqual([...policy.destructiveCategories], [["table", Decision.FAIL]]);
+    assert.deepEqual([...policy.unsupportedCategories], [["comment", Decision.FAIL]]);
+    assert.equal(policy.approvedChanges.size, 0);
+    assert.equal(policy.destructiveDecision(id, "drop"), Decision.FAIL);
+    const internals = policy as unknown as Record<string, { set?: unknown; add?: unknown } | undefined>;
+    for (const name of Object.keys(policy)) {
+        assert.ok(internals[name]?.set === undefined && internals[name]?.add === undefined, name);
+    }
+
+    const report = new MultiReconcileReport(ReconcileOutcome.UP_TO_DATE, new Map(), Duration.ofMillis(1));
+    (report.reports as Map<string, unknown>).set("x", undefined);
+    assert.equal(report.reports.size, 0);
 });
 
 test("objectIdEnforcesParentAndNameRules", () => {

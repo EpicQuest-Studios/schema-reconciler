@@ -7,7 +7,8 @@ import { Decision, DesiredState, DesiredStateException, DifferenceType, Duration
         PlanningException, ApplyException, PolicyViolationException,
         ReconcileOutcome, ReconcilePolicy,
         ReconcilePlan, SchemaReconciler,
-        StalePlanException, ChangeAction, ChangeSafety }
+        StalePlanException, ChangeAction, ChangeSafety,
+        type SqlConnection, type SqlDataSource }
         from "@epicquest-studios/schema-reconciler-core";
 import { PostgreSqlDialect } from "../src/PostgreSqlDialect.ts";
 import { PgHookStore } from "../src/PgHookStore.ts";
@@ -438,6 +439,39 @@ describe("FeatureE2ETest", {
         }
     });
 
+    it("a table rename names the hint for a sequence that its column does not own", async () => {
+        const table = (t: string, owned: boolean) => owned ? `CREATE TABLE ${t} (id serial, v int)`
+                : `CREATE SEQUENCE ${t}_id_seq AS integer;`
+                        + ` CREATE TABLE ${t} (id int NOT NULL DEFAULT nextval('${t}_id_seq'), v int)`;
+        const policy = ReconcilePolicy.defaults().withDestructive(Decision.APPLY);
+        for (const [before, after] of [[true, false], [false, true], [false, false]] as const) {
+            for (const [answer, id] of [["rename SEQUENCE a_id_seq -> b_id_seq", 3], ["retire SEQUENCE a_id_seq", 1]] as const) {
+                const ns = await namespace();
+                try {
+                    await reconciler(ns, table("a", before)).build().reconcile();
+                    await execute(ds, `INSERT INTO "${ns}".a (v) VALUES (1), (2)`);
+                    const script = "-- @reconciler rename TABLE a -> b\n" + table("b", after);
+                    const e = await rejects(reconciler(ns, script).build().plan(), PlanningException);
+                    assert.match(e.message, /add "-- @reconciler rename SEQUENCE a_id_seq -> b_id_seq"$/);
+                    const answered = "-- @reconciler " + answer + "\n" + script;
+                    await reconciler(ns, answered, policy).build().reconcile();
+                    assert.equal((await reconciler(ns, table("b", after)).build().reconcile()).outcome,
+                            ReconcileOutcome.UP_TO_DATE);
+                    const c = await ds.connect();
+                    try {
+                        const [row] = await c.query<{ id: number }>(
+                                `INSERT INTO "${ns}".b (v) VALUES (3) RETURNING id`);
+                        assert.equal(row!.id, id, answer);
+                    } finally {
+                        await c.close();
+                    }
+                } finally {
+                    await drop(ns);
+                }
+            }
+        }
+    });
+
     it("a renamed index that also changes keeps a comment the script does not have", async () => {
         for (const [script, index] of [
             ["-- @reconciler rename INDEX t.i -> j\nCREATE TABLE t (a int, b int); CREATE INDEX j ON t (a, b)", "j"],
@@ -508,6 +542,12 @@ describe("FeatureE2ETest", {
                 "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int UNIQUE)", 2],
             ["CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
                 "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3],
+            ["CREATE TABLE t (a int, b int); CREATE STATISTICS s ON a, b FROM t",
+                "-- @reconciler rename COLUMN t.a -> z\n-- @reconciler rename STATISTICS s -> \"R\"\nCREATE TABLE t (z int, b int); CREATE STATISTICS \"R\" ON z, b FROM t", 2],
+            ["CREATE TABLE t (a int, b int); CREATE STATISTICS t_a_b_stat (mcv) ON a, b FROM t",
+                "-- @reconciler rename COLUMN t.a -> z\nCREATE TABLE t (z int, b int); CREATE STATISTICS t_z_b_stat (mcv) ON z, b FROM t", 2],
+            ["CREATE TABLE t (a int, b int); CREATE STATISTICS t_a_expr_stat ON a, (b + 1) FROM t",
+                "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.a -> u.c\nCREATE TABLE u (c int, b int); CREATE STATISTICS u_c_expr_stat ON c, (b + 1) FROM u", 3],
         ] as const) {
             const ns = await namespace();
             try {
@@ -1295,6 +1335,83 @@ describe("FeatureE2ETest", {
             assert.equal(await tableExists(ns, "goose_db_version"), true);
             assert.equal(runs, 1);
             assert.equal(await tableExists(ns, "schema_reconciler_hooks"), true);
+        } finally { await drop(ns); }
+    });
+
+    // ---- 5.1: statementTimeout after the commit --------------------------------
+
+    // The limit also covers catalog reads, and a concurrent build waits for other
+    // transactions of the database, so both waits are far from the limit.
+    const SLOW = "CREATE FUNCTION slow(int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql"
+            + " AS 'BEGIN PERFORM pg_sleep($1); RETURN true; END'; CREATE TABLE t (v int";
+
+    /** Runs `run` on one reused session and checks the statement_timeout it leaves behind. */
+    async function onBoundSession(run: (pool: SqlDataSource) => Promise<void>): Promise<void> {
+        const connection = await ds.connect();
+        const close = connection.close.bind(connection);
+        connection.close = async () => {};
+        try {
+            await connection.execute("SET statement_timeout = '7min'");
+            await run({ connect: async () => connection });
+            assert.deepEqual(await connection.query("SHOW statement_timeout"), [{ statement_timeout: "7min" }]);
+        } finally {
+            await close();
+        }
+    }
+
+    for (const [what, script] of [
+        ["constraint validation", SLOW + ", CONSTRAINT c CHECK (slow(v)))"],
+        ["concurrent index build", SLOW + "); CREATE INDEX i ON t (slow(v))"],
+    ] as const) {
+        it("statementTimeout bounds a " + what + ", and a later run completes it", async () => {
+            const ns = await namespace();
+            try {
+                await reconciler(ns, SLOW + ")").build().reconcile();
+                await execute(ds, `INSERT INTO "${ns}".t VALUES (60)`);
+                const run = (pool: SqlDataSource, seconds: number) => reconciler(ns, script).dataSource(pool)
+                        .stagedConstraints(true).concurrentIndexes(true)
+                        .statementTimeout(Duration.ofSeconds(seconds)).build().reconcile();
+                await onBoundSession(async pool => {
+                    const e = await rejects(run(pool, 5), ApplyException);
+                    assert.match(e.message, /statement timeout/);
+                });
+                await execute(ds, `UPDATE "${ns}".t SET v = 0`);
+                await onBoundSession(async pool => {
+                    assert.equal((await run(pool, 120)).outcome, ReconcileOutcome.RECONCILED);
+                });
+                assert.equal((await reconciler(ns, script).build().reconcile()).outcome,
+                        ReconcileOutcome.UP_TO_DATE);
+            } finally { await drop(ns); }
+        });
+    }
+
+    it("statementTimeout bounds the check after the commit and POST_COMMIT hooks", async () => {
+        const ns = await namespace();
+        try {
+            await reconciler(ns, "CREATE TABLE t (v int)").build().reconcile();
+            const seen: unknown[] = [];
+            const run = (pool: SqlDataSource, script: string, using: PostgreSqlDialect) =>
+                    reconciler(ns, script).dataSource(pool).dialect(using).stagedConstraints(true)
+                    .statementTimeout(Duration.ofSeconds(5))
+                    .hook({ id: "look", phase: "POST_COMMIT", run: async context => {
+                        seen.push(...await context.connection.query("SHOW statement_timeout"));
+                    } }).build().reconcile();
+            await onBoundSession(async pool => {
+                await run(pool, "CREATE TABLE t (v int, CONSTRAINT c CHECK (v > 0))", dialect);
+            });
+            assert.deepEqual(seen, [{ statement_timeout: "5s" }]);
+            const slow = new class extends PostgreSqlDialect {
+                override async readSnapshot(connection: SqlConnection, name: string) {
+                    await connection.execute("SELECT pg_sleep(60) FROM pg_constraint"
+                            + ` WHERE conrelid = to_regclass('"${ns}".t') AND conname = 'd' AND convalidated`);
+                    return super.readSnapshot(connection, name);
+                }
+            }();
+            await onBoundSession(async pool => {
+                const e = await rejects(run(pool, "CREATE TABLE t (v int, CONSTRAINT c CHECK (v > 0),"
+                        + " CONSTRAINT d CHECK (v > 1))", slow), Error);
+                assert.match(String((e.cause as Error | undefined)?.message ?? e.message), /statement timeout/);
+            });
         } finally { await drop(ns); }
     });
 

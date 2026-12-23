@@ -21,7 +21,7 @@ What is missing is an embeddable library where the *desired state is declared on
 
 This repository contains two things:
 
-1. **A specification** ([SPEC.md](SPEC.md)) that defines a vendor-neutral reconciliation contract: an API for applications, a `Dialect` SPI implemented once per database product, the reconciliation algorithm shared by all dialects, a 67-scenario conformance suite (TCK) every dialect must pass, and the PostgreSQL reference and SQLite profiles. The specification exists so the same contract can be implemented for other relational databases and other languages.
+1. **A specification** ([SPEC.md](SPEC.md)) that defines a vendor-neutral reconciliation contract: an API for applications, a `Dialect` SPI implemented once per database product, the reconciliation algorithm shared by all dialects, a 70-scenario conformance suite (TCK) every dialect must pass, and the PostgreSQL reference and SQLite profiles. The specification exists so the same contract can be implemented for other relational databases and other languages.
 2. **Three implementations** of that specification: Java ([java/](java/)), TypeScript ([typescript/](typescript/)) and Go ([go/](go/)). Java currently ships the PostgreSQL dialect; TypeScript and Go ship PostgreSQL and SQLite dialects. Their language-specific API mappings are defined by the binding documents in each implementation directory.
 
 ## How it works
@@ -29,7 +29,7 @@ This repository contains two things:
 - **The engine is the parser.** The desired script executes inside the real database in a scratch namespace that is rolled back afterwards, so the library never parses vendor SQL itself.
 - **Engine-canonical comparison.** Desired and actual objects are compared using definitions rendered by the same engine from its own catalog (`pg_get_*def` style), so a matching name is never mistaken for a matching definition.
 - **Plan before apply.** Every run produces an inspectable, deterministic plan ordered by the real dependency graph (with per-change lock/rewrite/validation hazard metadata, plus `toSql()` and `toJson()`/`applyJson()` export); a saved plan is applied only if it is identical to the one the applying side computes, so an edited file is refused; applying is a separate step governed by an explicit `ReconcilePolicy` (`FAIL` / `REPORT` / `APPLY` for destructive, manual and unsupported changes).
-- **Never lose data by default.** Destructive changes are rejected unless opted in. A plan and a refusal show an approval code for each one, and `withApprovedChange(code)` approves exactly that change, from its old definition to its new one. Approvals as a whole, per kind of change (`column:alter`) or per object also exist, but stay valid for later changes; unexpected objects are reported by default (opt-in `prune` drops them by data risk); explicit rename hints (`-- @reconciler rename` or `Builder.rename`) avoid destructive drop+create; optional `concurrentIndexes(true)` runs `CREATE`/`DROP INDEX CONCURRENTLY` post-commit; optional `ddlLockTimeout` and `stagedConstraints(true)` keep applied DDL from blocking a busy table for long; external dependents are detected before apply, not discovered as mid-apply errors.
+- **Never lose data by default.** Destructive changes are rejected unless opted in. A plan and a refusal show an approval code for each one, and `withApprovedChange(code)` approves that one change of that object, from its old definition to its new one, whatever namespace or rows it applies to. Approvals as a whole, per kind of change (`column:alter`) or per object also exist, but stay valid for later changes; unexpected objects are reported by default (opt-in `prune` drops them by data risk); explicit rename hints (`-- @reconciler rename` or `Builder.rename`) avoid destructive drop+create; optional `concurrentIndexes(true)` runs `CREATE`/`DROP INDEX CONCURRENTLY` post-commit; optional `ddlLockTimeout` and `stagedConstraints(true)` keep applied DDL from blocking a busy table for long; `statementTimeout` bounds every statement, also index builds and validations after the commit; external dependents are detected before apply, not discovered as mid-apply errors.
 - **Converge and verify.** After applying, the catalog is re-read and every applied object is proven to match its desired definition; re-running on a converged schema reports `UP_TO_DATE`. `MultiNamespaceReconciler` coordinates multi-schema runs in order.
 
 ## Dialect status
@@ -43,7 +43,7 @@ SQLite's ordinary target namespace is `main` (passed explicitly as the reconcile
 
 ## Verifying a download
 
-Releases after 0.12.2 are built, signed and published by [one workflow](.github/workflows/release.yml) on GitHub. It signs every Maven, npm and Go package with a [GitHub artifact attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations), which ties the file to the commit and the workflow run it was built from. Versions up to 0.12.2 are not signed.
+Releases after 0.12.2 are built, signed and published by [one workflow](.github/workflows/release.yml) on GitHub. It signs every file it publishes with a [GitHub artifact attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations), which ties the file to the commit and the workflow run it was built from. Versions up to 0.12.2 are not signed, and of 0.12.3 only the packages are, not the indexes.
 
 Package managers do not check these signatures. To check a downloaded file yourself, use the [GitHub CLI](https://cli.github.com), signed in to any account:
 
@@ -51,7 +51,7 @@ Package managers do not check these signatures. To check a downloaded file yours
 gh attestation verify schema-reconciler-core-<version>.jar --repo EpicQuest-Studios/schema-reconciler --signer-workflow EpicQuest-Studios/schema-reconciler/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
-The same command works for the `.pom`, `.tgz`, `.mod` and `.zip` files. The signatures are also recorded in Sigstore's public transparency log.
+The same command works for all other files, such as `.pom`, `.tgz`, `.mod`, `.zip` and the indexes (`maven-metadata.xml`, npm's package index, Go's `list` and `@latest`). Every release replaces the indexes, so only the current ones can be downloaded and checked. The signatures are also recorded in Sigstore's public transparency log.
 
 ## Repository layout
 

@@ -11,8 +11,8 @@ import type { ReconcileReport } from "./ReconcileReport.ts";
  */
 export class MultiReconcileReport {
     readonly outcome: ReconcileOutcome;
-    readonly reports: ReadonlyMap<string, ReconcileReport>;
     readonly elapsed: Duration;
+    readonly #reports: ReadonlyMap<string, ReconcileReport>;
 
     constructor(outcome: ReconcileOutcome,
                 reports: ReadonlyMap<string, ReconcileReport>,
@@ -23,9 +23,13 @@ export class MultiReconcileReport {
             }
         }
         this.outcome = outcome;
-        this.reports = new Map(reports);
+        this.#reports = new Map(reports);
         this.elapsed = elapsed;
-        Object.freeze(this.reports);
         Object.freeze(this);
+    }
+
+    /** The report of every namespace; a copy. */
+    get reports(): ReadonlyMap<string, ReconcileReport> {
+        return new Map(this.#reports);
     }
 }

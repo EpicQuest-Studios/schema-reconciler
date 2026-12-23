@@ -448,11 +448,13 @@ export class PlanBuilder {
      * A rename leaves the names the database derived from the old one: a
      * primary key a_pkey, a sequence a_id_seq. Creating the desired one beside
      * it fails, or starts its ids again at 1, so the script has to say that it
-     * is the same object.
+     * is the same object. That goes for every sequence a column takes its
+     * default from, owned or not, unless the old one is retired.
      */
     private requireHintsForAutomaticNames(newIds: ObjectMap<ObjectId>): void {
         const { actual, desired } = this;
         const taken = new ObjectSet(newIds.values());
+        const retired = new ObjectSet(this.retireTargets);
         const childrenOf = (id: ObjectId, snapshot: SchemaSnapshot): ObjectId[] =>
                 ANNOTATIONS.has(id.kind) ? []
                         : id.parent === undefined
@@ -460,11 +462,13 @@ export class PlanBuilder {
                                 child.kind === ObjectKind.PRIMARY_KEY && child.parent === id.name)
                         : id.kind !== ObjectKind.COLUMN ? []
                         : [...this.dialect.coveredChildren?.(new Difference(id, DifferenceType.MISSING,
-                                snapshot.objects.get(id)!.definition, undefined), snapshot) ?? []]
+                                snapshot.objects.get(id)!.definition, undefined), snapshot) ?? [],
+                            ...[...snapshot.objects.get(id)!.dependsOn].filter(on => on.kind === ObjectKind.SEQUENCE)]
                                 .filter(child => !child.equals(id));
         for (const [from, to] of [...newIds].sort((a, b) => ObjectIds.ORDER(a[0], b[0]))) {
             const kept = childrenOf(from, actual).filter(id => !desired.objects.has(id) && !newIds.has(id)
-                    && !(id.kind === ObjectKind.PRIMARY_KEY && this.approvedDrops.has(id)))
+                    && !(id.kind === ObjectKind.PRIMARY_KEY && this.approvedDrops.has(id))
+                    && !retired.has(id))
                     .sort(ObjectIds.ORDER);
             const wanted = childrenOf(to, desired).filter(id => !actual.objects.has(id) && !taken.has(id))
                     .sort(ObjectIds.ORDER);

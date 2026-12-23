@@ -51,6 +51,10 @@ public final class PostgreSqlDialect implements Dialect {
     private static final Map<Connection, String> SESSION_PATHS =
             Collections.synchronizedMap(new IdentityHashMap<>());
 
+    /** The statement_timeout a session had before {@link #bindDeferredStatementTimeout}. */
+    private static final Map<Connection, String> SESSION_TIMEOUTS =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+
     /** Creates the dialect — stateless, safe to share. */
     public PostgreSqlDialect() {
     }
@@ -140,21 +144,22 @@ public final class PostgreSqlDialect implements Dialect {
             rs.next();
             SESSION_PATHS.put(connection, rs.getString(1));
         }
-        setSearchPath(connection, PgIdentifiers.quote(namespace));
+        setSessionSetting(connection, "search_path", PgIdentifiers.quote(namespace));
     }
 
     @Override
     public void unbindDeferredNamespace(Connection connection) throws SQLException {
         final var path = SESSION_PATHS.remove(connection);
         if (path != null) {
-            setSearchPath(connection, path);
+            setSessionSetting(connection, "search_path", path);
         }
     }
 
-    private static void setSearchPath(Connection connection, String path) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('search_path', ?, false)")) {
-            ps.setString(1, path);
+    private static void setSessionSetting(Connection connection, String name, String value)
+            throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config(?, ?, false)")) {
+            ps.setString(1, name);
+            ps.setString(2, value);
             ps.execute();
         }
     }
@@ -198,6 +203,24 @@ public final class PostgreSqlDialect implements Dialect {
     public void statementTimeout(Connection connection, Duration timeout) throws SQLException {
         try (Statement s = connection.createStatement()) {
             s.execute("SET LOCAL statement_timeout = '" + millisBounded(timeout) + "ms'");
+        }
+    }
+
+    @Override
+    public void bindDeferredStatementTimeout(Connection connection, Duration timeout) throws SQLException {
+        try (Statement s = connection.createStatement();
+                ResultSet rs = s.executeQuery("SELECT current_setting('statement_timeout')")) {
+            rs.next();
+            SESSION_TIMEOUTS.put(connection, rs.getString(1));
+        }
+        setSessionSetting(connection, "statement_timeout", millisBounded(timeout) + "ms");
+    }
+
+    @Override
+    public void unbindDeferredStatementTimeout(Connection connection) throws SQLException {
+        final var timeout = SESSION_TIMEOUTS.remove(connection);
+        if (timeout != null) {
+            setSessionSetting(connection, "statement_timeout", timeout);
         }
     }
 

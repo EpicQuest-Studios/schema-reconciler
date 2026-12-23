@@ -166,7 +166,7 @@ public record ReconcilePolicy(
     }
 
     /**
-     * Approves one exact {@code DESTRUCTIVE} change by its
+     * Approves one {@code DESTRUCTIVE} change of one object by its
      * {@code PlannedChange.approvalCode}, whatever the other entries say. A
      * change from or to another definition has another code.
      */

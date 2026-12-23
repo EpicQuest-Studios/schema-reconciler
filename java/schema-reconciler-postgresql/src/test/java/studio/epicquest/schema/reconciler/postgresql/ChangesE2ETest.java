@@ -9,6 +9,7 @@ import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -22,17 +23,21 @@ import org.junit.jupiter.api.Test;
 import studio.epicquest.schema.reconciler.ApplyException;
 import studio.epicquest.schema.reconciler.Decision;
 import studio.epicquest.schema.reconciler.DesiredState;
+import studio.epicquest.schema.reconciler.HookPhase;
 import studio.epicquest.schema.reconciler.PolicyViolationException;
 import studio.epicquest.schema.reconciler.ReconcileOutcome;
 import studio.epicquest.schema.reconciler.ReconcilePolicy;
 import studio.epicquest.schema.reconciler.ReconcileReport;
+import studio.epicquest.schema.reconciler.SchemaHook;
 import studio.epicquest.schema.reconciler.SchemaReconciler;
+import studio.epicquest.schema.reconciler.SchemaReconcilerException;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
 import studio.epicquest.schema.reconciler.model.ChangeSafety;
 import studio.epicquest.schema.reconciler.model.LockLevel;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
+import studio.epicquest.schema.reconciler.spi.Dialect;
 
 /**
  * The 0.12 block of FeatureE2E.test.ts on a live PostgreSQL: changes that used
@@ -413,10 +418,15 @@ class ChangesE2ETest {
             + " RETURNS text IMMUTABLE LANGUAGE sql AS 'SELECT upper($1)';"
             + " CREATE UNIQUE INDEX i ON t (up(name))";
 
-    /** Runs {@code run} on one reused session and checks the search_path it leaves behind. */
+    /** Runs {@code run} on one reused session and checks the settings it leaves behind. */
     private void onPooledSession(Consumer<SchemaReconciler> run) throws SQLException {
+        onSession(pool -> run.accept(
+                reconciler(INDEXED, DEFAULTS).dataSource(pool).concurrentIndexes(true).build()));
+    }
+
+    private void onSession(Consumer<DataSource> run) throws SQLException {
         try (var real = ds.getConnection(); var s = real.createStatement()) {
-            s.execute("SET search_path = pg_catalog, \"$user\"");
+            s.execute("SET search_path = pg_catalog, \"$user\"; SET statement_timeout = '7min'");
             final var reused = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[] {Connection.class}, (proxy, method, args) -> {
                         if (method.getName().equals("close")) {
@@ -430,10 +440,11 @@ class ChangesE2ETest {
                     });
             final var pool = (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[] {DataSource.class}, (proxy, method, args) -> reused);
-            run.accept(reconciler(INDEXED, DEFAULTS).dataSource(pool).concurrentIndexes(true).build());
-            try (var rs = s.executeQuery("SELECT current_setting('search_path')")) {
+            run.accept(pool);
+            try (var rs = s.executeQuery("SELECT current_setting('search_path') || ' '"
+                    + " || current_setting('statement_timeout')")) {
                 rs.next();
-                assertEquals("pg_catalog, \"$user\"", rs.getString(1));
+                assertEquals("pg_catalog, \"$user\" 7min", rs.getString(1));
             }
         }
     }
@@ -451,6 +462,75 @@ class ChangesE2ETest {
         onPooledSession(r -> {
             final var e = assertThrows(ApplyException.class, r::reconcile);
             assertTrue(e.getMessage().contains("could not create unique index"), e.getMessage());
+        });
+    }
+
+    // ---- 5.1: statementTimeout after the commit --------------------------------
+
+    // The limit also covers catalog reads, and a concurrent build waits for other
+    // transactions of the database, so both waits are far from the limit.
+    private static final String SLOW = "CREATE FUNCTION slow(int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql"
+            + " AS 'BEGIN PERFORM pg_sleep($1); RETURN true; END'; CREATE TABLE t (v int";
+
+    private void timesOutThenCompletes(String script) throws SQLException {
+        reconciler(SLOW + ")", DEFAULTS).build().reconcile();
+        execute("INSERT INTO " + ns + ".t VALUES (60)");
+        final var run = reconciler(script, DEFAULTS).stagedConstraints(true).concurrentIndexes(true);
+        onSession(pool -> {
+            final var e = assertThrows(ApplyException.class, run.dataSource(pool)
+                    .statementTimeout(Duration.ofSeconds(5)).build()::reconcile);
+            assertTrue(e.getMessage().contains("statement timeout"), e.getMessage());
+        });
+        execute("UPDATE " + ns + ".t SET v = 0");
+        onSession(pool -> assertEquals(ReconcileOutcome.RECONCILED, run.dataSource(pool)
+                .statementTimeout(Duration.ofSeconds(120)).build().reconcile().outcome()));
+        assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(script, DEFAULTS).build().reconcile().outcome());
+    }
+
+    @Test
+    void statementTimeoutBoundsAConstraintValidationAndALaterRunCompletesIt() throws Exception {
+        timesOutThenCompletes(SLOW + ", CONSTRAINT c CHECK (slow(v)))");
+    }
+
+    @Test
+    void statementTimeoutBoundsAConcurrentIndexBuildAndALaterRunCompletesIt() throws Exception {
+        timesOutThenCompletes(SLOW + "); CREATE INDEX i ON t (slow(v))");
+    }
+
+    @Test
+    void statementTimeoutBoundsTheCheckAfterTheCommitAndPostCommitHooks() throws Exception {
+        reconciler("CREATE TABLE t (v int)", DEFAULTS).build().reconcile();
+        final var seen = new ArrayList<String>();
+        final var look = SchemaHook.of("look", HookPhase.POST_COMMIT, context -> {
+            try (var s = context.connection().createStatement();
+                    var rs = s.executeQuery("SHOW statement_timeout")) {
+                rs.next();
+                seen.add(rs.getString(1));
+            }
+        });
+        final var script = "CREATE TABLE t (v int, CONSTRAINT c CHECK (v > 0)";
+        onSession(pool -> reconciler(script + ")", DEFAULTS).dataSource(pool).stagedConstraints(true)
+                .statementTimeout(Duration.ofSeconds(5)).hook(look).build().reconcile());
+        assertEquals(List.of("5s"), seen);
+        final var slow = (Dialect) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {Dialect.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("readSnapshot")) {
+                        try (var s = ((Connection) args[0]).createStatement()) {
+                            s.execute("SELECT pg_sleep(60) FROM pg_constraint WHERE conrelid = to_regclass('"
+                                    + ns + ".t') AND conname = 'd' AND convalidated");
+                        }
+                    }
+                    try {
+                        return method.invoke(dialect, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        onSession(pool -> {
+            final var e = assertThrows(SchemaReconcilerException.class,
+                    reconciler(script + ", CONSTRAINT d CHECK (v > 1))", DEFAULTS).dialect(slow).dataSource(pool)
+                    .stagedConstraints(true).statementTimeout(Duration.ofSeconds(5)).build()::reconcile);
+            assertTrue(String.valueOf(e.getCause()).contains("statement timeout"), String.valueOf(e.getCause()));
         });
     }
 

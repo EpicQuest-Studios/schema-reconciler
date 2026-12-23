@@ -64,6 +64,11 @@ var plan = reconciler.plan();
 Files.writeString(Path.of("schema-plan.sql"), plan.toSql());
 ```
 
+Limit how long a statement may run on PostgreSQL with `statementTimeout`. It covers every statement of the run,
+also the index builds of `concurrentIndexes(true)` and the validations of `stagedConstraints(true)`, which run after the
+main changes are committed. If one of those takes too long, the run fails but the main changes stay. Run it
+again with a higher limit to complete the rest.
+
 Save a plan and apply it later:
 
 ```java
@@ -88,9 +93,11 @@ var policy = ReconcilePolicy.defaults().withPrune(true)
 ```
 
 A change from another old definition or to another new one has another code and is refused again. Codes that
-no longer match anything do no harm, so they can stay in the policy. Three limits:
+no longer match anything do no harm, so they can stay in the policy. A partition that is dropped with its
+table has its own code. Limits:
 
 - A code covers definitions, not rows. It does not notice that a table has gained data.
+- It does not tell which comments, grants and owners go with a dropped object. The plan's differences do.
 - An exact repetition of the same change matches the same code again.
 - The namespace is not part of the code, so a code from staging also works in production. To approve a
   change in one namespace only, set the policy for that namespace only.

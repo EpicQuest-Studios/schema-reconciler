@@ -762,6 +762,9 @@ public final class PgRender {
                 final var owned = want.attributes().get(PgCatalog.OWNED_SQL);
                 if (owned != null) {
                     statements.add(bind(owned, ns));
+                } else if (difference.actual().map(Definition::canonical)
+                        .orElse("").contains(";owned_by=")) {
+                    statements.add(bind("ALTER SEQUENCE " + seqRef(id) + " OWNED BY NONE", ns));
                 }
                 // persistence is not an ALTER SEQUENCE option — it has its own
                 // SET LOGGED/UNLOGGED form (since PostgreSQL 10)

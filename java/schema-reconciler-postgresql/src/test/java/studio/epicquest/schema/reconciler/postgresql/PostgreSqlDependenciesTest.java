@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
@@ -16,6 +17,7 @@ import studio.epicquest.schema.reconciler.ReconcileOutcome;
 import studio.epicquest.schema.reconciler.ReconcilePolicy;
 import studio.epicquest.schema.reconciler.Decision;
 import studio.epicquest.schema.reconciler.SchemaReconciler;
+import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 
@@ -355,26 +357,22 @@ class PostgreSqlDependenciesTest {
     }
 
     @Test
-    @DisplayName("a sequence bound to a publication is detected on PostgreSQL 19 (5.4)")
-    void sequencePublicationBindingDetected() throws Exception {
-        int major;
-        try (var conn = ds.getConnection()) {
-            major = conn.getMetaData().getDatabaseMajorVersion();
-        }
-        assumeTrue(major >= 19, "pg_publication_sequences exists on PostgreSQL 19+");
+    @DisplayName("a publication of everything belongs to no namespace, not even through"
+            + " the tables it excludes on PostgreSQL 19+ (5.4)")
+    void publicationOfEverythingBelongsToNoNamespace() throws Exception {
+        assumeTrue(PgTestDatabase.serverMajor(ds) >= 19, "EXCEPT and ALL SEQUENCES exist on PostgreSQL 19+");
         final var ns = namespace();
+        final var table = dialect.quoteIdentifier(ns) + ".t";
         try {
-            PgTestDatabase.execute(ds, "CREATE SEQUENCE " + dialect.quoteIdentifier(ns) + ".sq");
-            PgTestDatabase.execute(ds, "CREATE PUBLICATION dep_pub FOR SEQUENCE "
-                    + dialect.quoteIdentifier(ns) + ".sq");
+            PgTestDatabase.execute(ds, "CREATE TABLE " + table + " (id serial)");
+            // published updates and deletes would need a replica identity in all other tests
+            PgTestDatabase.execute(ds, "CREATE PUBLICATION dep_pub FOR ALL TABLES EXCEPT (TABLE "
+                    + table + "), ALL SEQUENCES WITH (publish = 'insert')");
             try (var conn = ds.getConnection()) {
                 conn.setAutoCommit(false);
-                final var snapshot = dialect.readSnapshot(conn, ns);
-                assertTrue(snapshot.objects().keySet().stream()
-                                .anyMatch(id -> id.kind() == ObjectKind.PUBLICATION
-                                        && id.name().equals("dep_pub")),
-                        "sequence publication binding missing: "
-                                + snapshot.objects().keySet());
+                assertEquals(List.of("COLUMN t.id", "SEQUENCE t_id_seq", "TABLE t"),
+                        dialect.readSnapshot(conn, ns).objects().keySet().stream()
+                                .map(ObjectId::toString).sorted().toList());
             }
         } finally {
             PgTestDatabase.execute(ds, "DROP PUBLICATION IF EXISTS dep_pub");

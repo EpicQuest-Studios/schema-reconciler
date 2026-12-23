@@ -25,9 +25,15 @@ const LOCK_KEY_PREFIX = "studio.epicquest.schema.reconciler:";
 const NAMESPACE_LOCKS = new WeakMap<SqlConnection, string>();
 /** The search_path a session had before {@code bindDeferredNamespace}. */
 const SESSION_PATHS = new WeakMap<SqlConnection, string>();
+/** The statement_timeout a session had before {@code bindDeferredStatementTimeout}. */
+const SESSION_TIMEOUTS = new WeakMap<SqlConnection, string>();
 
 async function setSearchPath(connection: SqlConnection, path: string): Promise<void> {
     await connection.query("SELECT set_config('search_path', $1, false)", [path]);
+}
+
+async function setStatementTimeout(connection: SqlConnection, timeout: string): Promise<void> {
+    await connection.query("SELECT set_config('statement_timeout', $1, false)", [timeout]);
 }
 
 const CREATE_EXTENSION = /^\s*CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")*"|[\w-]+)/i;
@@ -172,6 +178,21 @@ export class PostgreSqlDialect implements Dialect {
     async statementTimeout(connection: SqlConnection, timeout: Duration): Promise<void> {
         await connection.execute("SET LOCAL statement_timeout = '"
                 + millisBounded(timeout) + "ms'");
+    }
+
+    async bindDeferredStatementTimeout(connection: SqlConnection, timeout: Duration): Promise<void> {
+        const [row] = await connection.query<{ timeout: string }>(
+                "SELECT current_setting('statement_timeout') AS timeout");
+        SESSION_TIMEOUTS.set(connection, row!.timeout);
+        await setStatementTimeout(connection, millisBounded(timeout) + "ms");
+    }
+
+    async unbindDeferredStatementTimeout(connection: SqlConnection): Promise<void> {
+        const timeout = SESSION_TIMEOUTS.get(connection);
+        SESSION_TIMEOUTS.delete(connection);
+        if (timeout !== undefined) {
+            await setStatementTimeout(connection, timeout);
+        }
     }
 
     // ---- A.3 scratch namespace ----------------------------------------------

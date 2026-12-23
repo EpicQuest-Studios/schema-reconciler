@@ -866,7 +866,9 @@ func sortedKeys(ids map[model.ObjectId]model.ObjectId) []model.ObjectId {
 // requireHintsForAutomaticNames: a rename leaves the names the database
 // derived from the old one, such as a primary key a_pkey or a sequence
 // a_id_seq. Creating the desired one beside it fails, or starts its ids again
-// at 1, so the script has to say that it is the same object.
+// at 1, so the script has to say that it is the same object. That goes for
+// every sequence a column takes its default from, owned or not, unless the old
+// one is retired.
 func (pb *planBuilder) requireHintsForAutomaticNames(newIDs map[model.ObjectId]model.ObjectId) error {
 	taken := model.NewObjectSet()
 	for _, to := range newIDs {
@@ -881,7 +883,8 @@ func (pb *planBuilder) requireHintsForAutomaticNames(newIDs map[model.ObjectId]m
 		}
 		for _, old := range pb.automaticallyNamed(from, pb.actual) {
 			if _, moved := newIDs[old]; moved || contains(pb.desired, old) ||
-				old.Kind == model.KindPrimaryKey && pb.approvedDrops.Has(old) {
+				old.Kind == model.KindPrimaryKey && pb.approvedDrops.Has(old) ||
+				slices.Contains(pb.retireTargets, old) {
 				continue
 			}
 			i := slices.IndexFunc(wanted, func(id model.ObjectId) bool { return id.Kind == old.Kind })
@@ -921,6 +924,11 @@ func (pb *planBuilder) automaticallyNamed(id model.ObjectId, snapshot model.Sche
 			Type: model.DifferenceMissing, Expected: definitionIn(snapshot, id)}, snapshot) {
 			if child != id {
 				out = append(out, child)
+			}
+		}
+		for on := range snapshot.Objects[id].DependsOn {
+			if on.Kind == model.KindSequence && !slices.Contains(out, on) {
+				out = append(out, on)
 			}
 		}
 	}

@@ -124,11 +124,21 @@ type DeferredNamespaceBinder interface {
 }
 
 // StatementTimeoutSetter bounds how long any single statement may run during
-// a run (spec 6.1 — e.g. SET LOCAL statement_timeout). Called once after the
-// namespace lock is acquired, so it never bounds the lock wait itself.
-// Default: no-op.
+// a run (spec 6.1 — e.g. SET LOCAL statement_timeout). Called after the
+// namespace lock is acquired, so it never bounds the lock wait itself, and
+// again in every later transaction before the final commit. Default: no-op.
 type StatementTimeoutSetter interface {
 	SetStatementTimeout(ctx context.Context, conn Conn, timeout time.Duration) error
+}
+
+// DeferredStatementTimeoutBinder applies the same bound to what runs after the
+// commit (spec 5.1): the non-transactional phase, its verification and
+// post-commit hooks. A transaction-scoped setting has no effect there.
+// UnbindDeferredStatementTimeout restores the session's own setting; the core
+// calls it on every exit path, outside a transaction. Default: no-op.
+type DeferredStatementTimeoutBinder interface {
+	BindDeferredStatementTimeout(ctx context.Context, conn Conn, timeout time.Duration) error
+	UnbindDeferredStatementTimeout(ctx context.Context, conn Conn) error
 }
 
 // AccessChecker verifies that the run's user holds the privileges a

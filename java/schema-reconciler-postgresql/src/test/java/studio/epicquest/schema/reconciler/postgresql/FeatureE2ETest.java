@@ -484,6 +484,41 @@ class FeatureE2ETest {
         }
     }
 
+    private static String sequenced(String table, boolean owned) {
+        return (owned ? "CREATE TABLE $t (id serial, v int)" : "CREATE SEQUENCE $t_id_seq AS integer;"
+                + " CREATE TABLE $t (id int NOT NULL DEFAULT nextval('$t_id_seq'), v int)").replace("$t", table);
+    }
+
+    @Test
+    void aTableRenameNamesTheHintForASequenceThatItsColumnDoesNotOwn() throws Exception {
+        final var policy = ReconcilePolicy.defaults().withDestructive(Decision.APPLY);
+        for (final var owned : List.of(List.of(true, false), List.of(false, true), List.of(false, false))) {
+            for (final var answer : Map.of("rename SEQUENCE a_id_seq -> b_id_seq", 3,
+                    "retire SEQUENCE a_id_seq", 1).entrySet()) {
+                final var ns = namespace();
+                try {
+                    reconciler(ns, sequenced("a", owned.get(0))).build().reconcile();
+                    execute("INSERT INTO " + q(ns, "a") + " (v) VALUES (1), (2)");
+                    final var after = sequenced("b", owned.get(1));
+                    final var script = "-- @reconciler rename TABLE a -> b\n" + after;
+                    final var e = assertThrows(PlanningException.class, reconciler(ns, script).build()::plan);
+                    assertTrue(e.getMessage().endsWith(
+                            "add \"-- @reconciler rename SEQUENCE a_id_seq -> b_id_seq\""), e.getMessage());
+                    reconciler(ns, "-- @reconciler " + answer.getKey() + "\n" + script, policy).build().reconcile();
+                    assertEquals(ReconcileOutcome.UP_TO_DATE,
+                            reconciler(ns, after).build().reconcile().outcome());
+                    try (var c = ds.getConnection(); var s = c.createStatement(); var rs = s.executeQuery(
+                            "INSERT INTO " + q(ns, "b") + " (v) VALUES (3) RETURNING id")) {
+                        rs.next();
+                        assertEquals(answer.getValue(), rs.getInt(1), answer.getKey());
+                    }
+                } finally {
+                    drop(ns);
+                }
+            }
+        }
+    }
+
     private void renameAndInsert(String before, String script, String table, String column) throws Exception {
         final var ns = namespace();
         try {
@@ -570,7 +605,13 @@ class FeatureE2ETest {
                 new ColumnRename("CREATE TABLE t (v int UNIQUE)",
                         "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int UNIQUE)", 2),
                 new ColumnRename("CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
-                        "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3))) {
+                        "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3),
+                new ColumnRename("CREATE TABLE t (a int, b int); CREATE STATISTICS s ON a, b FROM t",
+                        "-- @reconciler rename COLUMN t.a -> z\n-- @reconciler rename STATISTICS s -> \"R\"\nCREATE TABLE t (z int, b int); CREATE STATISTICS \"R\" ON z, b FROM t", 2),
+                new ColumnRename("CREATE TABLE t (a int, b int); CREATE STATISTICS t_a_b_stat (mcv) ON a, b FROM t",
+                        "-- @reconciler rename COLUMN t.a -> z\nCREATE TABLE t (z int, b int); CREATE STATISTICS t_z_b_stat (mcv) ON z, b FROM t", 2),
+                new ColumnRename("CREATE TABLE t (a int, b int); CREATE STATISTICS t_a_expr_stat ON a, (b + 1) FROM t",
+                        "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.a -> u.c\nCREATE TABLE u (c int, b int); CREATE STATISTICS u_c_expr_stat ON c, (b + 1) FROM u", 3))) {
             final var ns = namespace();
             try {
                 reconciler(ns, c.before()).build().reconcile();

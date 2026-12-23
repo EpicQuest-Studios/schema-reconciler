@@ -55,15 +55,28 @@ export interface Dialect {
 
     /**
      * Bounds how long any single statement may run during this run (for
-     * example {@code SET LOCAL statement_timeout} on PostgreSQL). Called once
-     * on the target connection after the namespace lock is acquired, so it
-     * never bounds the lock wait itself, and again on the scratch connection
+     * example {@code SET LOCAL statement_timeout} on PostgreSQL). Called on
+     * the target connection after the namespace lock is acquired, so it never
+     * bounds the lock wait itself, again in every later transaction before
+     * the final commit, and on the scratch connection
      * when a separate {@code scratchDataSource} is configured, so the desired
      * script and scratch snapshot read stay bounded there too. Adopters use
      * it to cap the time applied DDL — and the catalog reads around it — can
      * hold locks. A dialect that cannot express the bound leaves it a no-op.
      */
     statementTimeout?(connection: SqlConnection, timeout: Duration): Promise<void>;
+
+    /**
+     * Applies the same bound to what runs after the commit (5.1): the
+     * non-transactional phase, its verification and {@code POST_COMMIT} hooks.
+     * A transaction-scoped setting has no effect there.
+     * {@link unbindDeferredStatementTimeout} restores the session's own
+     * setting; the core calls it on every exit path, outside a transaction.
+     * Implement both or neither.
+     */
+    bindDeferredStatementTimeout?(connection: SqlConnection, timeout: Duration): Promise<void>;
+
+    unbindDeferredStatementTimeout?(connection: SqlConnection): Promise<void>;
 
     /**
      * Bounds how long a statement of the current transaction may wait for a

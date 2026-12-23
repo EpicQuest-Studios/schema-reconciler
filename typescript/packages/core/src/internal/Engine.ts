@@ -485,6 +485,7 @@ export class Engine {
             await session.autoCommit(true);
             const phase1Count = applied.length;
             try {
+                await session.boundDeferredStatements();
                 if (deferred.length > 0) {
                     await session.inDeferredNamespace(async () => {
                         for (const change of deferred) {
@@ -999,6 +1000,7 @@ class Session {
     /** Whether this run has committed anything; it can then no longer start over. */
     committed = false;
     private restoreAutoCommit = false;
+    private deferredBound = false;
     private closed = false;
 
     private constructor(dialect: Dialect, conn: SqlConnection, config: SessionConfig) {
@@ -1069,6 +1071,21 @@ class Session {
     private async boundStatements(): Promise<void> {
         if (this.config.statementTimeout !== undefined) {
             await this.dialect.statementTimeout?.(this.conn, this.config.statementTimeout);
+        }
+    }
+
+    /** Keeps the bound after the commit; {@link close} restores the session's own setting. */
+    async boundDeferredStatements(): Promise<void> {
+        if (this.config.statementTimeout === undefined
+                || this.dialect.bindDeferredStatementTimeout === undefined) {
+            return;
+        }
+        this.deferredBound = true;
+        try {
+            await this.dialect.bindDeferredStatementTimeout(this.conn, this.config.statementTimeout);
+        } catch (e) {
+            throw new SchemaReconcilerException("namespace '" + this.config.namespace
+                    + "': could not bound the statement time", e);
         }
     }
 
@@ -1202,6 +1219,16 @@ class Session {
                 await this.conn.rollback();
             } catch (e) {
                 warn("rollback failed: " + messageOf(e));
+            }
+            if (this.deferredBound) {
+                try {
+                    // in a transaction, a later rollback would undo the restore
+                    await this.conn.setAutoCommit(true);
+                    await this.dialect.unbindDeferredStatementTimeout!(this.conn);
+                    await this.conn.setAutoCommit(false);
+                } catch (e) {
+                    warn("restoring the session's statement timeout failed: " + messageOf(e));
+                }
             }
             try {
                 await this.dialect.releaseLock(this.conn, namespace);

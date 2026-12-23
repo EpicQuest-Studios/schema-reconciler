@@ -1,8 +1,8 @@
 name: release
 
-# Builds the Java, TypeScript and Go packages of main on GitHub, signs them
-# with a GitHub artifact attestation, and publishes them to gh-pages with the
-# tags v<version> and go/v<version>. Without `publish` it is a rehearsal:
+# Builds the Java, TypeScript and Go packages of main on GitHub, signs
+# every file with a GitHub artifact attestation, and publishes them to gh-pages
+# with the tags v<version> and go/v<version>. Without `publish` it is a rehearsal:
 # everything up to the signature, and nothing leaves the run.
 #
 # A version that main does not have yet takes two runs. The signatures and
@@ -180,7 +180,7 @@ jobs:
             echo "::error::gh-pages has changed since the build: run the release again"; exit 1
           fi
           .github/scripts/check-release.sh origin/gh-pages release-pages "$VERSION" "$SUMS"
-      - name: Sign the packages
+      - name: Sign the packages and indexes
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ${{ env.SUMS }}
@@ -208,13 +208,17 @@ jobs:
               -o /dev/null 2>/dev/null && break
             sleep 10
           done
-          while read -r _ path; do
-            curl -fsS --retry 5 --retry-all-errors --create-dirs -o "$path" "$SITE/$path?run=$GITHUB_RUN_ID"
-          done < "$SUMS"
-          sha256sum --check --quiet "$SUMS"
-          while read -r _ path; do
-            gh attestation verify "$path" --repo "$GITHUB_REPOSITORY" \
+          fetch() { # npm's index has a % in its file name
+            curl -fsS --retry 5 --retry-all-errors --create-dirs -o "$1" "$SITE/${1//%/%25}?run=$GITHUB_RUN_ID"
+          }
+          verify() {
+            gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-digest "$GITHUB_SHA" >/dev/null
-            echo "verified $path"
-          done < "$SUMS"
+            echo "verified $1"
+          }
+          export -f fetch verify
+          each() { cut -d' ' -f3- "$SUMS" | tr '\n' '\0' | xargs -0 -n 1 -P 8 bash -ec "$1 \"\$0\""; }
+          each fetch
+          sha256sum --check --quiet "$SUMS"
+          each verify
