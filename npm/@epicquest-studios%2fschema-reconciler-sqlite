@@ -1,7 +1,7 @@
 {
   "name": "@epicquest-studios/schema-reconciler-sqlite",
   "dist-tags": {
-    "latest": "0.13.0"
+    "latest": "0.14.0"
   },
   "versions": {
     "0.11.0": {
@@ -339,16 +339,73 @@
         "shasum": "cdf5c3c938f95bd64a0599f55fa6ed42c769efcd",
         "unpackedSize": 121806
       }
+    },
+    "0.14.0": {
+      "name": "@epicquest-studios/schema-reconciler-sqlite",
+      "version": "0.14.0",
+      "description": "SQLite 3.37+ dialect for the schema reconciler (TypeScript binding of SPEC.md).",
+      "license": "Apache-2.0",
+      "type": "module",
+      "exports": {
+        ".": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.js"
+        }
+      },
+      "files": [
+        "dist"
+      ],
+      "publishConfig": {
+        "registry": "https://epicquest-studios.github.io/schema-reconciler/npm"
+      },
+      "engines": {
+        "node": ">=22.18"
+      },
+      "dependencies": {
+        "@epicquest-studios/schema-reconciler-core": "0.14.0"
+      },
+      "scripts": {
+        "build": "tsc -p tsconfig.build.json",
+        "test": "node --test",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
+      },
+      "devDependencies": {
+        "@epicquest-studios/schema-reconciler-tck": "0.14.0"
+      },
+      "repository": {
+        "type": "git",
+        "url": "https://github.com/EpicQuest-Studios/schema-reconciler",
+        "directory": "typescript/packages/sqlite"
+      },
+      "bugs": "https://github.com/EpicQuest-Studios/schema-reconciler/issues",
+      "keywords": [
+        "schema",
+        "migration",
+        "reconciler",
+        "declarative",
+        "ddl",
+        "database",
+        "sqlite"
+      ],
+      "homepage": "https://github.com/EpicQuest-Studios/schema-reconciler#readme",
+      "sideEffects": false,
+      "dist": {
+        "tarball": "https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-sqlite-0.14.0.tgz",
+        "integrity": "sha512-0/pRTatWPa6yO4suw6qs3Mv37mtbY5boJoRQ/riWCttxBEj1NTeL2EnlBScYfY3Hr7t4L/F3k/1+3w8pQtfX8A==",
+        "shasum": "928ff85e154693bfd6c0e6bb659eb6ee7429baac",
+        "unpackedSize": 126842
+      }
     }
   },
   "time": {
     "created": "2026-12-01T15:04:31.345Z",
-    "modified": "2026-12-23T17:11:25.445Z",
+    "modified": "2026-12-23T18:02:04.628Z",
     "0.11.0": "2026-12-01T18:37:01.130Z",
     "0.12.0": "2026-12-22T13:49:28.076Z",
     "0.12.1": "2026-12-22T15:53:19.145Z",
     "0.12.2": "2026-12-22T16:22:13.611Z",
     "0.12.3": "2026-12-22T17:00:52.787Z",
-    "0.13.0": "2026-12-23T17:11:25.445Z"
+    "0.13.0": "2026-12-23T17:11:25.445Z",
+    "0.14.0": "2026-12-23T18:02:04.628Z"
   }
 }
