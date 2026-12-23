@@ -18,14 +18,18 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.language }} / PostgreSQL ${{ matrix.postgres }}
+    # GitHub's job list shows only what follows the last " / " of a name.
+    name: ${{ matrix.language }} on PostgreSQL ${{ matrix.postgres }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        language: [java, typescript, go]
+        language: [Java 21, TypeScript, Go]
         postgres: [14, 15, 16, 17, 18, 19]
+        include:
+          - { language: Java 25, postgres: 14 }
+          - { language: Java 25, postgres: 19 }
     defaults:
       run:
         shell: bash
@@ -52,15 +56,15 @@ jobs:
           echo "server_version_num=$actual"
           test "$((actual / 10000))" = "$PG_VERSION"
 
-      - if: matrix.language == 'java'
+      - if: startsWith(matrix.language, 'Java')
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: 25
+          java-version: ${{ matrix.language == 'Java 25' && 25 || 21 }}
           cache: maven
           cache-dependency-path: java/**/pom.xml
 
-      - if: matrix.language == 'java'
+      - if: startsWith(matrix.language, 'Java')
         name: Java suites
         env:
           RECONCILER_TEST_URL: jdbc:postgresql://localhost:55999/rcl
@@ -68,14 +72,14 @@ jobs:
           RECONCILER_TEST_PASSWORD: rcl
         run: mvn -B -ntp -f java/pom.xml verify 2>&1 | tee test.log
 
-      - if: matrix.language == 'typescript'
+      - if: matrix.language == 'TypeScript'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: typescript/package-lock.json
 
-      - if: matrix.language == 'typescript'
+      - if: matrix.language == 'TypeScript'
         name: TypeScript suites
         working-directory: typescript
         env:
@@ -86,13 +90,13 @@ jobs:
           # SQLite has its own job below.
           npm test -w packages/core -w packages/tck -w packages/postgresql 2>&1 | tee ../test.log
 
-      - if: matrix.language == 'go'
+      - if: matrix.language == 'Go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
 
-      - if: matrix.language == 'go'
+      - if: matrix.language == 'Go'
         name: Go suites
         working-directory: go
         env:
@@ -118,20 +122,20 @@ jobs:
   # driver: the oldest one available to each, 3.53.0 (the first with
   # ALTER TABLE for constraints, and with a bug in it), and the current one.
   sqlite:
-    name: ${{ matrix.language }} / SQLite ${{ matrix.sqlite }}
+    name: ${{ matrix.language }} on SQLite ${{ matrix.sqlite }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { language: typescript, sqlite: 3.50.2, node: 22.18.0 }
-          - { language: typescript, sqlite: 3.53.0, node: 24.17.0 }
-          - { language: typescript, sqlite: 3.54.1, node: 24.24.0 }
-          - { language: go, sqlite: 3.37.2, driver: v1.14.4 }
-          - { language: go, sqlite: 3.45.1, driver: v1.29.0 }
-          - { language: go, sqlite: 3.53.0, driver: v1.50.0 }
-          - { language: go, sqlite: 3.54.1, driver: v1.62.0 }
+          - { language: TypeScript, sqlite: 3.50.2, node: 22.18.0 }
+          - { language: TypeScript, sqlite: 3.53.0, node: 24.17.0 }
+          - { language: TypeScript, sqlite: 3.54.1, node: 24.24.0 }
+          - { language: Go, sqlite: 3.37.2, driver: v1.14.4 }
+          - { language: Go, sqlite: 3.45.1, driver: v1.29.0 }
+          - { language: Go, sqlite: 3.53.0, driver: v1.50.0 }
+          - { language: Go, sqlite: 3.54.1, driver: v1.62.0 }
     env:
       # The suites fail when they run on any other version.
       RECONCILER_SQLITE_VERSION: ${{ matrix.sqlite }}
@@ -143,14 +147,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - if: matrix.language == 'typescript'
+      - if: matrix.language == 'TypeScript'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: typescript/package-lock.json
 
-      - if: matrix.language == 'typescript'
+      - if: matrix.language == 'TypeScript'
         name: TypeScript SQLite suite
         working-directory: typescript
         run: |
@@ -158,13 +162,13 @@ jobs:
           npm run build
           npm test -w packages/sqlite 2>&1 | tee ../test.log
 
-      - if: matrix.language == 'go'
+      - if: matrix.language == 'Go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
 
-      - if: matrix.language == 'go'
+      - if: matrix.language == 'Go'
         name: Go SQLite suite
         working-directory: go
         env:

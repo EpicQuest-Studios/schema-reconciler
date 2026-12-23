@@ -16,7 +16,7 @@ on:
         type: string
         # Fixed text: GitHub allows no expression here, and does not let a
         # workflow push changes to workflow files. Update it after a release.
-        default: 0.12.2
+        default: 0.13.0
       publish:
         description: Sign and release
         type: boolean
@@ -115,7 +115,7 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: 25
+          java-version: 21
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -178,6 +178,11 @@ jobs:
           git fetch --quiet "$RUNNER_TEMP/release/release.bundle" release-pages:release-pages
           if [ "$(git rev-parse release-pages^)" != "$(git rev-parse origin/gh-pages)" ]; then
             echo "::error::gh-pages has changed since the build: run the release again"; exit 1
+          fi
+          # GitHub refuses the tags if main has other workflow files by now.
+          # Found out here, nothing has been signed yet.
+          if ! git diff --quiet "$GITHUB_SHA" origin/main -- .github/workflows; then
+            echo "::error::A workflow file changed on main during the release: start a new run, re-running this one cannot work"; exit 1
           fi
           .github/scripts/check-release.sh origin/gh-pages release-pages "$VERSION" "$SUMS"
       - name: Sign the packages and indexes

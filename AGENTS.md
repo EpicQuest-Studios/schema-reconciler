@@ -4,7 +4,7 @@ Vendor-neutral, language-neutral, declarative, data-safe schema reconciler (spec
 
 ## Layout
 
-- `java/` — Maven aggregator (Java 25, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-70+, automatic module).
+- `java/` — Maven aggregator (Java 21+, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-70+, automatic module).
 - `typescript/` — npm workspaces (Node ≥ 22.18) implementing `@epicquest-studios/schema-reconciler-{core,postgresql,sqlite,tck}` under `typescript/BINDING.md`. `pg` is a PostgreSQL test-only devDep and SQLite uses built-in `node:sqlite` — third-party runtime deps are zero.
 - `go/` — Go module `github.com/EpicQuest-Studios/schema-reconciler/go` (Go ≥ 1.26) implementing `core`, `core/model`, `core/spi`, `postgresql`, `sqlite` and `tck` under `go/BINDING.md`. `pgx` and `modernc.org/sqlite` are test-only — runtime deps are zero; `go/sqlite` uses the standard-library `database/sql` surface with a caller-supplied driver.
 - `sql/postgresql/` — shared PostgreSQL catalog SQL queries loaded by Java (Maven resource), TypeScript (`dist/sql/postgresql`) and Go (`//go:embed` copy synced into `go/postgresql/internal/queries/sql/`).
@@ -56,6 +56,7 @@ Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) 
 2. Run it again with the same version and `publish` on. If `main` has another version, that run sets it everywhere (`.github/scripts/set-version.mjs`), pushes `main` and continues in a second run. That one runs all suites, builds the packages, signs every file it adds or changes with a GitHub artifact attestation, pushes `gh-pages` with the tags `v<x.y.z>` and `go/v<x.y.z>` in one step, and verifies the public files.
 3. Set the prefilled version (`inputs.version.default` in `.github/workflows/release.yml`) to the one just released and push `main`: the workflow may not change its own file. A stale one is harmless, since a released version is refused.
 
+- Don't push changes to `.github/workflows/` while a release runs: GitHub then refuses its tags. Nothing gets published, but re-running that run can't work either. Start a new one with the same version.
 - Don't publish by hand: packages built elsewhere can't be signed. The workflow runs `go/scripts/publish-pages.sh`, `mvn deploy` and `typescript/scripts/publish-pages.ts` through `.github/scripts/build-release.sh`.
 - `.github/scripts/check-release.sh` rejects a release that changes or removes a published package. The Go package must have the checksum Go computes from the `go/v<x.y.z>` tag; the build compares them.
 - Signing records the file names, checksums, commit and workflow in Sigstore's public log, permanently. The packages themselves stay on GitHub.

@@ -154,7 +154,7 @@ var scoped = SchemaReconciler.builder()
 
 ## Build
 
-Requires Java 25 and Maven 3.9+. From this directory:
+Requires Java 21 or later and Maven 3.9+. From this directory:
 
 ```bash
 mvn verify

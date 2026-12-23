@@ -51,13 +51,13 @@ class ModelRulesTest {
     }
 
     @Test
-    void compiledClassesTargetJava25WithoutPreviewFeatures() throws Exception {
+    void compiledClassesTargetJava21WithoutPreviewFeatures() throws Exception {
         final var resource = Dialect.class.getResourceAsStream("Dialect.class");
         try (var in = new DataInputStream(resource)) {
             in.readInt();
             final int minor = in.readUnsignedShort();
             final int major = in.readUnsignedShort();
-            assertEquals(69, major, "class file major version of Java 25");
+            assertEquals(65, major, "class file major version of Java 21");
             assertEquals(0, minor, "a preview class file has minor version 65535");
         }
     }

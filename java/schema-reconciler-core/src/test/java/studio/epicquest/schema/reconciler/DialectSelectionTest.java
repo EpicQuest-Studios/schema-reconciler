@@ -76,6 +76,39 @@ class DialectSelectionTest {
         public FutureCore() { super("future", true, 2); }
     }
 
+    /**
+     * Loads the provider classes itself, as an application's class path would. Those
+     * of this test belong to the core module, and ServiceLoader ignores a
+     * META-INF/services entry that names a class of a named module.
+     */
+    private static final class ProviderLoader extends URLClassLoader {
+        private final Set<String> own;
+
+        ProviderLoader(URL services, Set<String> own) {
+            super(new URL[] {services}, DialectSelectionTest.class.getClassLoader());
+            this.own = own;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!own.contains(name)) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                final var loaded = findLoadedClass(name);
+                if (loaded != null) {
+                    return loaded;
+                }
+                try (var in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                    final var bytes = in.readAllBytes();
+                    return defineClass(name, bytes, 0, bytes.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(name, e);
+                }
+            }
+        }
+    }
+
     /** Runs {@code body} with {@code providers} registered as ServiceLoader dialects. */
     private static <T> T withProviders(Supplier<T> body, Class<?>... providers) throws IOException {
         final var dir = Files.createTempDirectory("dialect-providers");
@@ -83,9 +116,10 @@ class DialectSelectionTest {
         Files.createDirectories(services);
         Files.writeString(services.resolve(Dialect.class.getName()), String.join("\n",
                 java.util.Arrays.stream(providers).map(Class::getName).toList()));
+        final var own = new java.util.HashSet<>(Set.of(Stub.class.getName()));
+        java.util.Arrays.stream(providers).map(Class::getName).forEach(own::add);
         final var previous = Thread.currentThread().getContextClassLoader();
-        try (var loader = new URLClassLoader(new URL[] {dir.toUri().toURL()},
-                DialectSelectionTest.class.getClassLoader())) {
+        try (var loader = new ProviderLoader(dir.toUri().toURL(), own)) {
             Thread.currentThread().setContextClassLoader(loader);
             return body.get();
         } finally {
