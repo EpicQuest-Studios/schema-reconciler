@@ -159,7 +159,7 @@ jobs:
       contents: write # push gh-pages and the tags
       id-token: write # prove to the signing service which workflow this is
       attestations: write # store the signatures
-      pages: write # rebuild the site: a push by a workflow may not
+      pages: write # rebuild the site if the push did not
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SUMS: ${{ github.workspace }}/SHA256SUMS
@@ -201,6 +201,13 @@ jobs:
           # All or nothing, and never over somebody else's push.
           git push --atomic origin release-pages:gh-pages \
             "refs/tags/v$VERSION" "refs/tags/go/v$VERSION"
+          # The push starts a build of the site, although GitHub's documentation
+          # says a workflow's push does not. Ask for one only if none started.
+          for _ in $(seq 1 6); do
+            sleep 5
+            built=$(gh api "repos/$GITHUB_REPOSITORY/pages/builds/latest" --jq .commit) || built=
+            [ "$built" != "$(git rev-parse release-pages)" ] || exit 0
+          done
           gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
       - name: Verify the public files
         env:
