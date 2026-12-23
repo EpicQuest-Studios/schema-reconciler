@@ -18,7 +18,7 @@ on:
         # workflow push changes to workflow files. Update it after a release.
         default: 0.12.2
       publish:
-        description: Sign and publish. Leave off for a rehearsal.
+        description: Sign and release
         type: boolean
         default: false
 
