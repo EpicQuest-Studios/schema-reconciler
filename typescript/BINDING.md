@@ -4,8 +4,8 @@ This document is the normative TypeScript binding of the language-neutral [schem
 
 | | |
 |---|---|
-| Specification version | 0.12 |
-| Implementation version | 0.12.3 |
+| Specification version | 0.13 |
+| Implementation version | 0.13.0 |
 | Runtime baseline | Node.js 22.18 or later |
 | Module format | Compiled ESM plus TypeScript declarations |
 | Test runner | `node:test` |

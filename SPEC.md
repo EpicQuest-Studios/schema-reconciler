@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Version** | 0.12, Draft |
+| **Version** | 0.13, Draft |
 | **Date** | 2026-12-22 |
 | **Reference profile** | PostgreSQL 14+ (Appendix A) |
 | **Conformance scenarios** | C-01 through C-70 (section 9.2) |

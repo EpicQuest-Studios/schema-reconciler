@@ -30,9 +30,9 @@ same mechanism as the Maven repository. Point your project at it:
 ```
 
 ```bash
-npm install @epicquest-studios/schema-reconciler-postgresql@0.12.3   # brings -core transitively
+npm install @epicquest-studios/schema-reconciler-postgresql@0.13.0   # brings -core transitively
 # or, for SQLite:
-npm install @epicquest-studios/schema-reconciler-sqlite@0.12.3
+npm install @epicquest-studios/schema-reconciler-sqlite@0.13.0
 ```
 
 Implementing a dialect for another database? Depend on
