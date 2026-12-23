@@ -41,6 +41,8 @@ export const PARTKEY = "partkey";
 export const GRANT_TARGET = "grantTarget";
 /** The column list of a column-level grant, or `undefined` for object grants. */
 export const GRANT_COLUMN = "grantColumn";
+/** The quoted column names of a view or materialized view, which has no `COLUMN` objects. */
+export const VIEW_COLUMNS = "viewColumns";
 /**
  * The privilege prefix of a DEFAULT_PRIVILEGES canonical
  * (`"SELECT"`…): the grant text itself stays folded into `def`.
@@ -860,6 +862,7 @@ class Data {
             const name = str(row.relname);
             const def = strOrNull(row.def);
             const cols = nullToEmpty(strOrNull(row.cols));
+            const names = nullToEmpty(strOrNull(row.colnames));
             const options = reloptions(strOrNull(row.options));
             const qName = this.qNs + "." + PgIdentifiers.quote(name);
             if (str(row.relkind) === "m") {
@@ -872,6 +875,7 @@ class Data {
                         + " AS " + def);
                 attrs.set(DROP_SQL, "DROP MATERIALIZED VIEW " + qName);
                 attrs.set(POPULATED, String(populated));
+                attrs.set(VIEW_COLUMNS, names);
                 this.define(new ObjectId(ObjectKind.MATERIALIZED_VIEW, name),
                         "viewdef=" + def + ";cols=" + cols + ";options=" + options
                                 + ";relpersistence=" + str(row.relpersistence)
@@ -883,7 +887,8 @@ class Data {
                         + (options.length === 0 ? "" : " WITH (" + options.join(",") + ")")
                         + " AS " + def;
                 this.define(id, "viewdef=" + def + ";cols=" + cols + ";options=" + options,
-                        new Map([[CREATE_SQL, create], [DROP_SQL, "DROP VIEW " + qName]]));
+                        new Map([[CREATE_SQL, create], [DROP_SQL, "DROP VIEW " + qName],
+                            [VIEW_COLUMNS, names]]));
             }
         }
     }

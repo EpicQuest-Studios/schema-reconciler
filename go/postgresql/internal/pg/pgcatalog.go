@@ -1064,6 +1064,7 @@ func (d *catalogData) loadViews(ctx context.Context, conn spi.Conn) error {
 		name := str(r["relname"])
 		def := str(r["def"])
 		cols, _ := strOrNull(r["cols"])
+		names, _ := strOrNull(r["colnames"])
 		options := reloptions(str(r["options"]), r["options"] != nil)
 		qName, err := Quote(name)
 		if err != nil {
@@ -1086,9 +1087,10 @@ func (d *catalogData) loadViews(ctx context.Context, conn spi.Conn) error {
 					";relpersistence="+str(r["relpersistence"])+
 					";populated="+strconv.FormatBool(populated),
 				map[string]string{
-					AttrCreateSQL: create,
-					AttrDropSQL:   "DROP MATERIALIZED VIEW " + qualified,
-					AttrPopulated: strconv.FormatBool(populated)})
+					AttrCreateSQL:   create,
+					AttrDropSQL:     "DROP MATERIALIZED VIEW " + qualified,
+					AttrPopulated:   strconv.FormatBool(populated),
+					AttrViewColumns: names})
 		} else {
 			id := model.ObjectId{Kind: model.KindView, Name: name}
 			create := "CREATE VIEW " + qualified
@@ -1098,8 +1100,9 @@ func (d *catalogData) loadViews(ctx context.Context, conn spi.Conn) error {
 			create += " AS " + def
 			d.define(id, "viewdef="+def+";cols="+cols+
 				";options="+strings.Join(options, ","), map[string]string{
-				AttrCreateSQL: create,
-				AttrDropSQL:   "DROP VIEW " + qualified})
+				AttrCreateSQL:   create,
+				AttrDropSQL:     "DROP VIEW " + qualified,
+				AttrViewColumns: names})
 		}
 	}
 	return nil

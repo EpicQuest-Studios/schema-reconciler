@@ -522,6 +522,43 @@ describe("FeatureE2ETest", {
         }
     });
 
+    it("column grants follow a recreated view and a renamed column", async () => {
+        for (const [before, after, prune, grants] of [
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v, k) ON o TO PUBLIC",
+                "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t", false, ["PRIVILEGES o.k"]],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v, k) ON o TO PUBLIC",
+                "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t", true, []],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k AS \"x, \"\"v\"\", v int\" FROM t", false, []],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS \"a \"\", b\", k FROM t; GRANT SELECT (\"a \"\", b\") ON o TO PUBLIC",
+                "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k, v AS \"a \"\", b\" FROM t", false, ["PRIVILEGES o.a \", b"]],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; CREATE VIEW p AS SELECT v, k FROM o; GRANT SELECT (v) ON p TO PUBLIC",
+                "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t; CREATE VIEW p AS SELECT k FROM o", false, []],
+            ["CREATE TABLE t (v int, k int); CREATE MATERIALIZED VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                "CREATE TABLE t (v int, k int); CREATE MATERIALIZED VIEW o AS SELECT k FROM t; GRANT SELECT (k) ON o TO PUBLIC", true, []],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                "-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v, k FROM t", true, []],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS o, k FROM t; GRANT SELECT (o, k) ON o TO PUBLIC",
+                "-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v AS o FROM t", false, ["PRIVILEGES n.o"]],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS o, k FROM t; GRANT SELECT (o, k) ON o TO PUBLIC",
+                "-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v AS o FROM t", true, []],
+            ["CREATE TABLE o (o int, k int); GRANT SELECT (o) ON o TO PUBLIC; COMMENT ON COLUMN o.o IS 'c'",
+                "-- @reconciler rename COLUMN o.o -> p\nCREATE TABLE o (p int, k int)", true, []],
+        ] as const) {
+            const ns = await namespace();
+            const policy = ReconcilePolicy.defaults().withDestructive(Decision.APPLY).withPrune(prune);
+            try {
+                await reconciler(ns, before).build().reconcile();
+                await reconciler(ns, after).policy(policy).build().reconcile();
+                const again = await reconciler(ns, after).policy(policy).build().plan();
+                assert.deepEqual(again.changes, []);
+                assert.deepEqual(again.differences.map(d => d.id.toString()), grants, after);
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
     it("a renamed index is not built again", async () => {
         for (const [before, after, from, to, changes] of [
             ["CREATE TABLE t (a int); CREATE INDEX i ON t (a)",

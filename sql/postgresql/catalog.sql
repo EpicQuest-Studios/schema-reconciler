@@ -153,7 +153,10 @@ SELECT c.oid, c.relname, c.relkind, c.relpersistence, c.relispopulated,
        (SELECT string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod),
                           ', ' ORDER BY a.attnum)
           FROM pg_attribute a
-         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS cols
+         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS cols,
+       (SELECT string_agg('"' || replace(a.attname, '"', '""') || '"', ', ' ORDER BY a.attnum)
+          FROM pg_attribute a
+         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS colnames
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = ? AND c.relkind IN ('v','m')
 ORDER BY c.oid

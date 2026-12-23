@@ -488,7 +488,7 @@ func (pb *planBuilder) impliedRenames(active []model.RenameHint) ([]model.Rename
 			options.Renames = renames
 			changes, err := renderWith(pb.dialect, pb.targetNamespace, model.Difference{ID: hint.To,
 				Type: model.DifferenceDrifted, Expected: &want.Definition, Actual: &have.Definition},
-				pb.desired, pb.desired, pb.actual, options)
+				pb.desired, pb.desired, pb.actual, options, false)
 			if err != nil && !errors.Is(err, ErrPlanning) {
 				return nil, err
 			}
@@ -661,11 +661,8 @@ func (pb *planBuilder) carriedChildren(renamed []model.RenameHint) carriedChildr
 		}
 	}
 	for _, have := range pb.actual.Objects {
-		if _, to, ok := movedOwner(have.ID, out.newIDs); ok {
-			wantID := model.ObjectId{Kind: have.ID.Kind, Name: to.Name, Parent: to.Parent}
-			if !carry(have, wantID) {
-				out.annotations[have.ID] = wantID
-			}
+		if _, _, wantID, ok := movedAnnotation(have, out.newIDs); ok && !carry(have, wantID) {
+			out.annotations[have.ID] = wantID
 		}
 	}
 	slices.SortFunc(out.drift, func(a, b model.Difference) int {
@@ -707,19 +704,33 @@ func (pb *planBuilder) isRenamedAway(difference model.Difference) (bool, error) 
 	return len(changes) == 0, err
 }
 
-// movedOwner is the rename that moves the object an annotation describes.
-func movedOwner(id model.ObjectId,
-	newIDs map[model.ObjectId]model.ObjectId) (from, to model.ObjectId, ok bool) {
+// movedAnnotation is the rename that moves what an annotation describes, and
+// the annotation's new id.
+func movedAnnotation(annotation model.SchemaObject,
+	newIDs map[model.ObjectId]model.ObjectId) (from, to, id model.ObjectId, ok bool) {
+	id = annotation.ID
 	if _, carried := newIDs[id]; carried || !isAnnotation(id.Kind) {
-		return from, to, false
+		return from, to, id, false
 	}
-	for candidate := range newIDs {
-		if !isAnnotation(candidate.Kind) && candidate.Name == id.Name && candidate.Parent == id.Parent &&
-			(!ok || candidate.Compare(from) < 0) {
-			from, to, ok = candidate, newIDs[candidate], true
+	find := func(moves func(model.ObjectId) bool) bool {
+		for candidate := range newIDs {
+			if !isAnnotation(candidate.Kind) && moves(candidate) && (!ok || candidate.Compare(from) < 0) {
+				from, to, ok = candidate, newIDs[candidate], true
+			}
 		}
+		return ok
 	}
-	return from, to, ok
+	if find(func(moved model.ObjectId) bool { return moved.Name == id.Name && moved.Parent == id.Parent }) {
+		id.Name, id.Parent = to.Name, to.Parent
+		return from, to, id, true
+	}
+	// the column of a view has no object of its own to move
+	if find(func(moved model.ObjectId) bool {
+		return moved.Parent == "" && moved.Name == id.Parent && annotation.DependsOn.Has(moved)
+	}) {
+		id.Parent = to.Name
+	}
+	return from, to, id, ok
 }
 
 // sameButForNames reports whether two definitions differ in nothing but the
@@ -793,26 +804,44 @@ func (pb *planBuilder) relabelled(newIDs map[model.ObjectId]model.ObjectId) mode
 	}
 	objects := make(map[model.ObjectId]model.SchemaObject, len(pb.actual.Objects))
 	for _, object := range pb.actual.Objects {
+		from, to, id, moved := movedAnnotation(object, newIDs)
 		deps := model.NewObjectSet()
 		for dep := range object.DependsOn {
 			deps.Add(idOf(dep))
 		}
 		object.DependsOn = deps
-		if from, to, ok := movedOwner(object.ID, newIDs); ok {
+		if moved {
 			attributes := make(map[string]string, len(object.Attributes))
 			for key, text := range object.Attributes {
 				if from.Parent != "" {
-					text = strings.Replace(text, pb.quoted(from.Name), pb.quoted(to.Name), 1)
+					text = pb.withOwnName(text, from, to)
 				}
 				attributes[key] = pb.renamedText(text, pb.activeHints, renameFrom)
 			}
-			object.ID = model.ObjectId{Kind: object.ID.Kind, Name: to.Name, Parent: to.Parent}
+			object.ID = id
 			object.Attributes = attributes
 		}
 		object.ID = idOf(object.ID)
 		objects[object.ID] = object
 	}
 	return model.NewSchemaSnapshot(objects)
+}
+
+// withOwnName renames a table's child in an annotation's text. That names a
+// column after its table, which can have the same name.
+func (pb *planBuilder) withOwnName(text string, from, to model.ObjectId) string {
+	old, start := pb.quoted(from.Name), 0
+	for {
+		at := strings.Index(text[start:], old)
+		if at < 0 {
+			return text
+		}
+		at += start
+		if from.Kind != model.KindColumn || !strings.HasSuffix(text[:at], model.NamespaceToken+".") {
+			return text[:at] + pb.quoted(to.Name) + text[at+len(old):]
+		}
+		start = at + len(old)
+	}
 }
 
 func sortedKeys(ids map[model.ObjectId]model.ObjectId) []model.ObjectId {
@@ -1180,13 +1209,14 @@ func (pb *planBuilder) applyCompoundCoverage(changes *[]model.PlannedChange,
 }
 
 func (pb *planBuilder) render(difference model.Difference) ([]model.PlannedChange, error) {
-	return pb.renderFrom(difference, pb.desired)
+	return pb.renderFrom(difference, pb.desired, false)
 }
 
-// renderFrom is render with another desired snapshot: the actual one, when an
-// object the script omits is restored.
+// renderFrom is render with another desired snapshot, for an object that the
+// script omits. mayBeEmpty: it is restored, and there may be nothing left to
+// restore it on.
 func (pb *planBuilder) renderFrom(difference model.Difference,
-	desired model.SchemaSnapshot) ([]model.PlannedChange, error) {
+	desired model.SchemaSnapshot, mayBeEmpty bool) ([]model.PlannedChange, error) {
 	options := pb.options
 	options.StagedConstraints = options.StagedConstraints && pb.tableExists(difference.ID.Parent)
 	if len(pb.approvedDrops) > 0 {
@@ -1203,8 +1233,8 @@ func (pb *planBuilder) renderFrom(difference model.Difference,
 		}
 		snapshot = actual
 	}
-	changes, err := renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, actual, options)
-	if err == nil && len(changes) == 0 && difference.Type != model.DifferenceUnexpected {
+	changes, err := renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, actual, options, mayBeEmpty)
+	if err == nil && len(changes) == 0 && !mayBeEmpty && difference.Type != model.DifferenceUnexpected {
 		pb.settledByRename = append(pb.settledByRename, difference)
 	}
 	return changes, err
@@ -1414,7 +1444,8 @@ func (pb *planBuilder) recreateInstead(changes *[]model.PlannedChange,
 // restoreAnnotations is spec 5.8.2: a recreated object comes back without its
 // annotations, so each is issued in full — with its desired content, or as it
 // was when the script does not mention it. Its own difference, if any,
-// assumed that the object stays and is replaced.
+// assumed that the object stays and is replaced. A column that the recreated
+// object no longer has takes its annotations with it.
 func (pb *planBuilder) restoreAnnotations(changes *[]model.PlannedChange,
 	actualDeps map[model.ObjectId]model.ObjectSet, pruned model.ObjectSet) error {
 	recreated := model.NewObjectSet()
@@ -1427,6 +1458,14 @@ func (pb *planBuilder) restoreAnnotations(changes *[]model.PlannedChange,
 	if len(recreated) == 0 {
 		return nil
 	}
+	// what the script leaves out, on the objects as the script has them
+	objects := maps.Clone(pb.desired.Objects)
+	for id, have := range pb.moved.Objects {
+		if _, wanted := objects[id]; !wanted && isAnnotation(id.Kind) {
+			objects[id] = have
+		}
+	}
+	restored := model.NewSchemaSnapshot(objects)
 	for _, have := range sortedObjects(pb.moved.Objects) {
 		if !isAnnotation(have.ID.Kind) || pruned.Has(have.ID) || pb.approvedDrops.Has(have.ID) {
 			continue
@@ -1436,12 +1475,13 @@ func (pb *planBuilder) restoreAnnotations(changes *[]model.PlannedChange,
 			continue
 		}
 		*changes = removeChanges(*changes, have.ID)
-		content, source, reason := have, pb.moved, "preserved on recreated "+owner.String()
-		if want, ok := pb.desired.Objects[have.ID]; ok {
+		content, source, reason := have, restored, "preserved on recreated "+owner.String()
+		want, wanted := pb.desired.Objects[have.ID]
+		if wanted {
 			content, source, reason = want, pb.desired, "dependency of "+owner.String()
 		}
 		rendered, err := pb.renderFrom(model.Difference{ID: have.ID,
-			Type: model.DifferenceMissing, Expected: &content.Definition}, source)
+			Type: model.DifferenceMissing, Expected: &content.Definition}, source, !wanted)
 		if err != nil {
 			return err
 		}
@@ -1849,7 +1889,8 @@ func (pb *planBuilder) coverage(differences []model.Difference, newIDs map[model
 // it is prefixed, ErrInvalidArgument passes through, and anything else is
 // wrapped as a render failure.
 func renderWith(d spi.Dialect, targetNamespace string, difference model.Difference,
-	snapshot, desired, actual model.SchemaSnapshot, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	snapshot, desired, actual model.SchemaSnapshot, options spi.RenderOptions,
+	mayBeEmpty bool) ([]model.PlannedChange, error) {
 	var rendered []model.PlannedChange
 	var err error
 	if richer, ok := d.(spi.ActualRenderer); ok {
@@ -1874,7 +1915,8 @@ func renderWith(d spi.Dialect, targetNamespace string, difference model.Differen
 	}
 	// nothing to remove, for example privileges equal to the defaults, or
 	// nothing that the renames leave to do
-	if len(rendered) == 0 && difference.Type != model.DifferenceUnexpected && len(options.Renames) == 0 {
+	if len(rendered) == 0 && !mayBeEmpty && difference.Type != model.DifferenceUnexpected &&
+		len(options.Renames) == 0 {
 		return nil, NewPlanningErrorf("namespace '%s': dialect rendered no changes for %s",
 			targetNamespace, difference.ID)
 	}

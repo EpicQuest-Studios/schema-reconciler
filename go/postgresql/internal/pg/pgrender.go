@@ -50,10 +50,30 @@ func Render(difference model.Difference, snapshot model.SchemaSnapshot,
 // RenderWithActual is Render for a caller that has both snapshots.
 func RenderWithActual(difference model.Difference, desired, actual model.SchemaSnapshot,
 	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	snapshot := desired
 	if difference.Type == model.DifferenceUnexpected {
-		desired = actual
+		snapshot = actual
 	}
-	return render(difference, desired, &actual, targetNamespace, options)
+	if grant, ok := snapshot.Objects[difference.ID]; ok && grantColumnIsGone(grant, desired) {
+		return nil, nil // the grant went with it
+	}
+	return render(difference, snapshot, &actual, targetNamespace, options)
+}
+
+// grantColumnIsGone reports whether a grant is on a column that its view, as
+// the script has it, does not have.
+func grantColumnIsGone(object model.SchemaObject, desired model.SchemaSnapshot) bool {
+	column, ok := object.Attributes[AttrGrantColumn]
+	if !ok {
+		return false
+	}
+	for _, kind := range []model.ObjectKind{model.KindView, model.KindMaterializedView} {
+		view := desired.Objects[model.ObjectId{Kind: kind, Name: object.ID.Parent}]
+		if columns, ok := view.Attributes[AttrViewColumns]; ok {
+			return !slices.Contains(listItems(columns), column)
+		}
+	}
+	return false
 }
 
 func render(difference model.Difference, snapshot model.SchemaSnapshot, actual *model.SchemaSnapshot,

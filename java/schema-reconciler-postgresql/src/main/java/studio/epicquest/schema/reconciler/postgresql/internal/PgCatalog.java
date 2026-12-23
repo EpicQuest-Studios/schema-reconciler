@@ -64,6 +64,8 @@ public final class PgCatalog {
     /** The quoted column name of a column-level grant, parenthesized after
      *  the privilege word ({@code GRANT SELECT ("c") ON TABLE t}). */
     public static final String GRANT_COLUMN = "grantColumn";
+    /** The quoted column names of a view or materialized view, which has no {@code COLUMN} objects. */
+    public static final String VIEW_COLUMNS = "viewColumns";
     /** A statement prefix ahead of the GRANT/REVOKE verb — the
      *  {@code ALTER DEFAULT PRIVILEGES FOR ROLE "r" IN SCHEMA ${namespace}}
      *  clause of a scoped default-privileges object. */
@@ -711,6 +713,7 @@ public final class PgCatalog {
                         final var name = rs.getString("relname");
                         final var def = rs.getString("def");
                         final var cols = nullToEmpty(rs.getString("cols"));
+                        final var names = nullToEmpty(rs.getString("colnames"));
                         final var options = reloptions(rs.getString("options"));
                         final var qName = qNs + "." + PgIdentifiers.quote(name);
                         if (rs.getString("relkind").equals("m")) {
@@ -723,6 +726,7 @@ public final class PgCatalog {
                                     + " AS " + def);
                             attrs.put(DROP_SQL, "DROP MATERIALIZED VIEW " + qName);
                             attrs.put(POPULATED, Boolean.toString(populated));
+                            attrs.put(VIEW_COLUMNS, names);
                             define(new ObjectId(ObjectKind.MATERIALIZED_VIEW, name),
                                     "viewdef=" + def + ";cols=" + cols + ";options=" + String.join(",", options)
                                             + ";relpersistence=" + rs.getString("relpersistence")
@@ -734,7 +738,8 @@ public final class PgCatalog {
                                     + (options.isEmpty() ? "" : " WITH (" + String.join(",", options) + ")")
                                     + " AS " + def;
                             define(id, "viewdef=" + def + ";cols=" + cols + ";options=" + String.join(",", options),
-                                    Map.of(CREATE_SQL, create, DROP_SQL, "DROP VIEW " + qName));
+                                    Map.of(CREATE_SQL, create, DROP_SQL, "DROP VIEW " + qName,
+                                            VIEW_COLUMNS, names));
                         }
                     }
                 }

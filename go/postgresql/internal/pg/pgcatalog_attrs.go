@@ -34,6 +34,9 @@ const (
 	// AttrGrantColumn — the column list of a column-level grant, or
 	// absent for object grants.
 	AttrGrantColumn = "grantColumn"
+	// AttrViewColumns — the quoted column names of a view or materialized
+	// view, which has no COLUMN objects.
+	AttrViewColumns = "viewColumns"
 	// AttrGrantPrefix — the privilege prefix of a DEFAULT_PRIVILEGES
 	// canonical ("SELECT"…): the grant text itself stays folded into
 	// the definition.

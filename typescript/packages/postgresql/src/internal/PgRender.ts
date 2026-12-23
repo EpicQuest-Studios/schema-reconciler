@@ -2,11 +2,12 @@ import { PlanningException } from "@epicquest-studios/schema-reconciler-core";
 import { ChangeAction, ChangeSafety, Definition } from "@epicquest-studios/schema-reconciler-core";
 import { ChangeHazard, LockLevel } from "@epicquest-studios/schema-reconciler-core";
 import { Difference } from "@epicquest-studios/schema-reconciler-core";
-import type { ObjectId, RenderOptions } from "@epicquest-studios/schema-reconciler-core";
-import { ObjectIds, ObjectKind, ObjectSet, PlannedChange } from "@epicquest-studios/schema-reconciler-core";
+import type { RenderOptions } from "@epicquest-studios/schema-reconciler-core";
+import { ObjectId, ObjectIds, ObjectKind, ObjectSet, PlannedChange } from "@epicquest-studios/schema-reconciler-core";
 import type { SchemaObject, SchemaSnapshot } from "@epicquest-studios/schema-reconciler-core";
 import * as PgCatalog from "./PgCatalog.ts";
 import * as PgIdentifiers from "./PgIdentifiers.ts";
+import { listItems } from "./PgQueryRenames.ts";
 import { PgRenames } from "./PgRenames.ts";
 import * as PgSql from "./PgSql.ts";
 
@@ -28,9 +29,13 @@ const VALIDATES_ONLINE = new ChangeHazard(LockLevel.SHARE_UPDATE_EXCLUSIVE, fals
 const REWRITES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
 
 export function render(difference: Difference, snapshot: SchemaSnapshot,
-        targetNamespace: string, options?: RenderOptions, actual?: SchemaSnapshot): PlannedChange[] {
+        targetNamespace: string, options?: RenderOptions, actual?: SchemaSnapshot,
+        desired = snapshot): PlannedChange[] {
     const id = difference.id;
     const want = snapshot.objects.get(id)!;
+    if (grantColumnIsGone(want, desired)) {
+        return []; // the grant went with it
+    }
     switch (difference.type) {
         case "MISSING":
             return missing(id, want, snapshot, targetNamespace, options);
@@ -888,6 +893,19 @@ function columnGrantsBeside(id: ObjectId, snapshot: SchemaSnapshot,
                     && o.attributes.get(PgCatalog.GRANT_TARGET)
                             === object.attributes.get(PgCatalog.GRANT_TARGET))
             .sort((a, b) => ObjectIds.ORDER(a.id, b.id));
+}
+
+/** Whether a grant is on a column that its view, as the script has it, does not have. */
+function grantColumnIsGone(object: SchemaObject | undefined, desired: SchemaSnapshot): boolean {
+    const column = object?.attributes.get(PgCatalog.GRANT_COLUMN);
+    if (object === undefined || column === undefined) {
+        return false;
+    }
+    const columns = [ObjectKind.VIEW, ObjectKind.MATERIALIZED_VIEW]
+            .map(kind => desired.objects.get(new ObjectId(kind, object.id.parent!))
+                    ?.attributes.get(PgCatalog.VIEW_COLUMNS))
+            .find(names => names !== undefined);
+    return columns !== undefined && !listItems(columns).includes(column);
 }
 
 /** The grants an object has before any `GRANT` or `REVOKE` (A.5). */

@@ -578,6 +578,45 @@ class FeatureE2ETest {
         }
     }
 
+    private record ColumnGrants(String before, String after, boolean prune, List<String> grants) { }
+
+    @Test
+    void columnGrantsFollowARecreatedViewAndARenamedColumn() throws Exception {
+        for (final var c : List.of(
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v, k) ON o TO PUBLIC",
+                        "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t", false, List.of("PRIVILEGES o.k")),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v, k) ON o TO PUBLIC",
+                        "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t", true, List.of()),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                        "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k AS \"x, \"\"v\"\", v int\" FROM t", false, List.of()),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS \"a \"\", b\", k FROM t; GRANT SELECT (\"a \"\", b\") ON o TO PUBLIC",
+                        "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k, v AS \"a \"\", b\" FROM t", false, List.of("PRIVILEGES o.a \", b")),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; CREATE VIEW p AS SELECT v, k FROM o; GRANT SELECT (v) ON p TO PUBLIC",
+                        "CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t; CREATE VIEW p AS SELECT k FROM o", false, List.of()),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE MATERIALIZED VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                        "CREATE TABLE t (v int, k int); CREATE MATERIALIZED VIEW o AS SELECT k FROM t; GRANT SELECT (k) ON o TO PUBLIC", true, List.of()),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                        "-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v, k FROM t", true, List.of()),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS o, k FROM t; GRANT SELECT (o, k) ON o TO PUBLIC",
+                        "-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v AS o FROM t", false, List.of("PRIVILEGES n.o")),
+                new ColumnGrants("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS o, k FROM t; GRANT SELECT (o, k) ON o TO PUBLIC",
+                        "-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v AS o FROM t", true, List.of()),
+                new ColumnGrants("CREATE TABLE o (o int, k int); GRANT SELECT (o) ON o TO PUBLIC; COMMENT ON COLUMN o.o IS 'c'",
+                        "-- @reconciler rename COLUMN o.o -> p\nCREATE TABLE o (p int, k int)", true, List.of()))) {
+            final var ns = namespace();
+            final var policy = ReconcilePolicy.defaults().withDestructive(Decision.APPLY).withPrune(c.prune());
+            try {
+                reconciler(ns, c.before()).build().reconcile();
+                reconciler(ns, c.after()).policy(policy).build().reconcile();
+                final var again = reconciler(ns, c.after()).policy(policy).build().plan();
+                assertEquals(List.of(), again.changes());
+                assertEquals(c.grants(), again.differences().stream().map(d -> d.id().toString()).toList(), c.after());
+            } finally {
+                drop(ns);
+            }
+        }
+    }
+
     /** {@code changes} is 0 where the number does not matter. */
     private record IndexRename(String before, String after, String from, String to, int changes) { }
 

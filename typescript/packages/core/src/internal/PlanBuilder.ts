@@ -39,11 +39,26 @@ const ANNOTATIONS: ReadonlySet<ObjectKind> = new Set([
     ObjectKind.COMMENT, ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP,
     ObjectKind.PRIVILEGES]);
 
-/** The rename that moves the object an annotation describes. */
-function movedOwner(id: ObjectId, newIds: ObjectMap<ObjectId>): [ObjectId, ObjectId] | undefined {
-    return !ANNOTATIONS.has(id.kind) || newIds.has(id) ? undefined
-            : [...newIds].find(([from]) => !ANNOTATIONS.has(from.kind)
-                    && from.name === id.name && from.parent === id.parent);
+/** The rename that moves what an annotation describes, and the annotation's new id. */
+function movedAnnotation({ id, dependsOn }: SchemaObject, newIds: ObjectMap<ObjectId>)
+        : { from: ObjectId; to: ObjectId; id: ObjectId } | undefined {
+    if (!ANNOTATIONS.has(id.kind) || newIds.has(id)) {
+        return undefined;
+    }
+    const moves = [...newIds].filter(([from]) => !ANNOTATIONS.has(from.kind));
+    const own = moves.find(([from]) => from.name === id.name && from.parent === id.parent);
+    if (own !== undefined) {
+        const [from, to] = own;
+        return { from, to, id: new ObjectId(id.kind, to.name, to.parent) };
+    }
+    // the column of a view has no object of its own to move
+    const owner = moves.find(([from]) => from.parent === undefined && from.name === id.parent
+            && [...dependsOn].some(dep => dep.equals(from)));
+    if (owner === undefined) {
+        return undefined;
+    }
+    const [from, to] = owner;
+    return { from, to, id: new ObjectId(id.kind, id.name, to.name) };
 }
 
 function isActive(hint: RenameHint, actual: SchemaSnapshot, desired: SchemaSnapshot): boolean {
@@ -421,14 +436,17 @@ export class PlanBuilder {
         for (const o of this.actual.objects.values()) {
             let id = idOf(o.id);
             let attributes = o.attributes;
-            const owner = movedOwner(o.id, newIds);
-            if (owner !== undefined) {
-                const [from, to] = owner;
-                id = new ObjectId(o.id.kind, to.name, to.parent);
+            const moved = movedAnnotation(o, newIds);
+            if (moved !== undefined) {
+                const { from, to } = moved;
+                id = moved.id;
+                // the text names a column after its table, which can have the same name
+                const oldName = new RegExp((from.kind === ObjectKind.COLUMN
+                        ? "(?<!" + escaped(TOKEN + ".") + ")" : "")
+                        + escaped(this.dialect.quoteIdentifier(from.name)));
                 attributes = new Map([...o.attributes].map(([key, text]) => {
                     const own = from.parent === undefined ? text
-                            : text.replace(this.dialect.quoteIdentifier(from.name),
-                                    () => this.dialect.quoteIdentifier(to.name));
+                            : text.replace(oldName, () => this.dialect.quoteIdentifier(to.name));
                     return [key, this.renamedText(own, this.activeHints, "from")];
                 }));
             }
@@ -690,12 +708,9 @@ export class PlanBuilder {
             }
         }
         for (const have of this.actual.objects.values()) {
-            const owner = movedOwner(have.id, newIds);
-            if (owner !== undefined) {
-                const wantId = new ObjectId(have.id.kind, owner[1].name, owner[1].parent);
-                if (!carry(have, wantId)) {
-                    annotations.set(have.id, wantId);
-                }
+            const moved = movedAnnotation(have, newIds);
+            if (moved !== undefined && !carry(have, moved.id)) {
+                annotations.set(have.id, moved.id);
             }
         }
         drift.sort((a, b) => ObjectIds.ORDER(a.id, b.id));
@@ -862,7 +877,8 @@ export class PlanBuilder {
     }
 
     /** `desired` is the actual snapshot when an object the script omits is restored. */
-    private render(difference: Difference, desired = this.desired): PlannedChange[] {
+    /** {@code mayBeEmpty}: the object is restored, and there may be nothing left to restore it on. */
+    private render(difference: Difference, desired = this.desired, mayBeEmpty = false): PlannedChange[] {
         const withApproved: RenderOptions = { ...this.options,
             ...(this.approvedDrops.isEmpty ? {} : { approvedDrops: [...this.approvedDrops] }),
             ...(this.activeHints.length === 0 ? {} : { renames: this.activeHints }) };
@@ -881,8 +897,8 @@ export class PlanBuilder {
         }
         const changes = renderWith(this.dialect, this.targetNamespace, difference,
                 difference.type === DifferenceType.UNEXPECTED ? this.actual : desired,
-                desired, this.actual, options);
-        if (changes.length === 0 && difference.type !== DifferenceType.UNEXPECTED) {
+                desired, this.actual, options, mayBeEmpty);
+        if (changes.length === 0 && !mayBeEmpty && difference.type !== DifferenceType.UNEXPECTED) {
             this.settledByRename.push(difference);
         }
         return changes;
@@ -1163,7 +1179,8 @@ export class PlanBuilder {
      * 5.8.2: a recreated object comes back without its annotations, so each is
      * issued in full — with its desired content, or as it was when the script
      * does not mention it. Its own difference, if any, assumed that the object
-     * stays and is replaced.
+     * stays and is replaced. A column that the recreated object no longer has
+     * takes its annotations with it.
      */
     private restoreAnnotations(changes: PlannedChange[], actualDeps: ObjectMap<ObjectSet>,
                                pruned: ObjectSet): void {
@@ -1174,6 +1191,10 @@ export class PlanBuilder {
         if (recreated.isEmpty) {
             return;
         }
+        // what the script leaves out, on the objects as the script has them
+        const restored = SchemaSnapshot.of([
+            ...[...this.moved.objects.values()].filter(o => ANNOTATIONS.has(o.id.kind)),
+            ...this.desired.objects.values()].map(o => [o.id, o] as [ObjectId, SchemaObject]));
         for (const have of this.moved.objects.values()) {
             if (!ANNOTATIONS.has(have.id.kind) || pruned.has(have.id)
                     || this.approvedDrops.has(have.id)) {
@@ -1192,7 +1213,7 @@ export class PlanBuilder {
                     (want ?? have).definition, undefined);
             const reason = want === undefined
                     ? "preserved on recreated " + owner : "dependency of " + owner;
-            for (const c of this.render(missing, want === undefined ? this.moved : this.desired)) {
+            for (const c of want === undefined ? this.render(missing, restored, true) : this.render(missing)) {
                 changes.push(new PlannedChange(0, c.target, c.action, c.safety,
                         c.statements, c.expected, reason, c.nonTransactional, c.hazard));
             }
@@ -1456,7 +1477,7 @@ function coverRecreatedChildren(dialect: Dialect, dropped: ObjectId,
 function renderWith(dialect: Dialect, targetNamespace: string,
                     difference: Difference, snapshot: SchemaSnapshot,
                     desired: SchemaSnapshot, actual: SchemaSnapshot,
-                    options: RenderOptions): PlannedChange[] {
+                    options: RenderOptions, mayBeEmpty = false): PlannedChange[] {
     let rendered: PlannedChange[];
     try {
         rendered = dialect.renderWithActual !== undefined
@@ -1476,7 +1497,8 @@ function renderWith(dialect: Dialect, targetNamespace: string,
                 "namespace '" + targetNamespace + "': dialect failed to render " + difference.id, e);
     }
     if (rendered != null && rendered.length === 0
-            && (difference.type === DifferenceType.UNEXPECTED || (options.renames ?? []).length > 0)) {
+            && (mayBeEmpty || difference.type === DifferenceType.UNEXPECTED
+                    || (options.renames ?? []).length > 0)) {
         // nothing to remove, for example privileges equal to the defaults, or
         // nothing that the renames leave to do
         return [];

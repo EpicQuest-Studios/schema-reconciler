@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1244,6 +1245,62 @@ func TestFeatureWhatUsesARenamedColumnIsNotBuiltAgain(t *testing.T) {
 				t.Errorf("applied = %v", report.Applied)
 			}
 			featureOutcome(t, ns, c.after, core.OutcomeUpToDate)
+		})
+	}
+}
+
+func TestFeatureColumnGrantsFollowRecreatedViewsAndRenames(t *testing.T) {
+	requireDB(t)
+	for _, c := range []struct {
+		before, after string
+		prune         bool
+		grants        []string
+	}{
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v, k) ON o TO PUBLIC",
+			"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t", false, []string{"PRIVILEGES o.k"}},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v, k) ON o TO PUBLIC",
+			"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t", true, nil},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+			"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k AS \"x, \"\"v\"\", v int\" FROM t", false, nil},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS \"a \"\", b\", k FROM t; GRANT SELECT (\"a \"\", b\") ON o TO PUBLIC",
+			"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k, v AS \"a \"\", b\" FROM t", false, []string{"PRIVILEGES o.a \", b"}},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; CREATE VIEW p AS SELECT v, k FROM o; GRANT SELECT (v) ON p TO PUBLIC",
+			"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT k FROM t; CREATE VIEW p AS SELECT k FROM o", false, nil},
+		{"CREATE TABLE t (v int, k int); CREATE MATERIALIZED VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+			"CREATE TABLE t (v int, k int); CREATE MATERIALIZED VIEW o AS SELECT k FROM t; GRANT SELECT (k) ON o TO PUBLIC", true, nil},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+			"-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v, k FROM t", true, nil},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS o, k FROM t; GRANT SELECT (o, k) ON o TO PUBLIC",
+			"-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v AS o FROM t", false, []string{"PRIVILEGES n.o"}},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v AS o, k FROM t; GRANT SELECT (o, k) ON o TO PUBLIC",
+			"-- @reconciler rename VIEW o -> n\nCREATE TABLE t (v int, k int); CREATE VIEW n AS SELECT v AS o FROM t", true, nil},
+		{"CREATE TABLE o (o int, k int); GRANT SELECT (o) ON o TO PUBLIC; COMMENT ON COLUMN o.o IS 'c'",
+			"-- @reconciler rename COLUMN o.o -> p\nCREATE TABLE o (p int, k int)", true, nil},
+	} {
+		t.Run(c.after, func(t *testing.T) {
+			ns := createFeatureNamespace(t)
+			defer dropFeatureNamespace(t, ns)
+			featureOutcome(t, ns, c.before, core.OutcomeReconciled)
+			r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).
+				DesiredState(core.DesiredStateOfScript(c.after)).Dialect(postgresql.Dialect{}).
+				Policy(core.DefaultPolicy().WithDestructive(core.DecisionApply).WithPrune(c.prune)).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			again, err := r.Plan(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var grants []string
+			for _, d := range again.Differences {
+				grants = append(grants, d.ID.String())
+			}
+			if len(again.Changes) != 0 || !slices.Equal(grants, c.grants) {
+				t.Errorf("changes = %v, grants = %v, want %v", again.Changes, grants, c.grants)
+			}
 		})
 	}
 }

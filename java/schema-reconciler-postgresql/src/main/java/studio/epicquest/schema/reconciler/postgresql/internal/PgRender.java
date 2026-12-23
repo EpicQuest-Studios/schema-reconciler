@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import java.util.regex.Matcher;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
@@ -80,8 +81,19 @@ public final class PgRender {
     public static List<PlannedChange> renderWithActual(Difference difference, SchemaSnapshot desired,
                                                        SchemaSnapshot actual, String targetNamespace,
                                                        RenderOptions options) {
-        return render(difference, difference.type() == DifferenceType.UNEXPECTED ? actual : desired,
-                Optional.of(actual), targetNamespace, options);
+        final var snapshot = difference.type() == DifferenceType.UNEXPECTED ? actual : desired;
+        return snapshot.object(difference.id()).filter(grant -> grantColumnIsGone(grant, desired)).isPresent()
+                ? List.of() // the grant went with it
+                : render(difference, snapshot, Optional.of(actual), targetNamespace, options);
+    }
+
+    /** Whether a grant is on a column that its view, as the script has it, does not have. */
+    private static boolean grantColumnIsGone(SchemaObject object, SchemaSnapshot desired) {
+        final var column = object.attributes().get(PgCatalog.GRANT_COLUMN);
+        return column != null && Stream.of(ObjectKind.VIEW, ObjectKind.MATERIALIZED_VIEW)
+                .flatMap(kind -> desired.object(new ObjectId(kind, object.id().parent().orElseThrow())).stream())
+                .map(view -> view.attributes().get(PgCatalog.VIEW_COLUMNS))
+                .anyMatch(columns -> !PgQueryRenames.listItems(columns).contains(column));
     }
 
     private static List<PlannedChange> render(Difference difference, SchemaSnapshot snapshot,

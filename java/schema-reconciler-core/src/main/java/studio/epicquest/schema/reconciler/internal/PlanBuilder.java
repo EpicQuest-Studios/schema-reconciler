@@ -368,7 +368,7 @@ final class PlanBuilder {
         try {
             return renderWith(dialect, targetNamespace, difference, desired, actual, new RenderOptions(
                     options.concurrentIndexes(), options.renamedParents(), options.stagedConstraints(),
-                    approvedDrops, renames)).isEmpty();
+                    approvedDrops, renames), false).isEmpty();
         } catch (PlanningException e) {
             return false;
         }
@@ -451,11 +451,9 @@ final class PlanBuilder {
             }
         }
         for (final var have : actual.objects().values()) {
-            movedOwner(have.id(), out.newIds()).ifPresent(owner -> {
-                final var wantId = new ObjectId(have.id().kind(), owner.getValue().name(),
-                        owner.getValue().parent());
-                if (!carry(have, wantId, renamed, out)) {
-                    out.annotations().put(have.id(), wantId);
+            movedAnnotation(have, out.newIds()).ifPresent(moved -> {
+                if (!carry(have, moved.id(), renamed, out)) {
+                    out.annotations().put(have.id(), moved.id());
                 }
             });
         }
@@ -505,14 +503,33 @@ final class PlanBuilder {
         return true;
     }
 
-    /** The rename that moves the object an annotation describes. */
-    private static Optional<Map.Entry<ObjectId, ObjectId>> movedOwner(
-            ObjectId id, Map<ObjectId, ObjectId> newIds) {
-        return !ANNOTATIONS.contains(id.kind()) || newIds.containsKey(id) ? Optional.empty()
-                : newIds.entrySet().stream().filter(e -> !ANNOTATIONS.contains(e.getKey().kind())
-                        && e.getKey().name().equals(id.name())
-                        && e.getKey().parent().equals(id.parent()))
-                        .min(Map.Entry.comparingByKey(ObjectIds.ORDER));
+    /** The rename that moves what an annotation describes, and the annotation's new id. */
+    private record MovedAnnotation(ObjectId from, ObjectId to, ObjectId id) { }
+
+    private static Optional<MovedAnnotation> movedAnnotation(
+            SchemaObject annotation, Map<ObjectId, ObjectId> newIds) {
+        final var id = annotation.id();
+        if (!ANNOTATIONS.contains(id.kind()) || newIds.containsKey(id)) {
+            return Optional.empty();
+        }
+        final var own = firstMove(newIds, from ->
+                from.name().equals(id.name()) && from.parent().equals(id.parent()));
+        if (own.isPresent()) {
+            return own.map(e -> new MovedAnnotation(e.getKey(), e.getValue(),
+                    new ObjectId(id.kind(), e.getValue().name(), e.getValue().parent())));
+        }
+        // the column of a view has no object of its own to move
+        return firstMove(newIds, from -> from.parent().isEmpty() && id.parent().equals(Optional.of(from.name()))
+                && annotation.dependsOn().contains(from))
+                .map(e -> new MovedAnnotation(e.getKey(), e.getValue(),
+                        new ObjectId(id.kind(), id.name(), e.getValue().name())));
+    }
+
+    private static Optional<Map.Entry<ObjectId, ObjectId>> firstMove(
+            Map<ObjectId, ObjectId> newIds, Predicate<ObjectId> moves) {
+        return newIds.entrySet().stream()
+                .filter(e -> !ANNOTATIONS.contains(e.getKey().kind()) && moves.test(e.getKey()))
+                .min(Map.Entry.comparingByKey(ObjectIds.ORDER));
     }
 
     /**
@@ -577,15 +594,18 @@ final class PlanBuilder {
         for (final var o : actual.objects().values()) {
             var id = newIds.getOrDefault(o.id(), o.id());
             var attributes = o.attributes();
-            final var owner = movedOwner(o.id(), newIds);
-            if (owner.isPresent()) {
-                final var from = owner.orElseThrow().getKey();
-                final var to = owner.orElseThrow().getValue();
-                id = new ObjectId(o.id().kind(), to.name(), to.parent());
+            final var moved = movedAnnotation(o, newIds);
+            if (moved.isPresent()) {
+                final var from = moved.orElseThrow().from();
+                final var to = moved.orElseThrow().to();
+                id = moved.orElseThrow().id();
+                // the text names a column after its table, which can have the same name
+                final var oldName = (from.kind() == ObjectKind.COLUMN
+                        ? "(?<!" + Pattern.quote(TOKEN + ".") + ")" : "")
+                        + Pattern.quote(dialect.quoteIdentifier(from.name()));
                 attributes = o.attributes().entrySet().stream().collect(Collectors.toMap(
                         Map.Entry::getKey, e -> renamedText(from.parent().isEmpty() ? e.getValue()
-                                : e.getValue().replaceFirst(
-                                        Pattern.quote(dialect.quoteIdentifier(from.name())),
+                                : e.getValue().replaceFirst(oldName,
                                         Matcher.quoteReplacement(dialect.quoteIdentifier(to.name()))),
                                 activeHints, RenameHint::from)));
             }
@@ -839,11 +859,15 @@ final class PlanBuilder {
     }
 
     private List<PlannedChange> render(Difference difference) {
-        return render(difference, desired);
+        return render(difference, desired, false);
     }
 
-    /** {@code from} is the actual snapshot when an object the script omits is restored. */
-    private List<PlannedChange> render(Difference difference, SchemaSnapshot from) {
+    /**
+     * {@code from} is another desired snapshot, for an object that the script
+     * omits. {@code mayBeEmpty}: it is restored, and there may be nothing left
+     * to restore it on.
+     */
+    private List<PlannedChange> render(Difference difference, SchemaSnapshot from, boolean mayBeEmpty) {
         final var unexpected = difference.type() == DifferenceType.UNEXPECTED;
         final var opts = new RenderOptions(options.concurrentIndexes(),
                 unexpected ? renamedParents : options.renamedParents(),
@@ -853,10 +877,10 @@ final class PlanBuilder {
         final var movedTo = movedAnnotations.get(difference.id());
         if (unexpected && movedTo != null) {
             return renderWith(dialect, targetNamespace, new Difference(movedTo, difference.type(),
-                    Optional.empty(), difference.actual()), desired, moved, opts);
+                    Optional.empty(), difference.actual()), desired, moved, opts, false);
         }
-        final var changes = renderWith(dialect, targetNamespace, difference, from, actual, opts);
-        if (changes.isEmpty() && !unexpected) {
+        final var changes = renderWith(dialect, targetNamespace, difference, from, actual, opts, mayBeEmpty);
+        if (changes.isEmpty() && !mayBeEmpty && !unexpected) {
             settledByRename.add(difference);
         }
         return changes;
@@ -874,7 +898,8 @@ final class PlanBuilder {
                                                   Difference difference,
                                                   SchemaSnapshot desired,
                                                   SchemaSnapshot actual,
-                                                  RenderOptions options) {
+                                                  RenderOptions options,
+                                                  boolean mayBeEmpty) {
         List<PlannedChange> rendered;
         try {
             rendered = dialect.renderWithActual(difference, desired, actual, targetNamespace, options);
@@ -891,7 +916,7 @@ final class PlanBuilder {
         }
         // nothing to remove, for example privileges equal to the defaults, or
         // nothing that the renames leave to do
-        if (rendered == null || rendered.isEmpty()
+        if (rendered == null || rendered.isEmpty() && !mayBeEmpty
                 && difference.type() != DifferenceType.UNEXPECTED && options.renames().isEmpty()) {
             throw new PlanningException("namespace '" + targetNamespace
                     + "': dialect rendered no changes for " + difference.id());
@@ -1120,6 +1145,14 @@ final class PlanBuilder {
         if (recreated.isEmpty()) {
             return;
         }
+        // what the script leaves out, on the objects as the script has them
+        final var objects = new LinkedHashMap<>(desired.objects());
+        moved.objects().forEach((id, have) -> {
+            if (ANNOTATIONS.contains(id.kind())) {
+                objects.putIfAbsent(id, have);
+            }
+        });
+        final var restored = SchemaSnapshot.of(objects);
         for (final var have : moved.objects().values()) {
             if (!ANNOTATIONS.contains(have.id().kind()) || pruned.contains(have.id())
                     || approvedDrops.contains(have.id())) {
@@ -1141,7 +1174,7 @@ final class PlanBuilder {
                     Optional.of((want == null ? have : want).definition()), Optional.empty());
             final var reason = (want == null ? "preserved on recreated " : "dependency of ")
                     + owner.orElseThrow();
-            for (final var c : render(missing, want == null ? moved : desired)) {
+            for (final var c : render(missing, want == null ? restored : desired, want == null)) {
                 changes.add(new PlannedChange(0, c.target(), c.action(), c.safety(),
                         c.statements(), c.expected(), reason, c.nonTransactional(), c.hazard()));
             }

@@ -307,7 +307,7 @@ export class PostgreSqlDialect implements Dialect {
     renderWithActual(difference: Difference, desired: SchemaSnapshot, actual: SchemaSnapshot,
             targetNamespace: string, options?: RenderOptions): PlannedChange[] {
         return PgRender.render(difference, difference.type === DifferenceType.UNEXPECTED ? actual : desired,
-                targetNamespace, options, actual);
+                targetNamespace, options, actual, desired);
     }
 
     renderRename(from: ObjectId, to: ObjectId, actual: SchemaSnapshot,
