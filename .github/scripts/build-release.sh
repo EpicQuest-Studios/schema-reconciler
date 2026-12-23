@@ -27,6 +27,11 @@ fi
 echo "== Go"   # first, while go/ holds nothing but committed files
 go/scripts/publish-pages.sh --pages "$pages" --version "v$version"
 echo "== Java"
+# The same build into a directory that is thrown away, only for its downloads.
+unused=$(mktemp -d)
+.github/scripts/fetch-maven.sh -f java/pom.xml -DskipTests -Dmaven.install.skip=true deploy \
+    "-DaltDeploymentRepository=pages::default::file://$unused"
+rm -rf "$unused"
 mvn -B -ntp -f java/pom.xml -DskipTests -Dmaven.install.skip=true deploy \
     "-DaltDeploymentRepository=pages::default::file://$pages/maven"
 echo "== TypeScript"

@@ -64,6 +64,13 @@ jobs:
           cache: maven
           cache-dependency-path: java/**/pom.xml
 
+      # Selects no test, so that only downloads are ever repeated.
+      - if: startsWith(matrix.language, 'Java')
+        name: Fetch the Java libraries
+        run: >-
+          .github/scripts/fetch-maven.sh -f java/pom.xml verify
+          -Dgroups=no-such-tag
+
       - if: startsWith(matrix.language, 'Java')
         name: Java suites
         env:
