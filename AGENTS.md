@@ -4,11 +4,11 @@ Vendor-neutral, language-neutral, declarative, data-safe schema reconciler (spec
 
 ## Layout
 
-- `java/` — Maven aggregator (Java 21+, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-70+, automatic module).
+- `java/` — Maven aggregator (Java 21+, Maven 3.9+): `schema-reconciler-core` (API `studio.epicquest.schema.reconciler`, model records, `Dialect` SPI), `schema-reconciler-postgresql` (PostgreSQL 14+ reference dialect), `schema-reconciler-tck` (`DialectConformanceTest`, C-01…C-77, automatic module).
 - `typescript/` — npm workspaces (Node ≥ 22.18) implementing `@epicquest-studios/schema-reconciler-{core,postgresql,sqlite,tck}` under `typescript/BINDING.md`. `pg` is a PostgreSQL test-only devDep and SQLite uses built-in `node:sqlite` — third-party runtime deps are zero.
 - `go/` — Go module `github.com/EpicQuest-Studios/schema-reconciler/go` (Go ≥ 1.26) implementing `core`, `core/model`, `core/spi`, `postgresql`, `sqlite` and `tck` under `go/BINDING.md`. `pgx` and `modernc.org/sqlite` are test-only — runtime deps are zero; `go/sqlite` uses the standard-library `database/sql` surface with a caller-supplied driver.
 - `sql/postgresql/` — shared PostgreSQL catalog SQL queries loaded by Java (Maven resource), TypeScript (`dist/sql/postgresql`) and Go (`//go:embed` copy synced into `go/postgresql/internal/queries/sql/`).
-- `java/fixtures/` — shared `corpus/corpus-*.sql` + `deployment/schema.sql` read by all three test suites.
+- `java/fixtures/` — shared `corpus/corpus-*.sql`, `deployment/schema.sql` and `clone/*.sql` (every supported kind, for C-71) read by the test suites.
 - `SPEC.md` — single language-neutral normative contract; `java/BINDING.md`, `typescript/BINDING.md` and `go/BINDING.md` hold language-specific API mappings; `docs/adr/` holds architectural decision records.
 
 ## Build & Test (TypeScript)
@@ -32,7 +32,7 @@ RECONCILER_TEST_URL=jdbc:postgresql://localhost:55999/rcl RECONCILER_TEST_USER=r
 
 - Core: pure unit tests (`FakeDb`/`FakeDialect`).
 - PostgreSQL: falls back to Testcontainers `postgres:18` when `RECONCILER_TEST_URL` is unset (or run `docker run -d --name reconciler-tck -e POSTGRES_USER=rcl -e POSTGRES_PASSWORD=rcl -e POSTGRES_DB=rcl -p 55999:5432 postgres:18`).
-- `corpus-01` requires `vector`/`pg_trgm` (skips on stock `postgres:18`); `AppendixCoverageTest` / `CanonicalDefinitionTest` skip superuser-only cases when not superuser.
+- `corpus-01` requires `vector`/`pg_trgm` (skips on stock `postgres:18`; GitHub runs it on PostgreSQL 18 with the `pgvector/pgvector` image); `AppendixCoverageTest` / `CanonicalDefinitionTest` skip superuser-only cases when not superuser.
 
 ## Build & Test (Go)
 
@@ -73,4 +73,5 @@ Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) 
 
 ## Verification Notes
 
+- Don't run the suites of two languages against the same database at the same time: an extension exists only once per database, so C-71 fails with `type "citext" does not exist`.
 - PostgreSQL catalog SQL is shared through `sql/postgresql/`; after changing it, synchronize `go/postgresql/internal/queries/sql/` (normally via `go generate`/`go/scripts/sync-sql.sh`) before running Go tests.

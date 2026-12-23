@@ -397,7 +397,7 @@ function missingPrivileges(id: ObjectId, want: SchemaObject, ns: string): Planne
     const target = bindObj(want, PgCatalog.GRANT_TARGET, ns);
     const plain = !want.attributes.has(PgCatalog.GRANT_COLUMN)
             && !want.attributes.has(PgCatalog.GRANT_PREFIX);
-    const changes = privilegesChanges(id, want, builtInGrants(want, target), ns, reason);
+    const changes = privilegesChanges(id, want, PgCatalog.builtInGrants(want.attributes, target), ns, reason);
     if (changes.length > 0) {
         return changes;
     }
@@ -910,14 +910,6 @@ function grantColumnIsGone(object: SchemaObject | undefined, desired: SchemaSnap
     return columns !== undefined && !listItems(columns).includes(column);
 }
 
-/** The grants an object has before any `GRANT` or `REVOKE` (A.5). */
-function builtInGrants(object: SchemaObject, target: string): string[] {
-    return object.attributes.has(PgCatalog.GRANT_COLUMN)
-                    || object.attributes.has(PgCatalog.GRANT_PREFIX) ? []
-            : /^(FUNCTION|PROCEDURE|ROUTINE) /.test(target) ? ["PUBLIC:EXECUTE"]
-            : /^(TYPE|DOMAIN) /.test(target) ? ["PUBLIC:USAGE"] : [];
-}
-
 /** The `grantee:PRIVILEGE[*]` token list of a `privileges=` canonical. */
 function aclTokens(canonical: string): string[] {
     let s = canonical;
@@ -1356,7 +1348,7 @@ function unexpected(id: ObjectId, have: SchemaObject,
         case ObjectKind.PRIVILEGES:
         case ObjectKind.DEFAULT_PRIVILEGES: {
             const stmts = privilegeStatements(have,
-                    builtInGrants(have, bindObj(have, PgCatalog.GRANT_TARGET, ns)),
+                    PgCatalog.builtInGrants(have.attributes, bindObj(have, PgCatalog.GRANT_TARGET, ns)),
                     aclTokens(have.definition.canonical), ns,
                     columnGrantsBeside(id, actual, options));
             if (stmts.length === 0) {

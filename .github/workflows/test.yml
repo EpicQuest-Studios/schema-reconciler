@@ -41,10 +41,12 @@ jobs:
       - name: Start PostgreSQL ${{ matrix.postgres }}
         env:
           PG_VERSION: ${{ matrix.postgres }}
+          # The official image plus the vector extension, which corpus-01 needs.
+          IMAGE: ${{ matrix.postgres == 18 && 'pgvector/pgvector:pg18' || format('postgres:{0}', matrix.postgres) }}
         run: |
           docker run -d --name pg -p 55999:5432 \
             -e POSTGRES_USER=rcl -e POSTGRES_PASSWORD=rcl -e POSTGRES_DB=rcl \
-            "postgres:$PG_VERSION" \
+            "$IMAGE" \
             -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c max_connections=200
           for _ in $(seq 1 60); do
             docker exec pg pg_isready -h 127.0.0.1 -U rcl -q && break
@@ -55,6 +57,11 @@ jobs:
           actual=$(PGPASSWORD=rcl psql -h localhost -p 55999 -U rcl -d rcl -Atc 'SHOW server_version_num')
           echo "server_version_num=$actual"
           test "$((actual / 10000))" = "$PG_VERSION"
+          # Without the extension, the suites would skip corpus-01.
+          if [ "$PG_VERSION" = 18 ]; then
+            PGPASSWORD=rcl psql -h localhost -p 55999 -U rcl -d rcl -c 'CREATE EXTENSION vector'
+            PGPASSWORD=rcl psql -h localhost -p 55999 -U rcl -d rcl -c 'DROP EXTENSION vector'
+          fi
 
       - if: startsWith(matrix.language, 'Java')
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0

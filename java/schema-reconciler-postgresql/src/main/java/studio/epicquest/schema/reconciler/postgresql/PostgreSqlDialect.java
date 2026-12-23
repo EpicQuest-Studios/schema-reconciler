@@ -27,6 +27,7 @@ import studio.epicquest.schema.reconciler.model.SchemaObject;
 import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.postgresql.internal.PgCatalog;
 import studio.epicquest.schema.reconciler.postgresql.internal.PgIdentifiers;
+import studio.epicquest.schema.reconciler.postgresql.internal.PgProof;
 import studio.epicquest.schema.reconciler.postgresql.internal.PgRender;
 import studio.epicquest.schema.reconciler.postgresql.internal.PgScriptCheck;
 import studio.epicquest.schema.reconciler.postgresql.internal.PgSql;
@@ -364,7 +365,8 @@ public final class PostgreSqlDialect implements Dialect {
     @Override
     public void executeScript(Connection connection, String script, String scratchNamespace)
             throws SQLException {
-        PgScriptCheck.check(script, scratchNamespace);
+        final var proof = !PgIdentifiers.isScratchName(scratchNamespace);
+        PgScriptCheck.check(script, scratchNamespace, proof);
         // one at a time: pgjdbc mis-splits a script that goes on after a
         // BEGIN ATOMIC body
         try (Statement s = connection.createStatement()) {
@@ -372,7 +374,32 @@ public final class PostgreSqlDialect implements Dialect {
                 s.execute(statement.text());
             }
         }
-        anchorScriptExtensions(connection, script, scratchNamespace);
+        if (!proof) {
+            // a proof commits, so it must not move an extension that was there before
+            anchorScriptExtensions(connection, script, scratchNamespace);
+        }
+    }
+
+    @Override
+    public boolean supportsProof() {
+        return true;
+    }
+
+    @Override
+    public void createProofNamespace(Connection connection, String namespace, Connection target)
+            throws SQLException {
+        PgProof.create(connection, namespace, target);
+    }
+
+    @Override
+    public void dropProofNamespace(Connection connection, String namespace) throws SQLException {
+        PgProof.drop(connection, namespace);
+    }
+
+    @Override
+    public List<Map<String, String>> readRows(Connection connection, String namespace, ObjectId table)
+            throws SQLException {
+        return PgProof.readRows(connection, namespace, table);
     }
 
     /**

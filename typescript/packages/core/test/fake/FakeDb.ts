@@ -332,7 +332,7 @@ export class FakeConnection implements SqlConnection {
     namespace = "main";
     overlay: Map<string, ObjectMap<SchemaObject>> | null = null;
     readonly heldLocks = new Set<string>();
-    private readonly db: FakeDb;
+    readonly db: FakeDb;
 
     constructor(db: FakeDb) {
         this.db = db;

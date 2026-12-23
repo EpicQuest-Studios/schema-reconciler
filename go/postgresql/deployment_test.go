@@ -93,7 +93,7 @@ func TestDeploymentFixture(t *testing.T) {
 	t.Run("A.7 migrated deployment fixture reconciles and is idempotent",
 		func(t *testing.T) {
 			namespace := newNamespace(t)
-			if err := ensureUuidv7(ctx); err != nil {
+			if err := ensureUuidv7(ctx, execute); err != nil {
 				t.Fatal(err)
 			}
 			script := migrateDeployment(t)
@@ -154,7 +154,7 @@ func TestDeploymentFixture(t *testing.T) {
 
 	t.Run("A.7 migrated fixture plans deterministically", func(t *testing.T) {
 		namespace := newNamespace(t)
-		if err := ensureUuidv7(ctx); err != nil {
+		if err := ensureUuidv7(ctx, execute); err != nil {
 			t.Fatal(err)
 		}
 		script := migrateDeployment(t)
@@ -173,7 +173,7 @@ func TestDeploymentFixture(t *testing.T) {
 
 	t.Run("3.1 dump() round-trips a reconciled namespace", func(t *testing.T) {
 		namespace := newNamespace(t)
-		if err := ensureUuidv7(ctx); err != nil {
+		if err := ensureUuidv7(ctx, execute); err != nil {
 			t.Fatal(err)
 		}
 		report, err := deploymentReconciler(t, namespace,

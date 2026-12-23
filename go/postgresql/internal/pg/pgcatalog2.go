@@ -139,8 +139,8 @@ func (d *catalogData) loadTextSearch(ctx context.Context, conn spi.Conn) error {
 		}
 	}
 	// configurations: parser reference plus the folded token→dict
-	// map chain; each map row renders an ALTER ... ADD MAPPING in
-	// mapseqno order inside POST_SQL
+	// map chain; each token renders one ALTER ... ADD MAPPING with its
+	// dictionaries in mapseqno order inside POST_SQL
 	rows, err = queryRows(ctx, conn, "ts_configurations", d.ns)
 	if err != nil {
 		return err
@@ -170,10 +170,14 @@ func (d *catalogData) loadTextSearch(ctx context.Context, conn spi.Conn) error {
 		canon := "ts_config=parser:" + prsref
 		if len(maps) > 0 {
 			var entries, alters []string
-			for _, m := range maps {
+			for i, m := range maps {
 				entries = append(entries, m.alias+"@"+strconv.FormatInt(m.seq, 10)+"="+m.dictref)
-				alters = append(alters, "ALTER TEXT SEARCH CONFIGURATION "+
-					qualified+" ADD MAPPING FOR "+m.alias+" WITH "+m.dictref)
+				if i > 0 && maps[i-1].alias == m.alias {
+					alters[len(alters)-1] += ", " + m.dictref
+				} else {
+					alters = append(alters, "ALTER TEXT SEARCH CONFIGURATION "+
+						qualified+" ADD MAPPING FOR "+m.alias+" WITH "+m.dictref)
+				}
 				if dict, ok := d.dictByOid[m.dictoid]; ok {
 					d.dep(&id, &dict)
 				}
@@ -197,7 +201,7 @@ type configMap struct {
 }
 
 // configMaps — the `pg_ts_config_map` rows of one configuration,
-// ordered by `mapseqno`: token alias (resolved through
+// ordered by token and `mapseqno`: token alias (resolved through
 // `ts_token_type(cfgparser)`, `tok<N>` when unresolvable),
 // sequence number and the dictionary reference as
 // `nspname.dictname` — normalized to `${namespace}` by
@@ -555,8 +559,9 @@ func (d *catalogData) loadOther(ctx context.Context, conn spi.Conn) error {
 		if err != nil {
 			return err
 		}
-		d.define(model.ObjectId{Kind: model.KindExtension,
-			Name: "extension:" + extname}, "extension",
+		id := model.ObjectId{Kind: model.KindExtension, Name: "extension:" + extname}
+		d.otherOid("pg_extension", num(r["oid"]), id)
+		d.define(id, "extension",
 			map[string]string{AttrCreateSQL: "CREATE EXTENSION IF NOT EXISTS " +
 				q + " WITH SCHEMA ${namespace}"})
 	}
@@ -1486,6 +1491,22 @@ func (d *catalogData) loadDependencies(ctx context.Context, conn spi.Conn) error
 		child := oidLookup(d.relByOid, num(r["child"]))
 		d.depOid(child, num(r["dep"]), true)
 	}
+	// everything that uses an extension -> that extension
+	rows, err = queryRows(ctx, conn, "dep_extension", d.ns)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		extension := model.ObjectId{Kind: model.KindExtension, Name: "extension:" + str(r["extname"])}
+		from := d.byClass(str(r["cls"]), num(r["objid"]))
+		if from != nil && r["col"] != nil {
+			column := model.ObjectId{Kind: model.KindColumn, Name: str(r["col"]), Parent: from.Name}
+			if _, ok := d.objects[column]; ok {
+				d.dep(&column, &extension)
+			}
+		}
+		d.dep(from, &extension)
+	}
 	// unsupported objects -> the managed objects they depend on.
 	// An OTHER object can never be recreated, so a dependent one must
 	// block a drop or recreate of what it uses (5.8.3): a rule or an
@@ -1622,7 +1643,7 @@ func (d *catalogData) computeDumpSql() error {
 			if !d.foldedSequence(id) {
 				statements = fragments(o, AttrCreateSQL, AttrOwnedSQL)
 			}
-		case model.KindPrivileges:
+		case model.KindPrivileges, model.KindDefaultPrivileges:
 			var err error
 			statements, err = privilegeDumpStatements(o)
 			if err != nil {

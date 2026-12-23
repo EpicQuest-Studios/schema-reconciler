@@ -28,6 +28,8 @@ import { ANNOTATIONS, PRUNE_CONTAINED, PRUNE_CONTAINERS } from "./ObjectGroups.t
 export interface Built {
     readonly plan: ReconcilePlan;
     readonly coveredByParent: Coverage;
+    /** The renames the plan runs, those of dependent names included. */
+    readonly renames: readonly RenameHint[];
 }
 
 const TOKEN = "${namespace}";
@@ -361,7 +363,7 @@ export class PlanBuilder {
         const visible = differences.filter(d => !covered.has(d.id));
         const plan = new ReconcilePlan(this.targetNamespace, this.dialect.id(),
                 this.actual.fingerprint, this.desired.fingerprint, visible, ordered);
-        return { plan, coveredByParent };
+        return { plan, coveredByParent, renames: renamed };
     }
 
     /**

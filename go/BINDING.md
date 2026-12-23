@@ -20,7 +20,7 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 | `github.com/EpicQuest-Studios/schema-reconciler/go/core/spi` | `spi` | Dialect SPI, connection abstraction and `database/sql` adapters |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/postgresql` | `postgresql` | PostgreSQL 14+ reference dialect |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/sqlite` | `sqlite` | SQLite 3.37+ dialect and specialized `database/sql` adapters |
-| `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-70 conformance-suite runner |
+| `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-77 conformance-suite runner |
 
 The core and dialects have zero non-standard runtime dependencies. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are test-only dependencies used by the live PostgreSQL and SQLite tests; applications supply the `database/sql` driver appropriate to their database.
 
@@ -41,8 +41,9 @@ Errors are values. The concrete error types embed `SchemaReconcilerError`, imple
 | `StalePlanError` | `StalePlanError` / `ErrStalePlan` |
 | `ApplyError` | `ApplyError` / `ErrApply` |
 | `VerificationError` | `VerificationError` / `ErrVerification` |
+| `ProofError` | `ProofError` / `ErrProof` |
 
-The carried data is idiomatic Go: `PolicyViolationError.Plan`, `StalePlanError.Plan`, `ApplyError.Applied`/`Failed`, `VerificationError.Remaining` and `SchemaReconcilerError.Timings()`. `UnsafePlanError`, `UnsupportedConstructError` and `DialectError` remain the root specification's abstract categories/reasons rather than additional concrete Go types. Driver errors are wrapped causes in the phase-appropriate error.
+The carried data is idiomatic Go: `PolicyViolationError.Plan`, `StalePlanError.Plan`, `ApplyError.Applied`/`Failed`, `VerificationError.Remaining`, `ProofError.Report` (nil unless the plan ran to its end) and `SchemaReconcilerError.Timings()`. `UnsafePlanError`, `UnsupportedConstructError` and `DialectError` remain the root specification's abstract categories/reasons rather than additional concrete Go types. Driver errors are wrapped causes in the phase-appropriate error.
 
 ## Type mapping
 
@@ -86,13 +87,15 @@ The `sqlite` package contains no SQLite driver import. Tests blank-import `moder
 
 The zero values `ReconcilePolicy{}` and `DesiredState{}` count as missing (SPEC.md 3.1, 3.3), not as defaults. The functions that fail return them, so an ignored error is caught as well. `Build()` rejects both with `ConfigurationError`, along with a policy that lacks one of its four decisions, and so does the multi-namespace builder. The policy functions that return an error reject a missing decision with `ErrInvalidArgument`; `WithAdditive`, `WithRebuild` and `WithDestructive` leave it to `Build()`. `Filter(nil)` and `PruneFilter(nil)` fail at `Build()`; `Listener(nil)` keeps the listener that is set.
 
-`SchemaReconciler` operations are `Plan(ctx)`, `PlanTimed(ctx)`, `Reconcile(ctx)`, `Apply(ctx, plan)`, `ApplyJSON(ctx, serializedPlan)` and `Dump(ctx)`. `DesiredStateOfScript`, `DesiredStateOfReader` and `DesiredStateOfPath` construct desired state.
+`SchemaReconciler` operations are `Plan(ctx)`, `PlanTimed(ctx)`, `Reconcile(ctx)`, `Apply(ctx, plan)`, `ApplyJSON(ctx, serializedPlan)`, `Prove(ctx, plan, options)`, `ProveJSON(ctx, serializedPlan, options)` and `Dump(ctx)`. `DesiredStateOfScript`, `DesiredStateOfReader` and `DesiredStateOfPath` construct desired state.
+
+`core.ProofOptions` is made with `ProofOfSeed(script)` or `ProofOfSchema()`, and `WithHooksInSeed(ids...)`. Its zero value is rejected with `ConfigurationError`, so a seed that was never set cannot pass as a proof without rows. `RowEffect` has the values `RowsLost`, `RowsChanged` and `RowsAdded`; `ProvenTable.Dropped` stands for an absent `rowsAfter`, and `RowLoss.ApprovalCode` is empty when absent.
 
 `core.NewMultiNamespaceBuilder()` constructs the multi-namespace API. Namespace registration uses `Namespace(name, WithDesiredState(...), WithCustomize(...))`; plans and dumps are returned as maps, with `Namespaces()` exposing deterministic configured order.
 
 ## Dialect SPI and registration
 
-`spi.Dialect` contains the required operations. The specification's optional/default SPI operations are represented by small optional interfaces — `CoreVersioner`, `SessionNamespaceBinder`, `DeferredNamespaceBinder` (`bindDeferredNamespace` and `unbindDeferredNamespace`), `StatementTimeoutSetter`, `DeferredStatementTimeoutBinder` (`bindDeferredStatementTimeout` and `unbindDeferredStatementTimeout`), `AccessChecker`, `ActualRenderer`, `RenameRenderer`, `StatementDumper`, `ChildrenCoverer`, `NameScoper`, `CompoundCoverer`, `ChangeValidator`, `AppliedValidator` (`validateApplied`), `AroundRebuilder` (`mustRebuildAround`), `FirstCommitter` (`commitsFirst`), `DDLLockBounder` (`ddlLockTimeout` and `isLockTimeout`), `ObjectKeeper` (`keepsObject`) and `ApprovalTargeter` (`approvalTarget`) — with helper functions in `spi` applying the required fallback when an interface is absent. `spi.RenderOptions` carries `ConcurrentIndexes`, `RenamedParents`, `StagedConstraints`, `ApprovedDrops` and `Renames`.
+`spi.Dialect` contains the required operations. The specification's optional/default SPI operations are represented by small optional interfaces — `CoreVersioner`, `SessionNamespaceBinder`, `DeferredNamespaceBinder` (`bindDeferredNamespace` and `unbindDeferredNamespace`), `StatementTimeoutSetter`, `DeferredStatementTimeoutBinder` (`bindDeferredStatementTimeout` and `unbindDeferredStatementTimeout`), `AccessChecker`, `ActualRenderer`, `RenameRenderer`, `StatementDumper`, `ChildrenCoverer`, `NameScoper`, `CompoundCoverer`, `ChangeValidator`, `AppliedValidator` (`validateApplied`), `AroundRebuilder` (`mustRebuildAround`), `FirstCommitter` (`commitsFirst`), `DDLLockBounder` (`ddlLockTimeout` and `isLockTimeout`), `ObjectKeeper` (`keepsObject`), `ApprovalTargeter` (`approvalTarget`) and `ProofSupporter` (`createProofNamespace`, `dropProofNamespace` and `readRows`) — with helper functions in `spi` applying the required fallback when an interface is absent. `spi.RenderOptions` carries `ConcurrentIndexes`, `RenamedParents`, `StagedConstraints`, `ApprovedDrops` and `Renames`.
 
 Go has no service-loader facility. Dialects are registered explicitly with `core.RegisterDialect` (both the PostgreSQL and SQLite dialects do so on package import) or supplied directly through `Builder.Dialect`. `core.RegisteredDialects` is the deterministic discovery candidate set; `core.UnregisterDialect` is available for tests. Selection semantics are unchanged: explicit first, otherwise the single candidate whose `Supports` accepts connection metadata.
 
@@ -104,4 +107,4 @@ The PostgreSQL dialect is `postgresql.Dialect`. Its hook store is constructed wi
 
 ## Conformance
 
-`tck.RunConformanceSuite(t, hooks)` registers scenarios C-01 through C-70 as subtests using the standard `testing` package. `tck.Hooks` supplies the data source, dialect, namespace lifecycle and optional capability hooks. Skips are allowed only for undeclared kinds/capabilities and must be visible as test skips.
+`tck.RunConformanceSuite(t, hooks)` registers scenarios C-01 through C-77 as subtests using the standard `testing` package. `tck.Hooks` supplies the data source, dialect, namespace lifecycle and optional capability hooks. Skips are allowed only for undeclared kinds/capabilities and must be visible as test skips.

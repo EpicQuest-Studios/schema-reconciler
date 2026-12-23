@@ -4,6 +4,8 @@ import type { DesiredState } from "./DesiredState.ts";
 import { Duration } from "./Duration.ts";
 import type { ReconcileListener } from "./ReconcileListener.ts";
 import { ReconcilePolicy } from "./ReconcilePolicy.ts";
+import type { ProofOptions } from "./ProofOptions.ts";
+import type { ProofReport } from "./ProofReport.ts";
 import type { ReconcileReport } from "./ReconcileReport.ts";
 import type { TimedPlan } from "./TimedPlan.ts";
 import { Engine } from "./internal/Engine.ts";
@@ -71,6 +73,27 @@ export class SchemaReconciler {
             throw new TypeError("serializedPlan is required");
         }
         return this.engine.applyJson(serializedPlan);
+    }
+
+    /**
+     * Runs a plan on a copy of the target's schema in the scratch database and
+     * checks the resulting schema and, with a seed, what became of the rows
+     * (spec 5.9). The target is only read. Hooks do not run. Requires
+     * {@code scratchDataSource}; fails with {@link ProofException}.
+     */
+    prove(plan: ReconcilePlan, options: ProofOptions = {}): Promise<ProofReport> {
+        if (plan == null) {
+            throw new TypeError("plan is required");
+        }
+        return this.engine.prove(plan, options);
+    }
+
+    /** {@link prove} for a plan serialised by {@link ReconcilePlan.toJson}. */
+    proveJson(serializedPlan: string, options: ProofOptions = {}): Promise<ProofReport> {
+        if (serializedPlan == null) {
+            throw new TypeError("serializedPlan is required");
+        }
+        return this.engine.proveJson(serializedPlan, options);
     }
 
     /**

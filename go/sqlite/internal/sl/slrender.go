@@ -911,6 +911,9 @@ func CoveredChildren(created model.Difference, desired model.SchemaSnapshot) []m
 }
 
 func DumpStatements(obj model.SchemaObject) []string {
+	if obj.ID.Kind == model.KindOther && strings.HasPrefix(obj.ID.Name, "shadow:") {
+		return nil // SQLite creates it with its virtual table
+	}
 	sqlText := obj.Attributes[CreateSQL]
 	if sqlText == "" {
 		return nil

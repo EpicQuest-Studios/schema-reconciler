@@ -61,6 +61,12 @@ final class PgTestDatabase {
         return new Simple(url, user, password);
     }
 
+    /** Another database on the same server. */
+    static DataSource database(String name) {
+        start();
+        return new Simple(url.replaceFirst("/[^/?]*(\\?.*)?$", "/" + name + "$1"), user, password);
+    }
+
     /** A DataSource that authenticates as another role (preflight tests). */
     static DataSource dataSource(String user, String password) {
         start();

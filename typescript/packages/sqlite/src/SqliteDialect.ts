@@ -6,6 +6,7 @@ import type { DatabaseMetadata, Difference, Duration, ObjectId, PlannedChange,
         RenderOptions, SchemaSnapshot, SqlConnection, Dialect }
         from "@epicquest-studios/schema-reconciler-core";
 import * as Catalog from "./internal/SqliteCatalog.ts";
+import * as Proof from "./internal/SqliteProof.ts";
 import * as Render from "./internal/SqliteRender.ts";
 import * as Check from "./internal/SqliteScriptCheck.ts";
 import * as Sql from "./internal/SqliteSql.ts";
@@ -125,6 +126,20 @@ export class SqliteDialect implements Dialect {
         }
     }
 
+    createProofNamespace(connection: SqlConnection, namespace: string,
+            target: SqlConnection): Promise<void> {
+        return Proof.create(connection, namespace, target);
+    }
+
+    dropProofNamespace(connection: SqlConnection, namespace: string): Promise<void> {
+        return Proof.drop(connection, namespace);
+    }
+
+    readRows(connection: SqlConnection, namespace: string,
+            table: ObjectId): Promise<ReadonlyMap<string, string | null>[]> {
+        return Proof.readRows(connection, namespace, table);
+    }
+
     async executeScript(connection: SqlConnection, script: string,
             scratchNamespace: string): Promise<void> {
         Check.check(script, scratchNamespace);
@@ -226,6 +241,9 @@ export class SqliteDialect implements Dialect {
     }
 
     dumpStatements(object: SchemaObject): string[] {
+        if (object.id.kind === ObjectKind.OTHER && object.id.name.startsWith("shadow:")) {
+            return []; // SQLite creates it with its virtual table
+        }
         const sql = object.attributes.get(Catalog.CREATE_SQL);
         return sql === undefined ? [] : [sql];
     }

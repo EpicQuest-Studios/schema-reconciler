@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,6 +103,75 @@ func scratch() spi.DB {
 	return spi.NewDB(scratchPool, postgresql.MetadataProbe)
 }
 
+// testDB is another database on the same server.
+type testDB struct {
+	name string
+	pool *sql.DB
+}
+
+// createDatabase creates a database that lives as long as the test.
+func createDatabase(t *testing.T, prefix string) testDB {
+	t.Helper()
+	requireDB(t)
+	name := fmt.Sprintf("%s_%s_%d", prefix, runID, sequence.Add(1))
+	if err := execute(context.Background(), "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	dsn, err := url.Parse(testURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsn.Path = "/" + name
+	pool, err := sql.Open("pgx", dsn.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		if err := execute(context.Background(), "DROP DATABASE "+name); err != nil {
+			t.Error(err)
+		}
+	})
+	return testDB{name: name, pool: pool}
+}
+
+func (db testDB) dataSource() spi.DB { return spi.NewDB(db.pool, postgresql.MetadataProbe) }
+
+func (db testDB) execute(ctx context.Context, sqlText string) error {
+	_, err := db.pool.ExecContext(ctx, sqlText)
+	return err
+}
+
+// mustExecute fails the test when sqlText does.
+func (db testDB) mustExecute(t *testing.T, sqlText string) {
+	t.Helper()
+	if err := db.execute(context.Background(), sqlText); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// texts returns the first column of a query, joined by commas.
+func (db testDB) texts(t *testing.T, query string) string {
+	t.Helper()
+	rows, err := db.pool.QueryContext(context.Background(), query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, value)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(out, ",")
+}
+
 // execute runs sql on a throwaway scratch-pool connection.
 func execute(ctx context.Context, sqlText string) error {
 	c, err := scratchPool.Conn(ctx)
@@ -135,7 +205,7 @@ func serverMajor(ctx context.Context) (int, error) {
 // ensureUuidv7 installs a pg_catalog.uuidv7() stand-in on pre-18
 // servers so fixtures written against the v18 built-in still exercise
 // the whole pipeline.
-func ensureUuidv7(ctx context.Context) error {
+func ensureUuidv7(ctx context.Context, execute func(context.Context, string) error) error {
 	major, err := serverMajor(ctx)
 	if err != nil {
 		return err

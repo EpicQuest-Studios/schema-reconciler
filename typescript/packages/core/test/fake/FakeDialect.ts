@@ -33,11 +33,9 @@ const RELATION_NAMESPACE_OTHERS: ReadonlySet<string> = new Set([
  */
 export class FakeDialect implements Dialect {
 
-    private readonly db: FakeDb;
     private readonly supportedKinds: ReadonlySet<ObjectKind>;
 
-    constructor(db: FakeDb, supportedKinds?: Iterable<ObjectKind>) {
-        this.db = db;
+    constructor(_db: FakeDb, supportedKinds?: Iterable<ObjectKind>) {
         this.supportedKinds = new Set(supportedKinds ?? Object.values(ObjectKind));
     }
 
@@ -54,7 +52,7 @@ export class FakeDialect implements Dialect {
     }
 
     acquireLock(connection: SqlConnection, namespace: string, timeout: Duration): Promise<void> {
-        if (!this.db.tryLock(handle(connection), namespace, timeout)) {
+        if (!handle(connection).db.tryLock(handle(connection), namespace, timeout)) {
             throw new LockTimeoutException("namespace '" + namespace
                     + "': lock not acquired within " + timeout);
         }
@@ -62,7 +60,7 @@ export class FakeDialect implements Dialect {
     }
 
     releaseLock(connection: SqlConnection, namespace: string): Promise<void> {
-        this.db.unlock(handle(connection), namespace);
+        handle(connection).db.unlock(handle(connection), namespace);
         return Promise.resolve();
     }
 
@@ -72,13 +70,13 @@ export class FakeDialect implements Dialect {
     }
 
     createScratchNamespace(connection: SqlConnection, _targetNamespace: string): Promise<string> {
-        const scratch = this.db.nextScratch();
-        this.db.stateOf(handle(connection), scratch);
+        const scratch = handle(connection).db.nextScratch();
+        handle(connection).db.stateOf(handle(connection), scratch);
         return Promise.resolve(scratch);
     }
 
     dropScratchNamespace(connection: SqlConnection, scratchNamespace: string): Promise<void> {
-        this.db.stateOf(handle(connection), scratchNamespace).clear();
+        handle(connection).db.stateOf(handle(connection), scratchNamespace).clear();
         return Promise.resolve();
     }
 
@@ -93,7 +91,7 @@ export class FakeDialect implements Dialect {
     }
 
     async readSnapshot(connection: SqlConnection, namespace: string): Promise<SchemaSnapshot> {
-        return SchemaSnapshot.of(this.db.stateOf(handle(connection), namespace));
+        return SchemaSnapshot.of(handle(connection).db.stateOf(handle(connection), namespace));
     }
 
     render(difference: Difference, snapshot: SchemaSnapshot,

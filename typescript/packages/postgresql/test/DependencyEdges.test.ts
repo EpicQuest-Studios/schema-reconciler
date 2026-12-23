@@ -153,6 +153,30 @@ const EDGES: readonly Edge[] = [
             + " ALTER TABLE t ADD CONSTRAINT ck CHECK (id === id)",
             id(ObjectKind.CHECK, "ck", "t"),
             id(ObjectKind.OPERATOR, "===(integer,integer)")),
+    edge("transform -> routine", "CREATE TYPE pair AS (a int, b int); "
+            + "CREATE FUNCTION pair_from(internal) RETURNS internal LANGUAGE internal IMMUTABLE AS 'textin'; "
+            + "CREATE TRANSFORM FOR pair LANGUAGE plpgsql (FROM SQL WITH FUNCTION pair_from(internal))",
+            id(ObjectKind.TRANSFORM, "pair/plpgsql"),
+            id(ObjectKind.ROUTINE, "pair_from(internal)")),
+    ...([
+        ["column", "CREATE TABLE x (s seg)", ObjectKind.COLUMN, "s", "x"],
+        ["table", "CREATE TABLE x (s seg)", ObjectKind.TABLE, "x"],
+        ["array column", "CREATE TABLE x (s seg[])", ObjectKind.COLUMN, "s", "x"],
+        ["column default", "CREATE TABLE x (b boolean DEFAULT seg_lt('1', '2'))", ObjectKind.TABLE, "x"],
+        ["view", "CREATE VIEW x AS SELECT '1'::seg AS s", ObjectKind.VIEW, "x"],
+        ["routine", "CREATE FUNCTION x(seg) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            ObjectKind.ROUTINE, "x(seg)"],
+        ["domain", "CREATE DOMAIN x AS seg", ObjectKind.DOMAIN, "x"],
+        ["domain check", "CREATE DOMAIN x AS text CHECK (seg_lt(VALUE::seg, '2'))", ObjectKind.DOMAIN, "x"],
+        ["composite type", "CREATE TYPE x AS (s seg)", ObjectKind.TYPE, "x"],
+        ["index", "CREATE TABLE y (s seg); CREATE INDEX x ON y USING gist (s)", ObjectKind.INDEX, "x", "y"],
+        ["check constraint", "CREATE TABLE y (s seg, CONSTRAINT x CHECK (s <> '1'))",
+            ObjectKind.CHECK, "x", "y"],
+        ["policy", "CREATE TABLE y (s text); CREATE POLICY x ON y USING (s::seg <> '1')",
+            ObjectKind.POLICY, "x", "y"],
+    ] as [string, string, ObjectKind, string, string?][]).map(([label, sql, kind, name, parent]) =>
+        edge(label + " -> extension", "CREATE EXTENSION seg; " + sql,
+                id(kind, name, parent), id(ObjectKind.EXTENSION, "extension:seg"))),
 ];
 
 describe("DependencyEdgesTest", {
@@ -190,5 +214,30 @@ describe("DependencyEdgesTest", {
             }
         }
         assert.equal(failures.length, 0, failures.join("\n"));
+    });
+
+    it("a text search mapping reads the same under every query plan", async () => {
+        const schema = "dep_" + RUN_ID + "_" + (++sequence);
+        const quoted = dialect.quoteIdentifier(schema);
+        const c = await scratch.connect();
+        try {
+            await c.setAutoCommit(false);
+            await c.execute("CREATE SCHEMA " + quoted);
+            await c.execute("SET LOCAL search_path = " + quoted);
+            await c.execute("CREATE TEXT SEARCH CONFIGURATION c (PARSER = pg_catalog.default)");
+            await c.execute("ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR word WITH simple, english_stem");
+            await c.execute("ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR asciiword WITH simple");
+            const read = async (settings: string) => {
+                await c.execute(settings);
+                return (await dialect.readSnapshot(c, schema)).objects
+                        .get(id(ObjectKind.TEXT_SEARCH_CONFIGURATION, "c"))!.definition;
+            };
+            const table = await read("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_nestloop = off");
+            const index = await read("SET LOCAL enable_indexscan = on; SET LOCAL enable_nestloop = on; SET LOCAL enable_seqscan = off");
+            assert.deepEqual(table, index);
+        } finally {
+            await c.rollback();
+            await c.close();
+        }
     });
 });

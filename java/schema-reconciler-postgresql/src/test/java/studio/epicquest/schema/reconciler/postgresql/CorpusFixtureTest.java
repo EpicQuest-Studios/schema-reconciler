@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -19,6 +20,7 @@ import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Named;
@@ -52,6 +54,15 @@ class CorpusFixtureTest {
     private final Dialect dialect = new PostgreSqlDialect();
     private String namespace;
 
+    private static DataSource copy;
+
+    @BeforeAll
+    static void createCopy() throws SQLException {
+        final var name = "corpus_copy_" + Long.toHexString(RUN_ID);
+        PgTestDatabase.execute(PgTestDatabase.dataSource(), "CREATE DATABASE " + name);
+        copy = PgTestDatabase.database(name);
+    }
+
     @BeforeEach
     void createNs() throws Exception {
         namespace = "corpus_" + Long.toHexString(RUN_ID)
@@ -65,7 +76,9 @@ class CorpusFixtureTest {
     }
 
     @AfterAll
-    static void stop() {
+    static void stop() throws SQLException {
+        PgTestDatabase.execute(PgTestDatabase.dataSource(),
+                "DROP DATABASE corpus_copy_" + Long.toHexString(RUN_ID));
         PgTestDatabase.stop();
     }
 
@@ -126,6 +139,7 @@ class CorpusFixtureTest {
     private void prepareEnvironment(String raw) throws SQLException {
         if (raw.contains("uuidv7")) {
             PgTestDatabase.ensureUuidv7(dataSource);
+            PgTestDatabase.ensureUuidv7(copy);
         }
         final var roles = new TreeSet<String>();
         final var rm = ROLE_REF.matcher(raw);
@@ -141,8 +155,10 @@ class CorpusFixtureTest {
             final var ext = em.group(1);
             assumeTrue(extensionAvailable(ext),
                     "extension " + ext + " not available on this server");
-            execute("CREATE EXTENSION IF NOT EXISTS " + dialect.quoteIdentifier(ext)
-                    + " SCHEMA pg_catalog");
+            for (final var database : List.of(dataSource, copy)) {
+                PgTestDatabase.execute(database, "CREATE EXTENSION IF NOT EXISTS "
+                        + dialect.quoteIdentifier(ext) + " SCHEMA pg_catalog");
+            }
         }
     }
 
@@ -211,7 +227,7 @@ class CorpusFixtureTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("corpusFiles")
-    @DisplayName("3.1 dump() round-trips the reconciled corpus schema")
+    @DisplayName("3.1 dump() round-trips the reconciled corpus schema and copies it (5.9)")
     void corpusDumpRoundTrips(Path file) throws Exception {
         String raw;
         try {
@@ -237,5 +253,9 @@ class CorpusFixtureTest {
         assertEquals(ReconcileOutcome.UP_TO_DATE, self.outcome(),
                 () -> "dump replay reported changes: " + self.plan().changes());
         assertEquals(dump, dumper.dump(), "second dump is not byte-identical");
+        final var prover = SchemaReconciler.builder().dataSource(dataSource).scratchDataSource(copy)
+                .namespace(namespace).dialect(dialect).policy(ReconcilePolicy.reportOnly())
+                .desiredState(DesiredState.ofScript("")).build();
+        prover.prove(prover.plan());
     }
 }

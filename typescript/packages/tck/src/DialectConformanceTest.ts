@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it, beforeEach, afterEach } from "node:test";
 import type { TestContext } from "node:test";
 import {
-        ChangeAction, ChangeSafety, Decision, DesiredState,
+        ChangeAction, ChangeSafety, ConfigurationException, Decision, DesiredState,
         DesiredStateException, DifferenceType, Duration, IllegalArgumentError,
         LockTimeoutException, ObjectId, ObjectKind, PlannedChange, PlanningException,
-        PolicyViolationException, ReconcileOutcome, ReconcilePlan,
+        PolicyViolationException, ProofException, ReconcileOutcome, ReconcilePlan,
         ReconcilePolicy, SchemaReconciler, StalePlanException }
         from "@epicquest-studios/schema-reconciler-core";
 import type { Dialect, SchemaSnapshot, SqlDataSource }
@@ -13,7 +13,7 @@ import type { Dialect, SchemaSnapshot, SqlDataSource }
 import { TrackingDataSource } from "./TrackingDataSource.ts";
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-70.
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-77.
  * Where Java subclasses {@code DialectConformanceTest}, TypeScript calls
  * {@link dialectConformanceSuite} with the same hooks: a disposable
  * database plus per-test namespaces. Skips are permitted only for kinds
@@ -30,6 +30,13 @@ export interface UnsupportedScript {
 
 type MaybePromise<T> = T | Promise<T>;
 
+/** A schema that must be copied without a difference (C-71). */
+export interface CloneFixture {
+    readonly name: string;
+    /** Creates the schema in the namespace, and outside of it, on both databases, what it needs. */
+    load(namespace: string): Promise<void>;
+}
+
 /** The hooks a dialect supplies — the Java abstract/optional methods. */
 export interface ConformanceHooks {
     /** A data source on the disposable database under test. */
@@ -42,6 +49,16 @@ export interface ConformanceHooks {
     dropNamespace(namespace: string): Promise<void>;
     /** A second data source on the same engine, for `scratchDataSource` (C-26). */
     scratchDataSource?(): SqlDataSource;
+    /**
+     * A separate, empty database of the same engine, for `prove()` (C-71 to
+     * C-77). Every namespace name must be free in it. Required when the
+     * dialect implements `createProofNamespace`.
+     */
+    proofDataSource?(): SqlDataSource;
+    /** Schemas that together hold every supported kind (C-71). Required like {@link proofDataSource}. */
+    cloneFixtures?(): readonly CloneFixture[];
+    /** The supported kinds that no fixture can hold, each with the reason (C-71). */
+    kindsWithoutCloneFixture?(): ReadonlyMap<ObjectKind, string>;
     /** Asserts that no scratch namespace survives on the target (C-15, C-22). */
     assertNoScratchNamespacesLeft?(): Promise<void>;
     /** Asserts that a pooled connection carries no lock/session state (C-21). */
@@ -86,7 +103,7 @@ export interface ConformanceHooks {
     ownershipRoleTeardownDdl?(): MaybePromise<string | undefined>;
 }
 
-/** Registers the C-01…C-70 scenarios under one {@link describe} block. */
+/** Registers the C-01…C-77 scenarios under one {@link describe} block. */
 export function dialectConformanceSuite(hooks: ConformanceHooks,
         options?: { skip?: boolean | string }): void {
     let namespace = "";
@@ -252,7 +269,7 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
                 + JSON.stringify(changes.map(c => c.target + " "
                         + c.action + "/" + c.safety)));
 
-    describe("DialectConformanceTest (C-01…C-70)", {
+    describe("DialectConformanceTest (C-01…C-77)", {
         skip: options?.skip ?? false,
     }, () => {
         const dropNamespace = async () => {
@@ -1793,6 +1810,176 @@ CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY fam
                     PolicyViolationException);
             assert.ok(await present(column("a70", "kept70")), "the other column must stay");
             assert.equal(await count("a70"), 1, "the row must survive");
+        });
+
+        /** False, with the test skipped, for a dialect without `prove()`; its hooks are not optional. */
+        const assumeProof = (t: TestContext) => {
+            if (dialect().createProofNamespace === undefined) {
+                t.skip("the dialect does not support prove()");
+                return false;
+            }
+            assert.ok(hooks.proofDataSource !== undefined && hooks.cloneFixtures !== undefined,
+                    "a dialect that supports prove() needs proofDataSource and cloneFixtures");
+            return true;
+        };
+
+        const prover = (script: string, policy = ReconcilePolicy.defaults()) => reconcilerBuilder()
+                .scratchDataSource(hooks.proofDataSource!()).policy(policy)
+                .desiredState(DesiredState.ofScript(script));
+
+        const anything = ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY);
+
+        it("C-71 every schema can be copied without a difference", async (t) => {
+            if (!assumeProof(t)) { return; }
+            const missing = new Set(dialect().capabilities().supportedKinds);
+            for (const fixture of hooks.cloneFixtures!()) {
+                await fixture.load(namespace);
+                for (const id of (await snapshot()).objects.keys()) {
+                    missing.delete(id.kind);
+                }
+                const reconciler = prover("", ReconcilePolicy.reportOnly()).build();
+                try {
+                    await reconciler.prove(await reconciler.plan());
+                } catch (e) {
+                    assert.fail(fixture.name + ": " + (e as Error).message);
+                }
+                await dropNamespace();
+                namespace = await hooks.createNamespace();
+            }
+            for (const kind of hooks.kindsWithoutCloneFixture?.().keys() ?? []) {
+                assert.ok(missing.delete(kind), kind + " does not need an exception");
+            }
+            assert.deepEqual([...missing], [], "no fixture holds these supported kinds");
+        });
+
+        it("C-72 a good plan is proven, and only the copy changes", async (t) => {
+            if (!assumeProof(t)) { return; }
+            await reconciler("CREATE TABLE a72 (id bigint NOT NULL, name text)").reconcile();
+            const script = `CREATE TABLE a72 (id bigint NOT NULL, name text, extra bigint);
+CREATE VIEW v72 AS SELECT id FROM a72`;
+            const before = (await snapshot()).fingerprint;
+            const proven = prover(script).build();
+            const plan = await proven.plan();
+            // the second proof finds the namespace free again
+            for (const seed of ["INSERT INTO a72 VALUES (1, 'x'), (2, NULL)",
+                "INSERT INTO ${namespace}.a72 VALUES (1, 'x')"]) {
+                const report = await proven.prove(plan, { seed });
+                const rows = seed.includes("NULL") ? 2 : 1;
+                assert.ok(report.seeded);
+                assert.deepEqual(report.tables.map(r => [r.table.name, r.rowsBefore, r.rowsAfter]),
+                        [["a72", rows, rows]]);
+                assert.deepEqual(report.losses, []);
+                assert.equal((await snapshot()).fingerprint, before);
+                assert.equal(await count("a72"), 0, "the seed belongs to the copy only");
+            }
+            assert.equal((await proven.proveJson(plan.toJson())).seeded, false);
+            assert.equal((await proven.apply(plan)).outcome, ReconcileOutcome.RECONCILED);
+        });
+
+        it("C-73 a forgotten rename hint fails the proof", async (t) => {
+            if (!assumeProof(t) || !assumeKind(t, ObjectKind.COLUMN)) { return; }
+            await reconciler("CREATE TABLE a73 (id bigint, name text)").reconcile();
+            const script = "CREATE TABLE a73 (id bigint, title text)";
+            const seed = "INSERT INTO a73 VALUES (1, 'x'), (2, 'y'), (3, NULL)";
+            const proof = async (text: string, policy: ReconcilePolicy) => {
+                const reconciler = prover(text, policy).build();
+                return reconciler.prove(await reconciler.plan(), { seed });
+            };
+            const failed = await rejects(proof(script, anything), ProofException);
+            assert.equal(failed.report?.losses.length, 1);
+            const loss = failed.report!.losses[0]!;
+            assert.ok(loss.object.equals(column("a73", "name")), String(loss.object));
+            assert.deepEqual([loss.count, loss.planned, loss.approved], [2, true, false]);
+            assert.ok(failed.message.includes(loss.approvalCode!), failed.message);
+            assert.equal((await proof(script, anything.withApprovedChange(loss.approvalCode!)))
+                    .losses[0]?.approved, true);
+            const hinted = await proof("-- @reconciler rename COLUMN a73.name -> title\n" + script, anything);
+            assert.deepEqual(hinted.losses, []);
+        });
+
+        it("C-74 rows that do not fit the plan fail the proof", async (t) => {
+            if (!assumeProof(t) || !assumeKind(t, ObjectKind.INDEX)) { return; }
+            await reconciler("CREATE TABLE a74 (id bigint)").reconcile();
+            const reconciler74 = prover("CREATE TABLE a74 (id bigint); CREATE UNIQUE INDEX u74 ON a74 (id)")
+                    .build();
+            const plan = await reconciler74.plan();
+            const failed = await rejects(reconciler74.prove(plan,
+                    { seed: "INSERT INTO a74 VALUES (1), (1)" }), ProofException);
+            assert.match(failed.message, /failed on the copy at CREATE INDEX a74\.u74: /);
+            await reconciler74.prove(plan, { seed: "INSERT INTO a74 VALUES (1), (2)" });
+            assert.ok(!(await present(index("a74", "u74"))), "the target must not change");
+        });
+
+        it("C-75 a plan or seed that is not what it should be is refused", async (t) => {
+            if (!assumeProof(t)) { return; }
+            await reconciler("CREATE TABLE a75 (id bigint)").reconcile();
+            const reconciler75 = prover("CREATE TABLE a75 (id bigint); CREATE TABLE b75 (id bigint)").build();
+            const plan = await reconciler75.plan();
+            const edited = new ReconcilePlan(plan.targetNamespace, plan.dialectId,
+                    plan.actualFingerprint, plan.desiredFingerprint, plan.differences, []);
+            await rejects(reconciler75.prove(edited), StalePlanException);
+            for (const [seed, message] of [
+                ["CREATE TABLE c75 (id bigint)", /seed script changed the schema: .*TABLE c75/],
+                ["INSERT INTO nowhere VALUES (1)", /seed script failed/],
+                ["DELETE FROM a75", /inserted no rows/],
+            ] as const) {
+                assert.match((await rejects(reconciler75.prove(plan, { seed }), ProofException)).message, message);
+            }
+            await reconciler75.prove(plan);
+            await execute("CREATE TABLE " + qualified("late75") + " (id bigint)");
+            await rejects(reconciler75.prove(plan), StalePlanException);
+        });
+
+        it("C-76 a hook that the plan may depend on fails the proof", async (t) => {
+            if (!assumeProof(t) || !assumeKind(t, ObjectKind.INDEX)) { return; }
+            await reconciler("CREATE TABLE a76 (id bigint)").reconcile();
+            let ran = 0;
+            const hooked = (script: string) => prover(script)
+                    .hook({ id: "fill", phase: "PRE_APPLY", run: () => { ran++; } }).build();
+            const unique = hooked("CREATE TABLE a76 (id bigint); CREATE UNIQUE INDEX u76 ON a76 (id)");
+            const plan = await unique.plan();
+            const failed = await rejects(unique.prove(plan), ProofException);
+            assert.match(failed.message, /'fill'/);
+            assert.match(failed.message, /INDEX a76\.u76/);
+            assert.deepEqual((await unique.prove(plan, { hooksInSeed: ["fill"] })).hooksNotRun, ["fill"]);
+            await rejects(unique.prove(plan, { hooksInSeed: ["fil"] }), ConfigurationException);
+            const harmless = hooked("CREATE TABLE a76 (id bigint); CREATE VIEW v76 AS SELECT id FROM a76");
+            assert.deepEqual((await harmless.prove(await harmless.plan())).hooksNotRun, ["fill"]);
+            assert.equal(ran, 0, "no hook may run in a proof");
+        });
+
+        it("C-77 a scratch database that is not free is refused and left alone", async (t) => {
+            if (!assumeProof(t)) { return; }
+            await reconciler("CREATE TABLE a77 (id bigint)").reconcile();
+            const before = (await snapshot()).fingerprint;
+            const free = prover("CREATE TABLE a77 (id bigint)").build();
+            const plan = await free.plan();
+            const same = prover("CREATE TABLE a77 (id bigint)").scratchDataSource(dataSource()).build();
+            assert.match((await rejects(same.prove(plan), ConfigurationException)).message, /same database/);
+            assert.equal((await snapshot()).fingerprint, before);
+
+            const other = await hooks.proofDataSource!().connect();
+            const own = await dataSource().connect();
+            const transaction = async (work: () => Promise<void>) => {
+                await other.setAutoCommit(false);
+                await work();
+                await other.commit();
+                await other.setAutoCommit(true);
+            };
+            try {
+                await transaction(async () => {
+                    await dialect().createProofNamespace!(other, namespace, own);
+                    await other.execute("CREATE TABLE " + qualified("mine77") + " (id bigint)");
+                });
+                assert.match((await rejects(free.prove(plan), ConfigurationException)).message,
+                        /already .*1 object \(.*mine77/);
+                assert.deepEqual(await other.query("SELECT * FROM " + qualified("mine77")), []);
+                await transaction(() => dialect().dropProofNamespace!(other, namespace));
+            } finally {
+                await own.close();
+                await other.close();
+            }
+            await free.prove(plan);
         });
     });
 }

@@ -38,7 +38,18 @@ public final class ScriptProcessor {
                             + " must not be quoted; the replacement is already quoted");
         }
         checkLiteralTarget(script, targetNamespace, dialect);
-        final var quotedScratch = dialect.quoteIdentifier(scratchNamespace);
+        final var result = substitute(script, dialect.quoteIdentifier(scratchNamespace));
+        this.substituted = result.text();
+        this.hasPlaceholder = result.found();
+        final var directives = RenameHints.parseDirectives(script);
+        this.renameHints = directives.renameHints();
+        this.retireTargets = directives.retireTargets();
+    }
+
+    /** A script with its placeholders replaced, and whether there were any. */
+    record Substituted(String text, boolean found) { }
+
+    static Substituted substitute(String script, String quotedNamespace) {
         final var out = new StringBuilder(script.length() + 64);
         var found = false;
         var i = 0;
@@ -47,18 +58,14 @@ public final class ScriptProcessor {
                 out.append('\0');
                 i += ESCAPED.length();
             } else if (script.startsWith(TOKEN, i)) {
-                out.append(quotedScratch);
+                out.append(quotedNamespace);
                 found = true;
                 i += TOKEN.length();
             } else {
                 out.append(script.charAt(i++));
             }
         }
-        this.substituted = out.toString().replace("\0", TOKEN);
-        this.hasPlaceholder = found;
-        final var directives = RenameHints.parseDirectives(script);
-        this.renameHints = directives.renameHints();
-        this.retireTargets = directives.retireTargets();
+        return new Substituted(out.toString().replace("\0", TOKEN), found);
     }
 
     /** The script with every placeholder replaced by the quoted scratch namespace. */

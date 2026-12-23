@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { describe, it, beforeEach, afterEach } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Decision, DesiredState, ReconcileOutcome, ReconcilePolicy,
         SchemaReconciler } from "@epicquest-studios/schema-reconciler-core";
 import { PostgreSqlDialect } from "../src/PostgreSqlDialect.ts";
-import { PgTestDataSource, available, ensureUuidv7, execute, serverMajor }
+import { PgTestDataSource, available, database, ensureUuidv7, execute, serverMajor }
         from "./PgTestDatabase.ts";
 
 /**
@@ -31,6 +31,8 @@ const ds = new PgTestDataSource();
 const dialect = new PostgreSqlDialect();
 
 const RUN_ID = process.hrtime.bigint().toString(16);
+const COPY = "corpus_copy_" + RUN_ID;
+const copy = database(COPY);
 let sequence = 0;
 let namespace = "";
 
@@ -71,6 +73,7 @@ async function extensionAvailable(name: string): Promise<boolean> {
 async function prepareEnvironment(raw: string): Promise<string | undefined> {
     if (raw.includes("uuidv7")) {
         await ensureUuidv7(ds);
+        await ensureUuidv7(copy);
     }
     const roles = new Set<string>();
     for (const m of raw.matchAll(ROLE_REF)) {
@@ -85,8 +88,10 @@ async function prepareEnvironment(raw: string): Promise<string | undefined> {
         if (!(await extensionAvailable(ext))) {
             return "extension " + ext + " not available on this server";
         }
-        await execute(ds, "CREATE EXTENSION IF NOT EXISTS "
-                + dialect.quoteIdentifier(ext) + " SCHEMA pg_catalog");
+        for (const database of [ds, copy]) {
+            await execute(database, "CREATE EXTENSION IF NOT EXISTS "
+                    + dialect.quoteIdentifier(ext) + " SCHEMA pg_catalog");
+        }
     }
     return undefined;
 }
@@ -114,6 +119,9 @@ async function migratedScript(file: string): Promise<string> {
 describe("CorpusFixtureTest", {
     skip: !dbUp ? "no PostgreSQL test database" : false,
 }, () => {
+    before(() => execute(ds, "CREATE DATABASE " + COPY));
+    after(() => execute(ds, "DROP DATABASE " + COPY));
+
     beforeEach(async () => {
         namespace = "corpus_" + RUN_ID + "_" + (++sequence);
         await execute(ds, "CREATE SCHEMA " + dialect.quoteIdentifier(namespace));
@@ -161,7 +169,7 @@ describe("CorpusFixtureTest", {
             }
         });
 
-        it(file + ": 3.1 dump() round-trips the reconciled corpus schema",
+        it(file + ": 3.1 dump() round-trips the reconciled corpus schema and copies it (5.9)",
                 async (t) => {
             const raw = readFileSync(path.join(corpusDir, file), "utf8");
             const missing = await prepareEnvironment(raw);
@@ -185,6 +193,10 @@ describe("CorpusFixtureTest", {
                     + JSON.stringify(self.plan.changes));
             assert.equal(await dumper.dump(), dump,
                     "second dump is not byte-identical");
+            const prover = SchemaReconciler.builder().dataSource(ds).scratchDataSource(copy)
+                    .namespace(namespace).dialect(dialect).policy(ReconcilePolicy.reportOnly())
+                    .desiredState(DesiredState.ofScript("")).build();
+            await prover.prove(await prover.plan());
         });
     }
 });

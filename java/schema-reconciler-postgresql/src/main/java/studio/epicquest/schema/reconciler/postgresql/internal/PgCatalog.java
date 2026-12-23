@@ -149,6 +149,18 @@ public final class PgCatalog {
         }
     }
 
+    /** The grants an object has before any {@code GRANT} or {@code REVOKE} (A.5). */
+    static List<String> builtInGrants(Map<String, String> attributes, String target) {
+        if (attributes.containsKey(GRANT_COLUMN) || attributes.containsKey(GRANT_PREFIX)) {
+            return List.of();
+        }
+        return switch (target.split(" ", 2)[0]) {
+            case "FUNCTION", "PROCEDURE", "ROUTINE" -> List.of("PUBLIC:EXECUTE");
+            case "TYPE", "DOMAIN" -> List.of("PUBLIC:USAGE");
+            default -> List.of();
+        };
+    }
+
     /** Rows accumulated while reading, then assembled into SchemaObjects. */
     private static final class Data {
 
@@ -1587,8 +1599,8 @@ public final class PgCatalog {
                 }
             }
             // configurations: parser reference plus the folded token→dict
-            // map chain; each map row renders an ALTER ... ADD MAPPING in
-            // mapseqno order inside POST_SQL
+            // map chain; each token renders one ALTER ... ADD MAPPING with its
+            // dictionaries in mapseqno order inside POST_SQL
             try (PreparedStatement ps = conn.prepareStatement(PgQueries.get("ts_configurations"))) {
                 ps.setString(1, ns);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -1613,16 +1625,17 @@ public final class PgCatalog {
                         var canon = "ts_config=parser:" + prsref;
                         if (!maps.isEmpty()) {
                             final var entries = new ArrayList<String>();
-                            final var alters = new ArrayList<String>();
+                            final var alters = new LinkedHashMap<String, String>();
                             for (final var m : maps) {
                                 entries.add(m.alias + "@" + m.seq + "=" + m.dictref);
-                                alters.add("ALTER TEXT SEARCH CONFIGURATION "
+                                alters.merge(m.alias, "ALTER TEXT SEARCH CONFIGURATION "
                                         + qName + " ADD MAPPING FOR " + m.alias
-                                        + " WITH " + m.dictref);
+                                        + " WITH " + m.dictref,
+                                        (alter, next) -> alter + ", " + m.dictref);
                                 dep(id, dictByOid.get(m.dictoid));
                             }
                             canon += ";map=" + String.join(",", entries);
-                            attrs.put(POST_SQL, String.join("; ", alters));
+                            attrs.put(POST_SQL, String.join("; ", alters.values()));
                         }
                         define(id, canon, attrs);
                         dep(id, prsByOid.get(rs.getLong("cfgparser")));
@@ -1633,7 +1646,7 @@ public final class PgCatalog {
 
         /**
          * The {@code pg_ts_config_map} rows of one configuration, ordered by
-         * {@code mapseqno}: token alias (resolved through
+         * token and {@code mapseqno}: token alias (resolved through
          * {@code ts_token_type(cfgparser)}, {@code tok<N>} when unresolvable),
          * sequence number and the dictionary reference as
          * {@code nspname.dictname} — normalized to {@code ${namespace}} by
@@ -1977,8 +1990,9 @@ public final class PgCatalog {
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         final var extname = rs.getString("extname");
-                        define(new ObjectId(ObjectKind.EXTENSION, "extension:" + extname),
-                                "extension",
+                        final var id = new ObjectId(ObjectKind.EXTENSION, "extension:" + extname);
+                        otherOid("pg_extension", rs.getLong("oid"), id);
+                        define(id, "extension",
                                 Map.of(CREATE_SQL, "CREATE EXTENSION IF NOT EXISTS "
                                         + PgIdentifiers.quote(extname)
                                         + " WITH SCHEMA ${namespace}"));
@@ -2902,6 +2916,25 @@ public final class PgCatalog {
                     }
                 }
             }
+            // everything that uses an extension -> that extension
+            try (PreparedStatement ps = conn.prepareStatement(PgQueries.get("dep_extension"))) {
+                ps.setString(1, ns);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        final var extension = new ObjectId(ObjectKind.EXTENSION,
+                                "extension:" + rs.getString("extname"));
+                        final var from = byClass(rs.getString("cls"), rs.getLong("objid"));
+                        final var col = rs.getString("col");
+                        if (from != null && col != null) {
+                            final var column = new ObjectId(ObjectKind.COLUMN, col, from.name());
+                            if (objects.containsKey(column)) {
+                                dep(column, extension);
+                            }
+                        }
+                        dep(from, extension);
+                    }
+                }
+            }
             // unsupported objects -> the managed objects they depend on.
             // An OTHER object can never be recreated, so a dependent one must
             // block a drop or recreate of what it uses (5.8.3): a rule or an
@@ -2929,6 +2962,22 @@ public final class PgCatalog {
                     }
                 }
             }
+        }
+
+        /** The object a catalog row belongs to, if it is one of ours. */
+        private ObjectId byClass(String cls, long oid) {
+            final var known = switch (cls) {
+                case "pg_class" -> conByIndexOid.getOrDefault(oid, relByOid.get(oid));
+                case "pg_constraint" -> conByOid.get(oid);
+                case "pg_policy" -> polByOid.get(oid);
+                case "pg_trigger" -> tgByOid.get(oid);
+                case "pg_statistic_ext" -> stxByOid.get(oid);
+                case "pg_rewrite" -> ruleByOid.get(oid);
+                case "pg_conversion" -> convByOid.get(oid);
+                case "pg_collation" -> collByOid.get(oid);
+                default -> byOid(oid);
+            };
+            return known != null ? known : otherByOid.getOrDefault(cls, Map.of()).get(oid);
         }
 
         void loadExternalDependents(Connection conn) throws SQLException {
@@ -3018,7 +3067,7 @@ public final class PgCatalog {
                     case SEQUENCE -> foldedSequence(id)
                             ? List.<String>of()
                             : fragments(o, CREATE_SQL, OWNED_SQL);
-                    case PRIVILEGES -> privilegeDumpStatements(o);
+                    case PRIVILEGES, DEFAULT_PRIVILEGES -> privilegeDumpStatements(o);
                     default -> fragments(o, CREATE_SQL, POST_SQL, OWNED_SQL);
                 };
                 if (!statements.isEmpty()) {
@@ -3059,7 +3108,8 @@ public final class PgCatalog {
         /**
          * The GRANT list of a PRIVILEGES object: one statement per
          * {@code grantee:PRIVILEGE[*]} token of the canonical — a bootstrap
-         * dump replays the grants the way the reconcile diff renders them.
+         * dump replays the grants the way the reconcile diff renders them, and
+         * one {@code REVOKE} per built-in grant it no longer has.
          * Implicit {@code <owner>} rights are not grants and are skipped.
          */
         private static List<String> privilegeDumpStatements(Obj o) {
@@ -3075,23 +3125,30 @@ public final class PgCatalog {
             c = c.startsWith("privileges=")
                     ? c.substring("privileges=".length()) : c;
             final var grants = new ArrayList<String>();
-            if (!c.isEmpty()) {
-                for (final var tok : PgSql.splitOutsideLiterals(c, ',')) {
-                    final var g = tok.substring(0, tok.lastIndexOf(':'));
-                    if (g.equals("<owner>")) {
-                        continue;
-                    }
-                    var p = tok.substring(tok.lastIndexOf(':') + 1);
-                    final var option = p.endsWith("*");
-                    if (option) {
-                        p = p.substring(0, p.length() - 1);
-                    }
-                    grants.add(pfx + "GRANT " + p + colClause + " ON " + target + " TO "
-                            + (g.equals("PUBLIC") || g.startsWith("\"") ? g : PgIdentifiers.quote(g))
-                            + (option ? " WITH GRANT OPTION" : ""));
+            final var tokens = c.isEmpty() ? List.<String>of() : PgSql.splitOutsideLiterals(c, ',');
+            for (final var tok : tokens) {
+                final var g = tok.substring(0, tok.lastIndexOf(':'));
+                if (g.equals("<owner>")) {
+                    continue;
+                }
+                var p = tok.substring(tok.lastIndexOf(':') + 1);
+                final var option = p.endsWith("*");
+                if (option) {
+                    p = p.substring(0, p.length() - 1);
+                }
+                grants.add(pfx + "GRANT " + p + colClause + " ON " + target + " TO "
+                        + (g.equals("PUBLIC") || g.startsWith("\"") ? g : PgIdentifiers.quote(g))
+                        + (option ? " WITH GRANT OPTION" : ""));
+            }
+            for (final var tok : builtInGrants(o.attrs, target)) {
+                if (!tokens.contains(tok)) {
+                    grants.add("REVOKE " + tok.substring("PUBLIC:".length()) + " ON " + target
+                            + " FROM PUBLIC");
                 }
             }
-            return grants;
+            // only the owner's own rights are left, but spelled out: any statement does that
+            return !grants.isEmpty() || column != null || prefix != null ? grants
+                    : List.of("REVOKE ALL PRIVILEGES ON " + target + " FROM PUBLIC");
         }
 
         /** A sequence folded into its owner table's create fragment (A.5). */

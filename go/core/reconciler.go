@@ -378,6 +378,23 @@ func (r *SchemaReconciler) ApplyJSON(ctx context.Context, serializedPlan string)
 	return r.engine.ApplyJSON(ctx, serializedPlan)
 }
 
+// Prove runs a plan on a copy of the target's schema in the scratch database
+// and checks the resulting schema and, with a seed, what became of the rows
+// (spec 5.9). The target is only read. Hooks do not run. It requires
+// ScratchDataSource and fails with a *ProofError. A nil plan is
+// ErrInvalidArgument.
+func (r *SchemaReconciler) Prove(ctx context.Context, plan *model.ReconcilePlan, options ProofOptions) (ProofReport, error) {
+	if plan == nil {
+		return ProofReport{}, model.InvalidArgumentErrorf("plan must not be nil")
+	}
+	return r.engine.Prove(ctx, plan, options)
+}
+
+// ProveJSON is Prove for a plan serialised by ReconcilePlan.ToJSON.
+func (r *SchemaReconciler) ProveJSON(ctx context.Context, serializedPlan string, options ProofOptions) (ProofReport, error) {
+	return r.engine.ProveJSON(ctx, serializedPlan, options)
+}
+
 // Dump reads the target namespace under the namespace lock and renders it as
 // a namespace-neutral desired-state script — the bootstrap path of spec 3.1.
 // It requires no DesiredState; the target is never mutated.

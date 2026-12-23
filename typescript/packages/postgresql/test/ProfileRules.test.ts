@@ -85,7 +85,7 @@ describe("ProfileRulesTest", {
         for (const m of source.matchAll(/it\("C-(\d+)/g)) {
             tck.add("C-" + m[1]);
         }
-        assert.equal(spec.size, 70);
+        assert.equal(spec.size, 77);
         assert.deepEqual(tck, spec,
                 "TCK scenarios and SPEC.md rows must match 1:1");
     });

@@ -454,7 +454,7 @@ public final class PgRender {
         final var target = bind(want, PgCatalog.GRANT_TARGET, ns);
         final var plain = !want.attributes().containsKey(PgCatalog.GRANT_COLUMN)
                 && !want.attributes().containsKey(PgCatalog.GRANT_PREFIX);
-        final var changes = privilegesChanges(id, want, builtInGrants(want, target), ns,
+        final var changes = privilegesChanges(id, want, PgCatalog.builtInGrants(want.attributes(), target), ns,
                 reason, List.of());
         if (!changes.isEmpty()) {
             return changes;
@@ -938,19 +938,6 @@ public final class PgRender {
                 .toList();
     }
 
-    /** The grants an object has before any {@code GRANT} or {@code REVOKE} (A.5). */
-    private static List<String> builtInGrants(SchemaObject object, String target) {
-        if (object.attributes().containsKey(PgCatalog.GRANT_COLUMN)
-                || object.attributes().containsKey(PgCatalog.GRANT_PREFIX)) {
-            return List.of();
-        }
-        return switch (target.split(" ", 2)[0]) {
-            case "FUNCTION", "PROCEDURE", "ROUTINE" -> List.of("PUBLIC:EXECUTE");
-            case "TYPE", "DOMAIN" -> List.of("PUBLIC:USAGE");
-            default -> List.of();
-        };
-    }
-
     /** The {@code grantee:PRIVILEGE[*]} token list of a {@code privileges=} canonical. */
     private static List<String> aclTokens(String canonical) {
         var s = canonical;
@@ -1425,7 +1412,8 @@ public final class PgRender {
             }
             case PRIVILEGES, DEFAULT_PRIVILEGES -> {
                 final var stmts = privilegeStatements(have,
-                        builtInGrants(have, bind(have, PgCatalog.GRANT_TARGET, ns)),
+                        PgCatalog.builtInGrants(have.attributes(),
+                                bind(have, PgCatalog.GRANT_TARGET, ns)),
                         aclTokens(have.definition().canonical()), ns,
                         columnGrantsBeside(id, actual, options));
                 if (stmts.isEmpty()) {

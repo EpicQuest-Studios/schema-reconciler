@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -14,11 +16,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import java.time.Duration;
@@ -38,6 +43,7 @@ import studio.epicquest.schema.reconciler.model.DifferenceType;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
+import studio.epicquest.schema.reconciler.postgresql.internal.PgSql;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 import studio.epicquest.schema.reconciler.tck.DialectConformanceTest;
 import studio.epicquest.schema.reconciler.tck.TrackingDataSource;
@@ -101,8 +107,16 @@ class PostgreSqlConformanceTest extends DialectConformanceTest {
     private final DataSource scratch = PgTestDatabase.dataSource();
     private final Dialect dialect = new PostgreSqlDialect();
 
+    private static final String PROOF = "tck_proof_" + Long.toHexString(RUN_ID);
+
+    @BeforeAll
+    static void createProofDatabase() throws SQLException {
+        PgTestDatabase.execute(PgTestDatabase.dataSource(), "CREATE DATABASE " + PROOF);
+    }
+
     @AfterAll
-    static void stopDatabase() {
+    static void stopDatabase() throws SQLException {
+        PgTestDatabase.execute(PgTestDatabase.dataSource(), "DROP DATABASE IF EXISTS " + PROOF);
         PgTestDatabase.stop();
     }
 
@@ -114,6 +128,42 @@ class PostgreSqlConformanceTest extends DialectConformanceTest {
     @Override
     protected DataSource scratchDataSource() {
         return scratch;
+    }
+
+    @Override
+    protected DataSource proofDataSource() {
+        return PgTestDatabase.database(PROOF);
+    }
+
+    @Override
+    protected List<CloneFixture> cloneFixtures() {
+        return Stream.of("clone/postgresql.sql", "fingerprint/schema.sql").map(name ->
+                new CloneFixture(name, ns -> {
+                    for (final var database : List.of(scratch, proofDataSource())) {
+                        PgTestDatabase.execute(database, fixture("clone/postgresql-setup.sql"));
+                    }
+                    final var quoted = dialect.quoteIdentifier(ns);
+                    // one at a time: pgjdbc mis-splits a BEGIN ATOMIC body
+                    try (Connection c = scratch.getConnection(); Statement s = c.createStatement()) {
+                        s.execute("SET search_path = " + quoted + "; SET check_function_bodies = off");
+                        for (final var statement : PgSql.statements(
+                                fixture(name).replace("${namespace}", quoted))) {
+                            s.execute(statement.text());
+                        }
+                    }
+                })).toList();
+    }
+
+    private static String fixture(String name) throws IOException {
+        try (var in = PostgreSqlConformanceTest.class.getResourceAsStream("/" + name)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    @Override
+    protected Map<ObjectKind, String> kindsWithoutCloneFixture() {
+        return Map.of(ObjectKind.SECURITY_LABEL,
+                "needs a label provider module, which no PostgreSQL package includes");
     }
 
     @Override

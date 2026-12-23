@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -119,6 +119,18 @@ async function executeDdl(sql: string, c: SqlConnection): Promise<void> {
 
 const pool = new Pool();
 
+/** A second file per namespace, so that what a proof leaves behind would be found. */
+const proof: SqlDataSource = {
+    async connect() {
+        const db = new DatabaseSync(":memory:");
+        for (const name of namespaces.keys()) {
+            db.exec("ATTACH DATABASE '" + join(dir, name + ".proof.db").replaceAll("'", "''")
+                    + "' AS " + q(name));
+        }
+        return new SqliteConnection(db);
+    },
+};
+
 process.on("exit", () => {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
 });
@@ -126,6 +138,16 @@ process.on("exit", () => {
 dialectConformanceSuite({
     dataSource: () => pool,
     scratchDataSource: () => backing,
+    proofDataSource: () => proof,
+    cloneFixtures: () => ["clone/sqlite.sql", "fingerprint/sqlite-schema.sql"].map(name => ({
+        name,
+        async load(ns: string) {
+            const db = new DatabaseSync(namespaces.get(ns)!);
+            db.exec(readFileSync(new URL("../../../../java/fixtures/" + name, import.meta.url), "utf8")
+                    .replaceAll("${namespace}.", ""));
+            db.close();
+        },
+    })),
     dialect: () => dialect,
 
     async createNamespace() {

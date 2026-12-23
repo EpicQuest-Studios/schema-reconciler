@@ -2,6 +2,7 @@ package sl
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -27,3 +28,8 @@ func ScratchName(targetNamespace string, seed uint64) string {
 	}
 	return prefix + suffix
 }
+
+var scratchNameRE = regexp.MustCompile(`^[a-z0-9_]*__rcl_[0-9a-f]{12}$`)
+
+// IsScratchName tells the name of a scratch namespace from one a user chose.
+func IsScratchName(namespace string) bool { return scratchNameRE.MatchString(namespace) }

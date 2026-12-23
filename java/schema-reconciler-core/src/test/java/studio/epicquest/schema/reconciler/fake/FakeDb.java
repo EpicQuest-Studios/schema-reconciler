@@ -51,6 +51,9 @@ public final class FakeDb {
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
     private final List<ExecutedStatement> statementLog = new ArrayList<>();
     private int scratchSequence;
+    private String failingNamespace;
+    private String failing;
+    private String failure;
 
     public synchronized DataSource dataSource() {
         return (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -93,6 +96,18 @@ public final class FakeDb {
                 }
             }
         }
+    }
+
+    /** Drops every object of a namespace on this connection. */
+    public static void dropAll(Connection connection, String namespace) throws SQLException {
+        connection.unwrap(Handle.class).state(namespace).clear();
+    }
+
+    /** Makes every statement on a namespace that contains {@code text} fail with {@code message}. */
+    public synchronized void failOn(String namespace, String text, String message) {
+        failingNamespace = namespace;
+        failing = text;
+        failure = message;
     }
 
     /** Whether the namespace lock is currently held by any connection. */
@@ -308,6 +323,10 @@ public final class FakeDb {
         Map<String, Map<ObjectId, SchemaObject>> overlay;
         final List<ReentrantLock> heldLocks = new ArrayList<>();
 
+        FakeDb db() {
+            return FakeDb.this;
+        }
+
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             return switch (method.getName()) {
@@ -373,6 +392,9 @@ public final class FakeDb {
 
         void execute(String sql) throws SQLException {
             final var trimmed = sql.strip();
+            if (namespace.equals(failingNamespace) && trimmed.contains(failing)) {
+                throw new SQLException(failure);
+            }
             if (trimmed.isEmpty()) {
                 return;
             }

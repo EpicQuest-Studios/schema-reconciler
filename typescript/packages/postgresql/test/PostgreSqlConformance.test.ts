@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { readFileSync } from "node:fs";
+import { after, afterEach, beforeEach, describe, it } from "node:test";
 import { ApplyException, ConfigurationException, Decision, DesiredState,
         DesiredStateException, DifferenceType, Duration, ObjectId, ObjectKind,
         PlanningException, PolicyViolationException, ReconcileOutcome,
@@ -8,7 +9,7 @@ import { ApplyException, ConfigurationException, Decision, DesiredState,
 import type { SqlConnection, SqlDataSource } from "@epicquest-studios/schema-reconciler-core";
 import { dialectConformanceSuite } from "@epicquest-studios/schema-reconciler-tck";
 import { PostgreSqlDialect } from "../src/PostgreSqlDialect.ts";
-import { PgTestConnection, PgTestDataSource, available, execute, serverMajor }
+import { PgTestConnection, PgTestDataSource, available, database, execute, serverMajor }
         from "./PgTestDatabase.ts";
 
 /** Runs the TCK against PostgreSQL. */
@@ -78,9 +79,31 @@ async function extensionDdl(): Promise<string | undefined> {
     }
 }
 
+const proof = database("tck_proof_" + RUN_ID);
+if (dbUp) {
+    await execute(scratch, "CREATE DATABASE tck_proof_" + RUN_ID);
+    after(() => execute(scratch, "DROP DATABASE IF EXISTS tck_proof_" + RUN_ID));
+}
+const fixture = (name: string) => readFileSync(
+        new URL("../../../../java/fixtures/" + name, import.meta.url), "utf8");
+
 dialectConformanceSuite({
     dataSource: () => pool,
     scratchDataSource: () => scratch,
+    proofDataSource: () => proof,
+    cloneFixtures: () => ["clone/postgresql.sql", "fingerprint/schema.sql"].map(name => ({
+        name,
+        async load(ns: string) {
+            for (const database of [scratch, proof]) {
+                await execute(database, fixture("clone/postgresql-setup.sql"));
+            }
+            const quoted = dialect.quoteIdentifier(ns);
+            await execute(scratch, "SET search_path = " + quoted + "; SET check_function_bodies = off;"
+                    + fixture(name).replaceAll("${namespace}", quoted));
+        },
+    })),
+    kindsWithoutCloneFixture: () => new Map([[ObjectKind.SECURITY_LABEL,
+        "needs a label provider module, which no PostgreSQL package includes"]]),
     dialect: () => dialect,
 
     async createNamespace() {

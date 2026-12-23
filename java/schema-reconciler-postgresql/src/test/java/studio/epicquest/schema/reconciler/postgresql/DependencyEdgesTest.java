@@ -1,5 +1,6 @@
 package studio.epicquest.schema.reconciler.postgresql;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -139,7 +140,41 @@ class DependencyEdgesTest {
                 + "ALTER TABLE t ADD CONSTRAINT ck CHECK (id === id)",
                 id(ObjectKind.CHECK, "ck", "t"),
                 id(ObjectKind.OPERATOR, "===(integer,integer)")),
+        new Edge("transform -> routine", "CREATE TYPE pair AS (a int, b int); "
+                + "CREATE FUNCTION pair_from(internal) RETURNS internal LANGUAGE internal IMMUTABLE AS 'textin'; "
+                + "CREATE TRANSFORM FOR pair LANGUAGE plpgsql (FROM SQL WITH FUNCTION pair_from(internal))",
+                id(ObjectKind.TRANSFORM, "pair/plpgsql"),
+                id(ObjectKind.ROUTINE, "pair_from(internal)")),
+        extension("column", "CREATE TABLE x (s seg)",
+                id(ObjectKind.COLUMN, "s", "x")),
+        extension("table", "CREATE TABLE x (s seg)",
+                id(ObjectKind.TABLE, "x")),
+        extension("array column", "CREATE TABLE x (s seg[])",
+                id(ObjectKind.COLUMN, "s", "x")),
+        extension("column default", "CREATE TABLE x (b boolean DEFAULT seg_lt('1', '2'))",
+                id(ObjectKind.TABLE, "x")),
+        extension("view", "CREATE VIEW x AS SELECT '1'::seg AS s",
+                id(ObjectKind.VIEW, "x")),
+        extension("routine", "CREATE FUNCTION x(seg) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                id(ObjectKind.ROUTINE, "x(seg)")),
+        extension("domain", "CREATE DOMAIN x AS seg",
+                id(ObjectKind.DOMAIN, "x")),
+        extension("domain check", "CREATE DOMAIN x AS text CHECK (seg_lt(VALUE::seg, '2'))",
+                id(ObjectKind.DOMAIN, "x")),
+        extension("composite type", "CREATE TYPE x AS (s seg)",
+                id(ObjectKind.TYPE, "x")),
+        extension("index", "CREATE TABLE y (s seg); CREATE INDEX x ON y USING gist (s)",
+                id(ObjectKind.INDEX, "x", "y")),
+        extension("check constraint", "CREATE TABLE y (s seg, CONSTRAINT x CHECK (s <> '1'))",
+                id(ObjectKind.CHECK, "x", "y")),
+        extension("policy", "CREATE TABLE y (s text); CREATE POLICY x ON y USING (s::seg <> '1')",
+                id(ObjectKind.POLICY, "x", "y")),
     };
+
+    private static Edge extension(String user, String script, ObjectId from) {
+        return new Edge(user + " -> extension", "CREATE EXTENSION seg; " + script, from,
+                id(ObjectKind.EXTENSION, "extension:seg"));
+    }
 
     @Test
     void everyListedEdgeIsRecorded() throws Exception {
@@ -171,5 +206,29 @@ class DependencyEdgesTest {
             }
         }
         assertTrue(failures.isEmpty(), failures.toString());
+    }
+
+    @Test
+    void textSearchMappingReadsTheSameUnderEveryQueryPlan() throws Exception {
+        final var schema = "dep_" + Long.toHexString(System.nanoTime()) + "_" + SEQUENCE.incrementAndGet();
+        final var quoted = dialect.quoteIdentifier(schema);
+        try (var c = PgTestDatabase.dataSource().getConnection(); var s = c.createStatement()) {
+            c.setAutoCommit(false);
+            try {
+                s.execute("CREATE SCHEMA " + quoted);
+                s.execute("SET LOCAL search_path = " + quoted);
+                s.execute("CREATE TEXT SEARCH CONFIGURATION c (PARSER = pg_catalog.default)");
+                s.execute("ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR word WITH simple, english_stem");
+                s.execute("ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR asciiword WITH simple");
+                final var configuration = id(ObjectKind.TEXT_SEARCH_CONFIGURATION, "c");
+                s.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_nestloop = off");
+                final var table = dialect.readSnapshot(c, schema).objects().get(configuration).definition();
+                s.execute("SET LOCAL enable_indexscan = on; SET LOCAL enable_nestloop = on; SET LOCAL enable_seqscan = off");
+                final var index = dialect.readSnapshot(c, schema).objects().get(configuration).definition();
+                assertEquals(table, index);
+            } finally {
+                c.rollback();
+            }
+        }
     }
 }

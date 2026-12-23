@@ -5,6 +5,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.model.Difference;
@@ -181,6 +182,37 @@ public interface Dialect {
     String createScratchNamespace(Connection connection, String targetNamespace) throws SQLException;
 
     void dropScratchNamespace(Connection connection, String scratchNamespace) throws SQLException;
+
+    /**
+     * Whether this dialect implements {@link #createProofNamespace},
+     * {@link #dropProofNamespace}, {@link #readRows} and
+     * {@link #dumpStatements}, which {@code prove()} needs. The default is false.
+     */
+    default boolean supportsProof() { return false; }
+
+    /**
+     * Creates {@code namespace}, empty, in the scratch database for
+     * {@code prove()} (5.9), in the current transaction. MUST throw
+     * {@link studio.epicquest.schema.reconciler.ConfigurationException}, having
+     * changed nothing, when {@code connection} and {@code target} are connected
+     * to the same database and when the namespace already exists or holds
+     * anything. Two proofs at the same time must not both succeed. Copies what
+     * the target's namespace itself has and a script cannot declare.
+     */
+    default void createProofNamespace(Connection connection, String namespace, Connection target)
+            throws SQLException { throw new UnsupportedOperationException("createProofNamespace"); }
+
+    /** Removes what {@link #createProofNamespace} created, with everything in it. */
+    default void dropProofNamespace(Connection connection, String namespace)
+            throws SQLException { throw new UnsupportedOperationException("dropProofNamespace"); }
+
+    /**
+     * Every row of a table: its stored columns by name, without generated ones,
+     * and their values as text, null for SQL NULL. Two values have the same text
+     * exactly when a change of type that loses nothing leads from one to the other.
+     */
+    default List<Map<String, String>> readRows(Connection connection, String namespace, ObjectId table)
+            throws SQLException { throw new UnsupportedOperationException("readRows"); }
 
     /**
      * Executes a complete script in the scratch namespace; the dialect decides

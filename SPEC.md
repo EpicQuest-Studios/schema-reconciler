@@ -7,7 +7,7 @@
 | **Version** | 0.13.0, Draft |
 | **Date** | 2026-12-23 |
 | **Reference profile** | PostgreSQL 14+ (Appendix A) |
-| **Conformance scenarios** | C-01 through C-70 (section 9.2) |
+| **Conformance scenarios** | C-01 through C-77 (section 9.2) |
 | **Language bindings** | [Java](java/BINDING.md), [TypeScript](typescript/BINDING.md), [Go](go/BINDING.md) |
 
 This document is the working specification of the schema-reconciler project: the language-neutral contract that cores, database dialects and conformance suites in every implementation language are held to, plus background appendices. It is a draft and may change until version 1.0.
@@ -63,6 +63,7 @@ The specification defines semantics, not a programming-language syntax. The norm
   - [5.6 Safety classes](#56-safety-classes)
   - [5.7 Fingerprints and stale plans](#57-fingerprints-and-stale-plans)
   - [5.8 Dependencies and ordering](#58-dependencies-and-ordering)
+  - [5.9 Proving a plan](#59-proving-a-plan)
 - [6. Service Provider Interface](#6-service-provider-interface)
   - [6.1 `Dialect`](#61-dialect)
   - [6.2 Locking](#62-locking)
@@ -85,6 +86,7 @@ The specification defines semantics, not a programming-language syntax. The norm
   - [A.5 Catalog sources](#a5-catalog-sources)
   - [A.6 Rendering](#a6-rendering)
   - [A.7 Migration path for an existing deployment script](#a7-migration-path-for-an-existing-deployment-script)
+  - [A.8 Proving a plan](#a8-proving-a-plan)
 - [Appendix D. SQLite profile](#appendix-d-sqlite-profile)
   - [D.1 Capabilities](#d1-capabilities)
   - [D.2 Namespaces and scratch namespaces](#d2-namespaces-and-scratch-namespaces)
@@ -92,6 +94,7 @@ The specification defines semantics, not a programming-language syntax. The norm
   - [D.4 Catalog inspection and canonicalisation](#d4-catalog-inspection-and-canonicalisation)
   - [D.5 Script execution](#d5-script-execution)
   - [D.6 Rendering and table rebuilds](#d6-rendering-and-table-rebuilds)
+  - [D.7 Proving a plan](#d7-proving-a-plan)
 - [Appendix B. Example](#appendix-b-example)
 - [Appendix C. PostgreSQL 14–19 feature coverage and test corpus](#appendix-c-postgresql-1419-feature-coverage-and-test-corpus)
   - [Reconciled constructs (managed kinds)](#reconciled-constructs-managed-kinds)
@@ -240,6 +243,8 @@ The definitions below are the logical API surface. Bindings may use idiomatic ca
 | `reconcile` | none beyond configuration | `ReconcileReport` | Plans and applies under the configured policy, holding one namespace lock. Requires `desiredState`. |
 | `apply` | `plan: ReconcilePlan` | `ReconcileReport` | Applies a plan previously returned by `plan`; fails if the target has changed since, or if another reconciler issued the plan and this one would not compute the same (5.7). Requires `desiredState`. |
 | `applyJson` | `serializedPlan: string` | `ReconcileReport` | Deserialises a JSON plan produced by `ReconcilePlan.toJson` and applies it (4.4). Requires `desiredState` and the planning settings the plan was made with: the plan must be identical to the one this reconciler computes (5.7). |
+| `prove` | `plan: ReconcilePlan`, `options: ProofOptions` | `ProofReport` | Runs a plan on a copy of the target namespace in the scratch database, and fails unless the result has the desired schema and keeps the seeded rows (5.9). Only reads the target. Requires `desiredState` and `scratchDataSource`. |
+| `proveJson` | `serializedPlan: string`, `options: ProofOptions` | `ProofReport` | Like `prove`, for a JSON plan (4.4). |
 | `dump` | none beyond configuration | UTF-8 `string` | Reads the target namespace under the lock and returns an equivalent namespace-neutral desired-state script. Does not require `desiredState` and never mutates the target. |
 
 A reconciler is assembled through a builder or idiomatic equivalent. The configuration properties are:
@@ -248,9 +253,9 @@ A reconciler is assembled through a builder or idiomatic equivalent. The configu
 |---|---|---|---|
 | `dataSource` | data source | required | Source of dedicated target-database sessions. |
 | `namespace` | `string` | required, non-empty | Target namespace. |
-| `desiredState` | `DesiredState` | required for `plan`, `reconcile`, `apply` and `applyJson`; optional for `dump` | Desired-state script. |
+| `desiredState` | `DesiredState` | required for `plan`, `reconcile`, `apply`, `applyJson`, `prove` and `proveJson`; optional for `dump` | Desired-state script. |
 | `dialect` | `Dialect` | optional | Explicit dialect; otherwise resolved per 3.4. |
-| `scratchDataSource` | data source | optional | Separate scratch-database source (6.3). |
+| `scratchDataSource` | data source | optional; required for `prove` and `proveJson` | Separate scratch-database source (6.3). For a proof it must lead to another database than `dataSource` (5.9). |
 | `policy` | `ReconcilePolicy` | default `ReconcilePolicy.defaults()` | Apply/report/fail policy. |
 | `lockTimeout` | `duration` | default 60 seconds | Maximum wait for the namespace lock; must be positive. |
 | `statementTimeout` | `duration or absent` | absent, meaning unbounded | Per-statement bound when present; must be positive. It also covers what runs after the commit (5.1 step 10). |
@@ -273,7 +278,7 @@ A reconciler is assembled through a builder or idiomatic equivalent. The configu
 
 `retire` marks one managed object for targeted removal even when `policy.prune` is false. `pruneFilter` does not affect visibility: unexpected objects remain in plans and reports, but when pruning is enabled only objects accepted by the predicate receive standalone drops. Rejecting an unexpected container protects its contained columns, constraints, indexes, triggers, policies, mirrored annotations, serial-owned sequences and nested partitions transitively, unless such a child is explicitly retired.
 
-Builder completion must fail with `ConfigurationError` if a required property is missing, if `lockTimeout`, `statementTimeout` or `ddlLockTimeout` is zero or negative, if `ddlLockRetries` is negative or set without `ddlLockTimeout`, or — when no dialect is set — if no dialect provider is registered or discoverable by the binding's mechanism. An empty namespace counts as missing. A missing value passed for `policy`, `desiredState` or `filter` must be rejected, by the setter or at builder completion, and must never be ignored or replaced: a missing filter would show the run objects it was meant to leave alone, and a script that was never read (3.2) is not an empty script. `desiredState` is required for `plan`, `reconcile`, `apply` and `applyJson` but may be omitted when the reconciler is built for `dump` alone; those operations then fail with `ConfigurationError` naming the missing property. Builder completion must not open a connection: dialect `supports` needs connection metadata, so final dialect selection is deferred to the first use of the reconciler.
+Builder completion must fail with `ConfigurationError` if a required property is missing, if `lockTimeout`, `statementTimeout` or `ddlLockTimeout` is zero or negative, if `ddlLockRetries` is negative or set without `ddlLockTimeout`, or — when no dialect is set — if no dialect provider is registered or discoverable by the binding's mechanism. An empty namespace counts as missing. A missing value passed for `policy`, `desiredState` or `filter` must be rejected, by the setter or at builder completion, and must never be ignored or replaced: a missing filter would show the run objects it was meant to leave alone, and a script that was never read (3.2) is not an empty script. `desiredState` is required for `plan`, `reconcile`, `apply`, `applyJson`, `prove` and `proveJson` but may be omitted when the reconciler is built for `dump` alone; those operations then fail with `ConfigurationError` naming the missing property. Builder completion must not open a connection: dialect `supports` needs connection metadata, so final dialect selection is deferred to the first use of the reconciler.
 
 `dump` performs steps 1 to 3 of 5.1 — connect, lock, read the actual snapshot — and renders the snapshot as a desired-state script: a deterministic header comment naming the dialect id, the target namespace and the actual fingerprint (never a timestamp), then for each object, in `dependsOn` order, the create-fragment statements the dialect returns from `dumpStatements` (6.1), each terminated by `;`. Objects whose `dumpStatements` is empty are emitted as comment lines — `-- folded: <id>` for an object folded into its parent's create fragment (columns, serial-owned sequences), `-- unsupported: <id>` for `ObjectKind.OTHER` objects and anything else the dialect cannot render — so nothing is silently dropped. Feeding the output back as a desired-state script on an equal database produces an empty plan and a byte-identical second dump.
 
@@ -383,6 +388,29 @@ structure RunTimings {
 structure TimedPlan {
     plan: ReconcilePlan
     timings: RunTimings
+}
+
+structure ProofOptions {
+    seed: optional string            // SQL that inserts rows; without it only the schema is proven
+    hooksInSeed: set of string       // default empty; ids of hooks whose effect the seeded rows show
+}
+
+structure ProofReport {
+    result: ReconcileReport          // how the plan ran on the copy
+    seeded: boolean                  // whether rows were checked, or only the schema
+    tables: list of { table: ObjectId, rowsBefore: integer, rowsAfter: optional integer }
+    losses: list of RowLoss
+    hooksNotRun: list of string      // every registered hook
+    elapsed: duration
+}
+
+structure RowLoss {
+    object: ObjectId                 // a TABLE or COLUMN, under its name after the plan
+    effect: LOST | CHANGED | ADDED
+    count: integer                   // rows of a table, or values of a column
+    planned: boolean                 // a destructive change of the plan explains it
+    approved: boolean                // the policy approves that change by name
+    approvalCode: optional string
 }
 ```
 
@@ -728,6 +756,43 @@ A code therefore changes with the old definition, the new definition and the act
 6. Dependency cycles must be reported as `PlanningError`.
 7. **Name collisions.** For every `CREATE` change, the core must compare `Dialect.nameScopes` of its target with the scopes of every object in the actual snapshot that has a different `ObjectId` and no `DROP` change in the plan. A shared key means the create would fail on an existing name, typically held by an `UNEXPECTED` object. The core must then fail with `PlanningError` naming both objects, before anything is applied, rather than plan the create as `ADDITIVE` and fail mid-apply (P4).
 
+### 5.9 Proving a plan
+
+The verification of 5.1 finds a bad plan on the target itself: the run rolls back, but its locks were taken there, and rows are never compared. `prove` finds it before. It is opt-in, for a build pipeline or before a risky deployment.
+
+**The run.**
+
+1. Before anything else, a hook id in `hooksInSeed` that is not registered fails with `ConfigurationError`, and a foreign plan as in 5.7.
+2. On the target, under the namespace lock: read the actual snapshot and check that the plan is one that `apply` would accept now. The plan must always be computed again (5.7), also when this reconciler issued it. Evaluate the policy; a plan that it refuses fails as in 3.3. Check the hooks (below). Render the actual snapshot as `dump` does.
+3. In the scratch database: create the namespace, empty and with the *same name*, so that the very same statements run (`createProofNamespace`, 6.1). The target session then ends, so its lock is not held while the plan runs.
+4. Load the dump. The copy's snapshot must equal the actual one; otherwise the proof fails and names what differs.
+5. Run the seed, if there is one, with `${namespace}` bound as in 3.2 and under the dialect's script check. It must leave the schema unchanged and at least one row in some table.
+6. Apply the plan as `apply` would, with the same policy and settings, including what runs after the commit, but without hooks and without a listener.
+7. Plan again on the copy. A change that the policy maps to `APPLY` fails the proof; one that it only reports may remain.
+8. Compare the rows (below).
+9. Remove the copy, on every exit path. A copy that cannot be removed fails the proof if nothing else did.
+
+`prove` must not change the target. It must use one scratch connection from step 3 to 9, so that a database that lives in its connection works.
+
+**Rows.** The rows of every `TABLE` are compared before and after the plan, under their names after active renames. Rows have no identity, so a table is a collection in which equal rows count separately:
+
+- a different number of rows is `LOST` or `ADDED` on the table;
+- for a table that has rows on both sides, a column that is gone is `LOST`, with the number of its values that were not `NULL`; a column whose values are not the same collection is `CHANGED`;
+- the remaining columns together must form the same rows, otherwise the table is `CHANGED`: its values moved to other rows.
+
+Added columns are not compared. Two values are the same when a type change that loses nothing leads from one to the other, for example `numeric(6,2)` to `numeric(12,5)`; the dialect decides (`readRows`, 6.1).
+
+A loss is *planned* when an applied `DESTRUCTIVE` change explains it: the drop of the table or of one of its partitions, or a change of this column's own definition. A rebuild of the table explains only the columns whose definitions it changes. `ADDED` is never planned. A planned loss is *approved by name* when the policy approves that change by its approval code or by an object rule (3.3). Approval as a whole or per category does not count, because it says nothing about this object. Every loss that is not approved by name fails the proof. All are listed in the report, approved ones too.
+
+**Hooks.** Hooks may call other systems, so a proof never runs them. That must not go unnoticed:
+
+- The proof fails with `ProofError`, before anything is created, when a `PRE_APPLY` or `POST_APPLY` hook is registered and the plan applies a `DESTRUCTIVE` change, or creates a constraint or an index on a table that exists before the run. Such changes may rely on what a hook does to the rows. The message names the hooks and the objects.
+- `hooksInSeed` names hooks whose effect the seeded rows already show; they no longer count.
+- A proof that passes with hooks registered must log a warning, and the report lists every one of them.
+
+**Errors.** A failure of steps 4 to 8 is a `ProofError`. It carries the report when the plan ran to its end. Messages give objects, counts and approval codes, never values; an engine's own error message is quoted as it is.
+
+**Limits.** A proof finds only what its seeded rows contain. It says nothing about the duration or the locks of the plan on a large database, and nothing about what hooks do.
 
 ## 6. Service Provider Interface
 
@@ -750,7 +815,10 @@ A dialect is the database-product-specific provider implementation. Operations t
 | `checkAccess` | session, `namespace or absent`, `createNamespace: boolean` | completion or failure | Verifies that this session's user holds the privileges a reconcile run needs. Called once per run, before the lock, on the target connection — with `createNamespace` telling it whether that connection must also create the scratch namespace — and again on the scratch connection when a separate `scratchDataSource` is configured, then with an absent namespace and `createNamespace = true`. A missing namespace or insufficient privilege fails the run. Optional no-op for dialects that cannot express the check. |
 | `createScratchNamespace` | session, `targetNamespace` | scratch namespace `string` | Creates a unique scratch namespace. Required. |
 | `dropScratchNamespace` | session, `scratchNamespace` | completion or failure | Removes the scratch namespace. Required. |
-| `executeScript` | session, `script`, `scratchNamespace` | completion or failure | Executes a complete script in the scratch namespace; the dialect decides whether to batch or split it. `scratchNamespace` is the name `createScratchNamespace` returned — qualified object references in the script must resolve to it (3.2). Required. |
+| `createProofNamespace` | scratch session, `namespace`, target session | completion or failure | Creates `namespace`, empty, in the scratch database for a proof (5.9), in the current transaction. Must fail with `ConfigurationError`, having changed nothing, when both sessions are connected to the same database, and when the namespace exists or holds anything. The message says how many objects it holds and names the first three; it suggests a command that drops something only for an empty namespace. Of two proofs at the same time, only one may succeed. Copies what the namespace itself has on the target and a script cannot declare. Optional, together with the next two and `dumpStatements`; without them `prove` fails with `ConfigurationError`. |
+| `dropProofNamespace` | scratch session, `namespace` | completion or failure | Removes what `createProofNamespace` created, with everything in it. Optional, see above. |
+| `readRows` | scratch session, `namespace`, `table: ObjectId` | list of rows | Every row of a table: its stored columns by name, without generated ones, and their values as text or absent for `NULL`. Two values must have the same text exactly when a type change that loses nothing leads from one to the other. Must fail rather than return only some of the rows. Optional, see above. |
+| `executeScript` | session, `script`, `scratchNamespace` | completion or failure | Executes a complete script in the scratch namespace; the dialect decides whether to batch or split it. `scratchNamespace` is the name `createScratchNamespace` returned — qualified object references in the script must resolve to it (3.2). In a proof it is the name of the copy, whose dump and seed are run the same way; the dialect must then accept statements that change rows. Required. |
 | `readSnapshot` | session, `namespace` | `SchemaSnapshot` | Reads every object in the namespace, normalised per 5.3. Required. |
 | `render` | `difference`, `snapshot`, `targetNamespace`, `options: RenderOptions` | `list of PlannedChange` | Renders the statements and safety class for one difference, bound to the target namespace. For `UNEXPECTED` differences (prune), the snapshot argument is the actual snapshot. Required; options may be ignored only when the dialect declares no behaviour controlled by them. The list may be empty only for an `UNEXPECTED` difference with nothing to remove, or for a `MISSING` or `DRIFTED` one that active renames settle (5.5). |
 | `renderWithActual` | `difference`, `desired`, `actual`, `targetNamespace`, `options: RenderOptions` | `list of PlannedChange` | Richer optional form of `render` for dialects whose DDL needs both snapshots (for example a table rebuild copying columns common to actual and desired). The core prefers it when present. |
@@ -827,12 +895,13 @@ ReconcileError (abstract)
 │   ├── PolicyViolationError    plan contains changes or unsupported differences mapped to FAIL; carries the plan
 │   └── StalePlanError          target or desired state changed between plan and apply, or the plan is not the one this reconciler computes
 ├── ApplyError               a statement, listener, hook or hook store failed; carries applied changes and the failed one when known
-└── VerificationError        applied objects did not converge; carries remaining differences
+├── VerificationError        applied objects did not converge; carries remaining differences
+└── ProofError               a plan was not proven on a copy (5.9); carries the proof report if the plan ran to its end
 ```
 
 `UnsafePlanError` is an abstract classification, not a replacement for either terminal error: a binding may expose it as a common interface, base type, error-code grouping or pattern-matching category. A conforming binding must make it possible to distinguish the two terminal meanings (`policy-violation` and `stale-plan`).
 
-The canonical terminal error codes are the stable lowercase names `configuration`, `lock-timeout`, `desired-state`, `planning`, `policy-violation`, `stale-plan`, `apply` and `verification`. `unsafe-plan` is the canonical category code for `UnsafePlanError`. A binding may expose a code through type identity rather than a separate field. Stable reason tokens used across the contract include `dependency-cycle`, `external-dependent`, `unexpected-dependent`, `name-collision`, `unrenderable-difference`, `manual-change`, `unsupported-construct`, `statement-failed`, `listener-failed`, `hook-failed` and `hook-checksum-changed`.
+The canonical terminal error codes are the stable lowercase names `configuration`, `lock-timeout`, `desired-state`, `planning`, `policy-violation`, `stale-plan`, `apply`, `verification` and `proof`. `unsafe-plan` is the canonical category code for `UnsafePlanError`. A binding may expose a code through type identity rather than a separate field. Stable reason tokens used across the contract include `dependency-cycle`, `external-dependent`, `unexpected-dependent`, `name-collision`, `unrenderable-difference`, `manual-change`, `unsupported-construct`, `statement-failed`, `listener-failed`, `hook-failed` and `hook-checksum-changed`.
 
 Two additional abstract categories complete the taxonomy:
 
@@ -917,7 +986,7 @@ Every language binding of this project must provide a conformance suite executab
 | C-56 | Publication binding added; binding row filter drifted | `MISSING` `PUBLICATION` binding is `ADDITIVE`; `DRIFTED` is drop+add `REBUILD` |
 | C-57 | Ownership assigned to a cluster role; desired role changed | `MISSING`/`DRIFTED` `OWNERSHIP` is an in-place `ALTER ... OWNER TO` `REBUILD` |
 | C-58 | Privilege granted on a table; held grants differ from desired | `MISSING`/`DRIFTED` `PRIVILEGES` is an in-place `GRANT`/`REVOKE` `REBUILD`; a grant-option-only difference revokes the option, not the privilege |
-| C-59 | Cast missing; cast context drifted | `MISSING` `CAST` is `ADDITIVE`; `DRIFTED` is `DROP`+`CREATE` `REBUILD`. No TCK scenario exists for `TRANSFORM`: a `CREATE TRANSFORM` needs a procedural language that accepts transform functions, and none ships with a stock server |
+| C-59 | Cast missing; cast context drifted | `MISSING` `CAST` is `ADDITIVE`; `DRIFTED` is `DROP`+`CREATE` `REBUILD`. `TRANSFORM` has no scenario of its own; the copied schema of C-71 contains one |
 | C-60 | Composite type missing; attribute drifted | `MISSING` `TYPE` is `ADDITIVE` `CREATE TYPE ... AS (<attrs>)`; `DRIFTED` attributes are `DROP TYPE`+`CREATE` `REBUILD` — a composite still referenced by a column blocks the drop like every other recreate |
 | C-61 | Range type missing; `pg_range` option drifted | `MISSING` `TYPE` is `ADDITIVE` `CREATE TYPE ... AS RANGE (…)`; the generated family (multirange, constructors, the range→multirange cast) is folded, never an object; `DRIFTED` options are `DROP TYPE`+`CREATE` `REBUILD` |
 | C-62 | Aggregate missing; option drifted | `MISSING` `AGGREGATE` is `ADDITIVE` `CREATE AGGREGATE`; `DRIFTED` options are `DROP AGGREGATE`+`CREATE` `REBUILD` (no `CREATE OR REPLACE` for aggregates) |
@@ -929,6 +998,13 @@ Every language binding of this project must provide a conformance suite executab
 | C-68 | `applyJson` or `apply(plan)` with an edited plan: a statement added, a change removed, every change removed, or a safety class changed | `StalePlanError`; target untouched; the unedited plan still applies |
 | C-69 | Table renamed by a hint while the same script changes a column default, adds a column, a constraint and an index, and drops a constraint under prune | All applied after the rename; rows kept; then `UP_TO_DATE` |
 | C-70 | Column dropped under prune with the default policy, then with its approval code; then a second column of the same table dropped with the same policy | The refusal names the code; the approved drop runs and the row is kept; the second drop is a `PolicyViolationError` |
+| C-71 | Every clone fixture of the dialect is loaded and proven with an empty plan | The copy is identical. Every kind in `supportedKinds` occurs in a fixture, or on a list of exceptions that gives the reason |
+| C-72 | A plan that adds a column and a view, proven twice with rows and once without | Passes with the same number of rows; target unchanged; the plan then still applies |
+| C-73 | Column renamed in the script without a hint, under prune and `destructive=APPLY` | `ProofError` with the number of lost values and the approval code; passes with that code, and with the hint without any loss |
+| C-74 | New unique index; seeded rows with and without duplicates | `ProofError` naming the change; passes without duplicates; target unchanged |
+| C-75 | An edited plan; a plan for a target that has changed since; a seed that creates a table, fails, or inserts nothing | `StalePlanError` for the first two, `ProofError` for the seeds |
+| C-76 | A `PRE_APPLY` hook with a plan that creates a unique index on an existing table | `ProofError` naming the hook and the index; passes when `hooksInSeed` names the hook; an unknown id is a `ConfigurationError`; a plan that only creates a view passes and lists the hook; the hook never runs |
+| C-77 | `scratchDataSource` leads to the target, or the namespace there holds a table | `ConfigurationError`; nothing changed there; passes once the namespace is free |
 
 ### 9.3 Implementation conformance
 
@@ -1046,7 +1122,7 @@ Where `CREATE ON DATABASE` cannot be granted, a separate `scratchDataSource` (6.
 | `TEXT_SEARCH_TEMPLATE` | `pg_ts_template` | `tmplinit` and `tmpllexize` as `regproc` text (`INIT` omitted when unset); composed — no `pg_get_*def` exists |
 | `TEXT_SEARCH_PARSER` | `pg_ts_parser` | `prsstart`, `prstoken`, `prsend`, `prsheadline` (omitted when unset), `prslextype` as `regproc` text; composed |
 | `TEXT_SEARCH_DICTIONARY` | `pg_ts_dict` | the `dicttemplate` reference plus `dictinitoption` verbatim; composed |
-| `TEXT_SEARCH_CONFIGURATION` | `pg_ts_config` + `pg_ts_config_map` | `cfgparser` reference plus the map chain folded in — token alias resolved through `ts_token_type(cfgparser)`, map sequence and dictionary reference in `mapseqno` order; map rows are never standalone objects — `ALTER ... ADD MAPPING` fragments render in `POST_SQL` |
+| `TEXT_SEARCH_CONFIGURATION` | `pg_ts_config` + `pg_ts_config_map` | `cfgparser` reference plus the map chain folded in — token alias resolved through `ts_token_type(cfgparser)`, map sequence and dictionary reference, ordered by token type and `mapseqno`; map rows are never standalone objects — one `ALTER ... ADD MAPPING` per token, with all its dictionaries, renders in `POST_SQL` |
 | `OPERATOR` | `pg_operator` | the option list composed from the row — `format_type` over `oprleft`/`oprright`/`oprresult`, `oprcode`/`oprrest`/`oprjoin` as `regproc` text, `oprcom`/`oprnegate` as qualified names, `oprcanhash`/`oprcanmerge`; the `ObjectId` name is `oprname` plus the `(leftarg,rightarg)` identity signature (`NONE` for an absent operand) — composed, no `pg_get_*def` |
 | `OPERATOR_FAMILY` | `pg_opfamily` joined to `pg_am` | the access method name; the `ObjectId` name is `opfname USING amname`. Standalone family members (`pg_amop`/`pg_amproc` rows not owned through a class) are not modeled |
 | `OPERATOR_CLASS` | `pg_opclass` + `pg_amop`/`pg_amproc` | the access method, `format_type(opcintype)`, the family reference, `opcdefault`, `format_type(opckeytype)` when set, and the member list folded in — `OPERATOR` members (`amopstrategy`, the `regoperator` reference, `FOR ORDER BY` family when `amoppurpose` is `o`) then `FUNCTION` members (`amprocnum`, the type pair, the `regprocedure` reference) in member order. The `ObjectId` name is `opcname USING amname` |
@@ -1157,6 +1233,8 @@ How the server writes a constant also depends on session settings: a `timestampt
 
 Column uses are read from `pg_depend.refobjsubid` for views, materialized views, rules, policies, triggers, routines, constraints, indexes, statistics and generated columns (5.8.1). PostgreSQL 14 records what a generated column uses on the column itself (`pg_class` with `objsubid`) as an automatic dependency, so dropping the used object silently drops the column; later versions record it on the column's `pg_attrdef` row. Both forms count as uses, inside the namespace and for external dependents (5.8.3). A sequence owned by a column is left out, for the reason given below. A column that a classic-inheritance child only inherits belongs to its parent and is not an object. `STATISTICS` definitions list their columns by name, because the server's order is by position and so depends on when each column was added.
 
+Everything that uses a member of an extension of the namespace depends on its `EXTENSION` object: a column of its type, for example, a view that calls its function, or an index with its operator class. Without this edge, a script that installs an extension and uses it could be rendered in the wrong order.
+
 Sequences that back columns are handled by how they are owned:
 
 - **Identity columns.** The internal sequence (`pg_depend.deptype` `i`) is not reported as an object. Identity generation (`ALWAYS` or `BY DEFAULT`) and its sequence options are part of the `COLUMN` canonical definition.
@@ -1221,7 +1299,7 @@ Partitioned parent indexes (`pg_class.relkind = 'I'`) are managed `INDEX` object
 | `MISSING` / `DRIFTED` cast | `CREATE`: `CREATE CAST (<src> AS <tgt>) WITH FUNCTION <f(args)>|WITH INOUT [AS ASSIGNMENT|AS IMPLICIT]`; when drifted, preceded by a `DROP` change `DROP CAST (<src> AS <tgt>)` — the cast is cluster-visible, but its identity is anchored to namespace objects (4.1) | `ADDITIVE` / `REBUILD` |
 | `MISSING` / `DRIFTED` transform | `CREATE`: `CREATE TRANSFORM FOR <type> LANGUAGE <lang> (FROM|TO SQL WITH FUNCTION …)`; when drifted, preceded by a `DROP` change `DROP TRANSFORM FOR <type> LANGUAGE <lang>` | `ADDITIVE` / `REBUILD` |
 | `MISSING` / `DRIFTED` ownership | `ALTER <kind> <target> OWNER TO <role>` — an in-place reassignment; fails at apply when the connecting role may not become the named role (a cluster-reference preflight, 4.1) | `REBUILD` |
-| `MISSING` / `DRIFTED` privileges | `ALTER`: one `GRANT <priv> ON <target> TO <role> [WITH GRANT OPTION]` per desired token not held, one `REVOKE` per held token not desired — `REVOKE GRANT OPTION FOR` when the privilege itself stays; implicit `<owner>` rights are never granted or revoked. A column-level grant parenthesizes the column after the privilege word; a `DEFAULT_PRIVILEGES` object prefixes every statement with `ALTER DEFAULT PRIVILEGES FOR ROLE <role> IN SCHEMA <ns>`. Fails at apply when a grantee role does not exist (a cluster-reference preflight, 4.1). `MISSING` routine and type privileges start from the engine's built-in grant to `PUBLIC` (`EXECUTE`, `USAGE`), which is revoked when not desired; if nothing differs, any statement that leaves the rights unchanged records them, for example the owner's `REVOKE ALL PRIVILEGES ... FROM PUBLIC` when `PUBLIC` holds none. Revoking a table privilege also revokes it on every column, so the column grants the script declares are granted again; a column grant it does not mention is lost. A column grant that the script does not mention, on a column that the desired view or materialized view does not have, renders nothing, neither when the recreated view gets its grants back (5.8.2) nor when it is pruned | `REBUILD` |
+| `MISSING` / `DRIFTED` privileges | `ALTER`: one `GRANT <priv> ON <target> TO <role> [WITH GRANT OPTION]` per desired token not held, one `REVOKE` per held token not desired — `REVOKE GRANT OPTION FOR` when the privilege itself stays; implicit `<owner>` rights are never granted or revoked. A column-level grant parenthesizes the column after the privilege word; a `DEFAULT_PRIVILEGES` object prefixes every statement with `ALTER DEFAULT PRIVILEGES FOR ROLE <role> IN SCHEMA <ns>`. Fails at apply when a grantee role does not exist (a cluster-reference preflight, 4.1). `MISSING` routine and type privileges start from the engine's built-in grant to `PUBLIC` (`EXECUTE`, `USAGE`), which is revoked when not desired; if nothing differs, any statement that leaves the rights unchanged records them, for example the owner's `REVOKE ALL PRIVILEGES ... FROM PUBLIC` when `PUBLIC` holds none. Revoking a table privilege also revokes it on every column, so the column grants the script declares are granted again; a column grant it does not mention is lost. A column grant that the script does not mention, on a column that the desired view or materialized view does not have, renders nothing, neither when the recreated view gets its grants back (5.8.2) nor when it is pruned. `dump` writes the same statements for each privilege object, including one `REVOKE` for a built-in grant to `PUBLIC` that is no longer held | `REBUILD` |
 | `MISSING` / `DRIFTED` security label | `ALTER`: `SECURITY LABEL FOR <provider> ON <target> IS '<text>'` — the same statement re-issues the label in place | `REBUILD` |
 | `DRIFTED` table limited to `relrowsecurity` | `ALTER`: `ALTER TABLE ... ENABLE|DISABLE ROW LEVEL SECURITY` | `REBUILD` |
 | `MISSING` extension | `CREATE EXTENSION IF NOT EXISTS <name> WITH SCHEMA <target>` | `ADDITIVE` |
@@ -1255,6 +1333,15 @@ Partitioned parent indexes (`pg_class.relkind = 'I'`) are managed `INDEX` object
 3. Replace the hand-written reconcile routine with a `SchemaReconciler` configured for the target namespace, and delete the duplicated expected-state maps (of tables, constraints, indexes and views).
 4. Keep the application's existing reconcile tests as a regression suite until the TCK covers the same scenarios.
 
+### A.8 Proving a plan
+
+- **Same database.** Two sessions belong to the same database when the server's start time and the database's OID are the same.
+- **`public`.** A new database has an empty schema `public`. The error then names the schema, says where it comes from and gives the command that removes it there once: `DROP SCHEMA "public";`. A schema with content gets no such advice. Installed extensions count as content.
+- **Creation.** `CREATE SCHEMA` stays uncommitted until the schema has been loaded, so a second proof waits for it and then fails. The comment of the schema is copied; its owner is the scratch role.
+- **Scripts.** The check of A.4 applies, except that a literal equal to the namespace name is ordinary text: the copy has its real name. An extension that is already installed in another schema of the scratch database is not moved, so the copy is not identical and the proof fails.
+- **Rows** are read with `row_security` off, so a policy that would hide some raises an error. Values are compared as the server prints them, `numeric` without trailing zeros. Rows of a partition belong to its partitioned table.
+- **Requirements.** The scratch server must have the same major version, and the roles, extensions, foreign servers and publications that the schema refers to. What the schema uses from other schemas must exist there. The scratch role needs `CREATE` on the scratch database.
+- **Limits.** Uses *by* other schemas are not part of the copy. A right that an owner has revoked from itself cannot be reproduced; the proof fails and names the object.
 
 
 ## Appendix D. SQLite profile
@@ -1360,6 +1447,17 @@ The table rebuild follows SQLite's documented safe ordering, never the incorrect
 **Conversions.** Copying into a column of another affinity converts stored values: `'007'` becomes `7` in an `INTEGER` column. The reason and the hazard notes of the change must name each such column with both affinities, and for a `STRICT` table say that the run fails on a value that does not fit. Affinity follows SQLite's rules for declared types; `ANY` in a `STRICT` table, like `BLOB` or no type, converts nothing. `INTEGER` and `NUMERIC` store the same values, so a change between them converts nothing either.
 
 **Safety.** A rebuild is `REBUILD` instead of `DESTRUCTIVE` only when no stored value can change and no row can be refused: the columns and constraints of both tables differ in nothing but the type names of columns, each with the same affinity (`VARCHAR(50)` to `VARCHAR(100)`, `INT` to `BIGINT`); the table is not `STRICT`; the same column, or none, is the row id; and the row ids are kept. The table is still copied, which takes time in proportion to its size.
+
+### D.7 Proving a plan
+
+- The scratch database must hold no object at all; what is in it is listed in the error. An attached or in-memory database is possible. A namespace that the scratch connection does not have is attached as an in-memory database.
+- Two sessions belong to the same database when the namespace has the same file. `BEGIN IMMEDIATE` keeps a second proof out of the same file; it waits one second.
+- Removing the copy drops its objects. The file remains.
+- `dump` writes the internal tables of a virtual table, such as those of FTS5 and R-Tree, as `-- unsupported:` comment lines: SQLite creates them with the virtual table.
+- Rows of virtual tables are not compared: they are not `TABLE` objects.
+- Values are compared as text; a blob is written in hexadecimal and so differs from text with the same bytes. `7` and `'7'` are the same value, so a conversion counts only if it changes what is stored, as `'007'` to `7` does.
+- The script check of D.5 accepts `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `WITH` and `SELECT` in the seed.
+
 
 ## Appendix B. Example
 

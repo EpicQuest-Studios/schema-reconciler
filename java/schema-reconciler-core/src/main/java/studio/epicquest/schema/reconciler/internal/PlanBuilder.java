@@ -46,8 +46,12 @@ import studio.epicquest.schema.reconciler.spi.RenderOptions;
  */
 final class PlanBuilder {
 
-    /** Result of plan building: the plan plus covered-child expectations per parent. */
-    record Built(ReconcilePlan plan, Map<ObjectId, Map<ObjectId, Definition>> coveredByParent) { }
+    /**
+     * Result of plan building: the plan, covered-child expectations per parent,
+     * and the renames the plan runs, those of dependent names included.
+     */
+    record Built(ReconcilePlan plan, Map<ObjectId, Map<ObjectId, Definition>> coveredByParent,
+                 List<RenameHint> renames) { }
 
     private static final Comparator<PlannedChange> TIE = Comparator
             .comparing((PlannedChange c) -> c.target().kind().ordinal())
@@ -242,7 +246,7 @@ final class PlanBuilder {
                 .toList();
         final var plan = new ReconcilePlan(targetNamespace, dialect.id(),
                 actual.fingerprint(), desired.fingerprint(), visible, ordered);
-        return new Built(plan, coveredByParent);
+        return new Built(plan, coveredByParent, List.copyOf(renamed));
     }
 
     /**

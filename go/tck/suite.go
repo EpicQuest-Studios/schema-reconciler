@@ -20,6 +20,14 @@ type UnsupportedScript struct {
 	DependentName string
 }
 
+// CloneFixture is a schema that must be copied without a difference (C-71).
+type CloneFixture struct {
+	Name string
+	// Load creates the schema in the namespace, and outside of it, on both
+	// databases, what it needs.
+	Load func(ctx context.Context, namespace string) error
+}
+
 // Hooks are the dialect-supplied hooks — the Java abstract/optional
 // methods of DialectConformanceTest.
 type Hooks struct {
@@ -36,6 +44,16 @@ type Hooks struct {
 	// ScratchDataSource is a second data source on the same engine, for
 	// the ScratchDataSource builder option (C-26).
 	ScratchDataSource func() spi.DB
+	// ProofDataSource is a separate, empty database of the same engine, for
+	// Prove (C-71 to C-77). Every namespace name must be free in it. Required
+	// when the dialect implements spi.ProofSupporter.
+	ProofDataSource func() spi.DB
+	// CloneFixtures are schemas that together hold every supported kind
+	// (C-71). Required like ProofDataSource.
+	CloneFixtures func() []CloneFixture
+	// KindsWithoutCloneFixture are the supported kinds that no fixture can
+	// hold, each with the reason (C-71).
+	KindsWithoutCloneFixture func() map[model.ObjectKind]string
 	// AssertNoScratchNamespacesLeft asserts that no scratch namespace
 	// survives on the target (C-15, C-22).
 	AssertNoScratchNamespacesLeft func(ctx context.Context) error
@@ -91,7 +109,7 @@ type Hooks struct {
 	OwnershipRoleTeardownDdl func(ctx context.Context) (ddl string, ok bool, err error)
 }
 
-// RunConformanceSuite registers the C-01…C-70 scenarios as subtests.
+// RunConformanceSuite registers the C-01…C-77 scenarios as subtests.
 func RunConformanceSuite(t *testing.T, hooks Hooks) {
 	scenarios := []struct {
 		name string
@@ -167,6 +185,13 @@ func RunConformanceSuite(t *testing.T, hooks Hooks) {
 		{"C-68 a plan whose content was edited is refused", c68},
 		{"C-69 a renamed table takes other changes in the same script", c69},
 		{"C-70 an approval code allows exactly one destructive change", c70},
+		{"C-71 every schema can be copied without a difference", c71},
+		{"C-72 a good plan is proven, and only the copy changes", c72},
+		{"C-73 a forgotten rename hint fails the proof", c73},
+		{"C-74 rows that do not fit the plan fail the proof", c74},
+		{"C-75 a plan or seed that is not what it should be is refused", c75},
+		{"C-76 a hook that the plan may depend on fails the proof", c76},
+		{"C-77 a scratch database that is not free is refused and left alone", c77},
 	}
 	for _, s := range scenarios {
 		s := s
@@ -199,7 +224,7 @@ func newSuite(t *testing.T, h Hooks) *suite {
 				t.Errorf("assertNoScratchNamespacesLeft: %v", err)
 			}
 		}
-		if err := h.DropNamespace(context.Background(), ns); err != nil {
+		if err := h.DropNamespace(context.Background(), s.namespace); err != nil {
 			t.Errorf("dropNamespace: %v", err)
 		}
 	})

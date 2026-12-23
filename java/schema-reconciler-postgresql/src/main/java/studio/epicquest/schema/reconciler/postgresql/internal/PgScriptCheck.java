@@ -201,6 +201,14 @@ public final class PgScriptCheck {
      *                         check (used by tests exercising other rules)
      */
     public static void check(String script, String scratchNamespace) {
+        check(script, scratchNamespace, false);
+    }
+
+    /**
+     * With {@code proof} the script runs in a namespace under its real name,
+     * where a literal that happens to be this name is ordinary text.
+     */
+    public static void check(String script, String scratchNamespace, boolean proof) {
         for (final var statement : PgSql.statements(script)) {
             final var t = statement.tokens();
             final var first = t.get(0);
@@ -259,7 +267,9 @@ public final class PgScriptCheck {
                     checkSequenceCalls(statement, collapseEscapes(statement.text()),
                             scratchNamespace);
                 }
-                checkScratchLiteral(statement, scratchNamespace);
+                if (!proof) {
+                    checkScratchLiteral(statement, scratchNamespace);
+                }
             }
             if (SESSION_STATE.contains(first)) {
                 throw rejected(statement,
@@ -484,7 +494,7 @@ public final class PgScriptCheck {
                     "CLUSTER membership is catalog state the snapshot does not model");
         }
         if (first.equals("ALTER") && object.equals("TEXT")) {
-            checkFtsAlter(statement, scratchNamespace);
+            checkFtsAlter(statement);
         }
         if (first.equals("ALTER") && object.equals("OPERATOR")) {
             checkOperatorAlter(statement);
@@ -1142,11 +1152,10 @@ public final class PgScriptCheck {
      * ({@code (opt = value, …)}, the {@code dictinitoption} field). Every
      * other form — {@code RENAME}, {@code OWNER TO}, {@code SET SCHEMA} and
      * every parser/template body — touches state the snapshot does not
-     * model and rejects. Dictionary references inside {@code WITH} and
-     * {@code REPLACE} name lists still pass the qualifier check.
+     * model and rejects. The dictionaries of a mapping are references, so
+     * they may be in any schema (3.2 rule 1).
      */
-    private static void checkFtsAlter(PgSql.StatementTokens statement,
-                                      String scratchNamespace) {
+    private static void checkFtsAlter(PgSql.StatementTokens statement) {
         final var t = statement.tokens();
         final var name = nameIndex(t);
         final var kind = name > 3 ? t.get(name - 1) : "";
@@ -1159,19 +1168,6 @@ public final class PgScriptCheck {
                 if (rest + 1 < t.size() && (t.get(rest).equals("ADD")
                         || t.get(rest).equals("ALTER") || t.get(rest).equals("DROP"))
                         && t.get(rest + 1).equals("MAPPING")) {
-                    var depth = 0;
-                    for (int i = rest + 2; i < t.size(); i++) {
-                        final var w = t.get(i);
-                        if (w.equals("(")) {
-                            depth++;
-                        } else if (w.equals(")")) {
-                            depth--;
-                        } else if (depth == 0 && scratchNamespace != null
-                                && (w.equals("WITH") || w.equals("REPLACE"))) {
-                            checkQualifierAt(statement, i + 1, scratchNamespace);
-                            checkNameList(statement, i + 1, scratchNamespace);
-                        }
-                    }
                     return;
                 }
                 throw rejected(statement, "ALTER TEXT SEARCH " + kind

@@ -63,6 +63,27 @@ public final class SchemaReconciler {
     }
 
     /**
+     * Runs a plan on a copy of the target's schema in the scratch database and
+     * checks the resulting schema and, with a seed, what became of the rows
+     * (spec 5.9). The target is only read. Hooks do not run. Requires
+     * {@code scratchDataSource}; fails with {@link ProofException}.
+     */
+    public ProofReport prove(ReconcilePlan plan, ProofOptions options) {
+        return engine.prove(Objects.requireNonNull(plan, "plan"),
+                Objects.requireNonNull(options, "options"));
+    }
+
+    /** {@link #prove} without a seed: the schema only. */
+    public ProofReport prove(ReconcilePlan plan) {
+        return prove(plan, ProofOptions.schemaOnly());
+    }
+
+    /** {@link #prove} for a plan serialised by {@link ReconcilePlan#toJson()}. */
+    public ProofReport proveJson(String serializedPlan, ProofOptions options) {
+        return prove(ReconcilePlan.fromJson(Objects.requireNonNull(serializedPlan, "serializedPlan")), options);
+    }
+
+    /**
      * Reads the target namespace under the namespace lock and renders it as
      * a namespace-neutral desired-state script — the bootstrap path of spec
      * 3.1. Requires no {@code desiredState}; the target is never mutated.

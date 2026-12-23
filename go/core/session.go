@@ -53,6 +53,8 @@ type sessionConfig struct {
 	ddlLockTimeout    *time.Duration
 	objectFilter      ObjectFilter
 	resolver          *dialectResolver
+	// keepOpen: the connection belongs to the caller
+	keepOpen bool
 }
 
 // engineSession is one reconcile run's connection, dialect, lock and
@@ -331,6 +333,9 @@ func (s *engineSession) close(ctx context.Context) {
 		if err := s.conn.SetAutoCommit(ctx, true); err != nil {
 			warnf("namespace '%s': could not restore auto-commit: %s", namespace, err)
 		}
+	}
+	if s.cfg.keepOpen {
+		return
 	}
 	if err := s.conn.Close(); err != nil {
 		warnf("namespace '%s': could not close the connection: %s", namespace, err)

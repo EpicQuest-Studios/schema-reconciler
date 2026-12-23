@@ -288,7 +288,8 @@ function otherAnchor(id: ObjectId | null | undefined): boolean {
 /**
  * The GRANT list of a PRIVILEGES object: one statement per
  * `grantee:PRIVILEGE[*]` token of the canonical — a bootstrap
- * dump replays the grants the way the reconcile diff renders them.
+ * dump replays the grants the way the reconcile diff renders them, and
+ * one `REVOKE` per built-in grant it no longer has.
  * Implicit `<owner>` rights are not grants and are skipped.
  */
 function privilegeDumpStatements(o: { def: Definition | undefined;
@@ -305,8 +306,9 @@ function privilegeDumpStatements(o: { def: Definition | undefined;
     c = c.startsWith("privileges=")
             ? c.substring("privileges=".length) : c;
     const grants: string[] = [];
-    if (c !== "") {
-        for (const tok of PgSql.splitOutsideLiterals(c, ",")) {
+    const tokens = c === "" ? [] : PgSql.splitOutsideLiterals(c, ",");
+    if (tokens.length > 0) {
+        for (const tok of tokens) {
             const g = tok.substring(0, tok.lastIndexOf(":"));
             if (g === "<owner>") {
                 continue;
@@ -321,7 +323,21 @@ function privilegeDumpStatements(o: { def: Definition | undefined;
                     + (option ? " WITH GRANT OPTION" : ""));
         }
     }
-    return grants;
+    for (const tok of builtInGrants(o.attrs, target)) {
+        if (!tokens.includes(tok)) {
+            grants.push("REVOKE " + tok.substring("PUBLIC:".length) + " ON " + target + " FROM PUBLIC");
+        }
+    }
+    // only the owner's own rights are left, but spelled out: any statement does that
+    return grants.length > 0 || column !== undefined || prefix !== undefined ? grants
+            : ["REVOKE ALL PRIVILEGES ON " + target + " FROM PUBLIC"];
+}
+
+/** The grants an object has before any `GRANT` or `REVOKE` (A.5). */
+export function builtInGrants(attributes: ReadonlyMap<string, string>, target: string): string[] {
+    return attributes.has(GRANT_COLUMN) || attributes.has(GRANT_PREFIX) ? []
+            : /^(FUNCTION|PROCEDURE|ROUTINE) /.test(target) ? ["PUBLIC:EXECUTE"]
+            : /^(TYPE|DOMAIN) /.test(target) ? ["PUBLIC:USAGE"] : [];
 }
 
 function fragments(o: { attrs: Map<string, string> },
@@ -1645,8 +1661,8 @@ class Data {
             this.dep(id, this.tmplByOid.get(num(row.dicttemplate)));
         }
         // configurations: parser reference plus the folded token→dict
-        // map chain; each map row renders an ALTER ... ADD MAPPING in
-        // mapseqno order inside POST_SQL
+        // map chain; each token renders one ALTER ... ADD MAPPING with its
+        // dictionaries in mapseqno order inside POST_SQL
         for (const row of await conn.query<Row>(
                 PgQueries.get("ts_configurations"), [this.ns])) {
             const oid = num(row.oid);
@@ -1669,16 +1685,16 @@ class Data {
             let canon = "ts_config=parser:" + prsref;
             if (maps.length > 0) {
                 const entries: string[] = [];
-                const alters: string[] = [];
+                const chains = new Map<string, string[]>();
                 for (const m of maps) {
                     entries.push(m.alias + "@" + m.seq + "=" + m.dictref);
-                    alters.push("ALTER TEXT SEARCH CONFIGURATION "
-                            + qName + " ADD MAPPING FOR " + m.alias
-                            + " WITH " + m.dictref);
+                    chains.set(m.alias, [...chains.get(m.alias) ?? [], m.dictref]);
                     this.dep(id, this.dictByOid.get(m.dictoid));
                 }
                 canon += ";map=" + entries.join(",");
-                attrs.set(POST_SQL, alters.join("; "));
+                attrs.set(POST_SQL, [...chains].map(([alias, dictionaries]) =>
+                    "ALTER TEXT SEARCH CONFIGURATION " + qName + " ADD MAPPING FOR " + alias
+                            + " WITH " + dictionaries.join(", ")).join("; "));
             }
             this.define(id, canon, attrs);
             this.dep(id, this.prsByOid.get(num(row.cfgparser)));
@@ -1687,7 +1703,7 @@ class Data {
 
     /**
      * The `pg_ts_config_map` rows of one configuration, ordered by
-     * `mapseqno`: token alias (resolved through
+     * token and `mapseqno`: token alias (resolved through
      * `ts_token_type(cfgparser)`, `tok<N>` when unresolvable),
      * sequence number and the dictionary reference as
      * `nspname.dictname` — normalized to `${namespace}` by
@@ -1981,7 +1997,9 @@ class Data {
         for (const row of await conn.query<Row>(
                 PgQueries.get("other_extensions"), [this.ns])) {
             const extname = str(row.extname);
-            this.define(new ObjectId(ObjectKind.EXTENSION, "extension:" + extname),
+            const id = new ObjectId(ObjectKind.EXTENSION, "extension:" + extname);
+            this.otherOid("pg_extension", num(row.oid), id);
+            this.define(id,
                     "extension",
                     new Map([[CREATE_SQL, "CREATE EXTENSION IF NOT EXISTS "
                             + PgIdentifiers.quote(extname)
@@ -2723,6 +2741,20 @@ class Data {
                 PgQueries.get("dep_partition"), [this.ns])) {
             this.depOid(this.relByOid.get(num(row.child))!, num(row.dep));
         }
+        // everything that uses an extension -> that extension
+        for (const row of await conn.query<Row>(
+                PgQueries.get("dep_extension"), [this.ns])) {
+            const extension = new ObjectId(ObjectKind.EXTENSION, "extension:" + str(row.extname));
+            const from = this.byClass(str(row.cls), num(row.objid));
+            const col = strOrNull(row.col);
+            if (from !== undefined && col !== null) {
+                const column = new ObjectId(ObjectKind.COLUMN, col, from.name);
+                if (this.objects.has(column)) {
+                    this.dep(column, extension);
+                }
+            }
+            this.dep(from, extension);
+        }
         // unsupported objects -> the managed objects they depend on.
         // An OTHER object can never be recreated, so a dependent one must
         // block a drop or recreate of what it uses (5.8.3): a rule or an
@@ -2746,6 +2778,20 @@ class Data {
                     : this.byOid(ref);
             this.dep(from, to);
         }
+    }
+
+    /** The object a catalog row belongs to, if it is one of ours. */
+    private byClass(cls: string, oid: number): ObjectId | undefined {
+        const known = cls === "pg_class" ? this.conByIndexOid.get(oid) ?? this.relByOid.get(oid)
+                : cls === "pg_constraint" ? this.conByOid.get(oid)
+                : cls === "pg_policy" ? this.polByOid.get(oid)
+                : cls === "pg_trigger" ? this.tgByOid.get(oid)
+                : cls === "pg_statistic_ext" ? this.stxByOid.get(oid)
+                : cls === "pg_rewrite" ? this.ruleByOid.get(oid)
+                : cls === "pg_conversion" ? this.convByOid.get(oid)
+                : cls === "pg_collation" ? this.collByOid.get(oid)
+                : this.byOid(oid);
+        return known ?? this.otherByOid.get(cls)?.get(oid);
     }
 
     /** The object a `dep_column` row is about, if it is one of ours. */
@@ -2825,6 +2871,7 @@ class Data {
                             : fragments(o, CREATE_SQL, OWNED_SQL);
                     break;
                 case ObjectKind.PRIVILEGES:
+                case ObjectKind.DEFAULT_PRIVILEGES:
                     statements = privilegeDumpStatements(o);
                     break;
                 default:

@@ -12,9 +12,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import studio.epicquest.schema.reconciler.ApplyException;
 import studio.epicquest.schema.reconciler.ConfigurationException;
@@ -27,6 +30,9 @@ import studio.epicquest.schema.reconciler.HookStore;
 import studio.epicquest.schema.reconciler.SchemaHook;
 import studio.epicquest.schema.reconciler.LockTimeoutException;
 import studio.epicquest.schema.reconciler.PlanningException;
+import studio.epicquest.schema.reconciler.ProofException;
+import studio.epicquest.schema.reconciler.ProofOptions;
+import studio.epicquest.schema.reconciler.ProofReport;
 import studio.epicquest.schema.reconciler.ReconcileListener;
 import studio.epicquest.schema.reconciler.ReconcileOutcome;
 import studio.epicquest.schema.reconciler.ReconcilePolicy;
@@ -40,6 +46,7 @@ import studio.epicquest.schema.reconciler.model.Definition;
 import studio.epicquest.schema.reconciler.model.Difference;
 import studio.epicquest.schema.reconciler.model.DifferenceType;
 import studio.epicquest.schema.reconciler.model.ObjectId;
+import studio.epicquest.schema.reconciler.model.ObjectIds;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.ReconcilePlan;
@@ -126,6 +133,8 @@ public final class Engine {
     private final int ddlLockRetries;
     private final boolean stagedConstraints;
     private final DialectResolver resolver;
+    /** The open connection of a proof's copy, which this engine works on and does not close. */
+    private final Connection copy;
     private final Map<IdentityKey, PlanMeta> planMeta = new HashMap<>();
     private final ReferenceQueue<ReconcilePlan> collectedPlans = new ReferenceQueue<>();
     private List<RenameHint> scriptHints = List.of();
@@ -162,6 +171,23 @@ public final class Engine {
                   Predicate<ObjectId> pruneFilter, List<SchemaHook> hooks,
                   HookStore hookStore, Duration ddlLockTimeout, int ddlLockRetries,
                   boolean stagedConstraints) {
+        this(dataSource, scratchDataSource, namespace, desiredState, dialect, policy, lockTimeout,
+                statementTimeout, listener, objectFilter, concurrentIndexes, renameHints, retireTargets,
+                externalPartitionMatchers, pruneFilter, hooks, hookStore, ddlLockTimeout, ddlLockRetries,
+                stagedConstraints, null);
+    }
+
+    private Engine(DataSource dataSource, DataSource scratchDataSource, String namespace,
+                   DesiredState desiredState, Dialect dialect, ReconcilePolicy policy,
+                   Duration lockTimeout, Duration statementTimeout,
+                   ReconcileListener listener, Predicate<ObjectId> objectFilter,
+                   boolean concurrentIndexes, List<RenameHint> renameHints,
+                   List<ObjectId> retireTargets,
+                   List<BiPredicate<String, String>> externalPartitionMatchers,
+                   Predicate<ObjectId> pruneFilter, List<SchemaHook> hooks,
+                   HookStore hookStore, Duration ddlLockTimeout, int ddlLockRetries,
+                   boolean stagedConstraints, Connection copy) {
+        this.copy = copy;
         this.dataSource = dataSource;
         this.scratchDataSource = scratchDataSource;
         this.namespace = namespace;
@@ -225,7 +251,7 @@ public final class Engine {
             t = clock.now();
             final PlanBuilder.Built built;
             try {
-                built = buildPlan(session, effectiveActual(actual, desired), desired);
+                built = buildPlan(session.dialect, effectiveActual(actual, desired), desired);
             } finally {
                 clock.plan = clock.since(t);
             }
@@ -310,7 +336,7 @@ public final class Engine {
             t = clock.now();
             final PlanBuilder.Built built;
             try {
-                built = buildPlan(session, effectiveActual, desired);
+                built = buildPlan(session.dialect, effectiveActual, desired);
             } finally {
                 clock.plan = clock.since(t);
             }
@@ -341,16 +367,7 @@ public final class Engine {
     private ReconcileReport applyOnce(ReconcilePlan plan, Attempt attempt) {
         final var start = System.nanoTime();
         final var clock = new PhaseClock();
-        // reject a foreign plan before touching the database: a namespace or
-        // dialect mismatch needs no connection to diagnose (5.7)
-        final var fixed = resolver.peek();
-        if (!namespace.equals(plan.targetNamespace())
-                || (fixed != null && !fixed.id().equals(plan.dialectId()))) {
-            throw new IllegalArgumentException("plan targets namespace '"
-                    + plan.targetNamespace() + "' on dialect '" + plan.dialectId()
-                    + "', this reconciler is bound to '" + namespace
-                    + (fixed != null ? "' on '" + fixed.id() + "'" : "'"));
-        }
+        refuseForeignPlan(plan);
         try (Session session = open()) {
             var t = clock.now();
             try {
@@ -386,7 +403,7 @@ public final class Engine {
             } else {
                 t = clock.now();
                 try {
-                    covered = recompute(plan, session, effectiveActual, desired);
+                    covered = recompute(plan, session, effectiveActual, desired).coveredByParent();
                 } finally {
                     clock.plan = clock.since(t);
                 }
@@ -420,6 +437,273 @@ public final class Engine {
             return DumpRenderer.render(session.dialect, namespace,
                     ExternalPartitions.suppress(session.readActual(), null,
                             externalPartitionMatchers, false));
+        }
+    }
+
+    /** What a proof learned from the target; {@code schema} is it as a script. */
+    private record ProofSubject(ProofCopy copy, Dialect dialect, SchemaSnapshot actual,
+                                SchemaSnapshot desired, String schema, PlanBuilder.Built built) { }
+
+    /** Spec 5.9: runs a plan on a copy of the target, which is only read. */
+    public ProofReport prove(ReconcilePlan plan, ProofOptions options) {
+        requireDesiredState("prove");
+        final var start = System.nanoTime();
+        for (final var id : options.hooksInSeed()) {
+            if (hooks.stream().noneMatch(hook -> hook.id().equals(id))) {
+                throw new ConfigurationException(named("hooksInSeed names '" + id
+                        + "', but no hook with this id is registered"));
+            }
+        }
+        refuseForeignPlan(plan);
+        final var subject = copyTarget(plan, options.hooksInSeed());
+        Throwable failure = null;
+        try {
+            return proveOn(plan, subject, options.seed(), start);
+        } catch (RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            try {
+                subject.copy().drop();
+            } catch (SQLException | RuntimeException e) {
+                final var unremoved = new SchemaReconcilerException(named("could not remove the copy"
+                        + " from the scratch database: " + e.getMessage()), e);
+                if (failure == null) {
+                    throw unremoved;
+                }
+                failure.addSuppressed(unremoved);
+                LOG.log(System.Logger.Level.WARNING, unremoved.getMessage());
+            } finally {
+                closeScratch(subject.copy().connection);
+            }
+        }
+    }
+
+    /**
+     * The part of a proof that needs the target: checks that the plan would be
+     * applied there now, reads the schema, and creates the empty copy. The
+     * namespace lock is released before anything runs on the copy.
+     */
+    private ProofSubject copyTarget(ReconcilePlan plan, Set<String> answered) {
+        if (scratchDataSource == null) {
+            throw new ConfigurationException(named("prove() needs a scratchDataSource"
+                    + " that points to another database than the target"));
+        }
+        try (Session session = open(false)) {
+            final var dialect = session.dialect;
+            if (!dialect.supportsProof()) {
+                throw new ConfigurationException(named("dialect '" + dialect.id()
+                        + "' does not support prove()"));
+            }
+            session.lock();
+            final var actual = session.readActual();
+            if (externalPartitionMatchers.isEmpty()) {
+                verifyPlan(plan, dialect, actual);
+            }
+            final var desired = desiredFor(plan, session);
+            final var effectiveActual = effectiveActual(actual, desired);
+            verifyPlan(plan, dialect, effectiveActual);
+            final var built = recompute(plan, session, effectiveActual, desired);
+            refuseUnprovenHooks(ProofRows.changesHooksMayServe(
+                    applying(dialect, plan, effectiveActual, desired), actual, desired, built.renames()),
+                    answered);
+            final var schema = DumpRenderer.render(dialect, namespace, actual);
+            final var connection = connectScratch(session);
+            final var copy = new ProofCopy(connection, dialect, namespace, statementTimeout, objectFilter);
+            try {
+                copy.create(session.conn);
+            } catch (SQLException | RuntimeException e) {
+                try {
+                    copy.drop();
+                } catch (SQLException | RuntimeException ignored) {
+                    // nothing was created
+                }
+                closeScratch(connection);
+                if (e instanceof SchemaReconcilerException sre && names(sre)) {
+                    throw sre;
+                }
+                if (e instanceof ConfigurationException) {
+                    throw new ConfigurationException(named(e.getMessage()), e);
+                }
+                throw new SchemaReconcilerException(named(
+                        "could not create the copy in the scratch database: " + e.getMessage()), e);
+            }
+            return new ProofSubject(copy, dialect, actual, desired, schema, built);
+        }
+    }
+
+    private ProofReport proveOn(ReconcilePlan plan, ProofSubject subject, Optional<String> seed, long start) {
+        final var copy = subject.copy();
+        final var dialect = subject.dialect();
+        final var actual = subject.actual();
+        final var desired = subject.desired();
+        Map<String, List<Map<String, String>>> before = Map.of();
+        try {
+            copy.run(subject.schema());
+        } catch (SQLException | RuntimeException e) {
+            throw unproven("the target's schema could not be loaded into the copy: " + e.getMessage(), e);
+        }
+        final ReconcileReport result;
+        final SchemaSnapshot after;
+        final List<PlannedChange> unfinished;
+        final ProofRows.Compared compared;
+        try {
+            final var loaded = describeDifferences(actual, copy.read());
+            if (!loaded.isEmpty()) {
+                throw unproven("the copy is not identical to the target: " + loaded, null);
+            }
+            if (seed.isPresent()) {
+                try {
+                    copy.run(seed.get());
+                } catch (SQLException | RuntimeException e) {
+                    throw unproven("the seed script failed: " + e.getMessage(), e);
+                }
+                final var seeded = describeDifferences(actual, copy.read());
+                if (!seeded.isEmpty()) {
+                    throw unproven("the seed script changed the schema: " + seeded, null);
+                }
+                before = copy.rows(actual);
+                if (before.values().stream().allMatch(List::isEmpty)) {
+                    throw unproven("the seed script inserted no rows", null);
+                }
+            }
+            final var twin = on(copy.connection, dialect);
+            twin.putMeta(plan, new PlanMeta(desired, subject.built().coveredByParent()));
+            try {
+                result = twin.apply(plan);
+                after = copy.read();
+                final var left = twin.effectiveActual(after, desired);
+                unfinished = applying(dialect, twin.buildPlan(dialect, left, desired).plan(), left, desired);
+            } catch (SQLException | RuntimeException e) {
+                final var failed = e instanceof ApplyException ae ? ae.failed() : Optional.<PlannedChange>empty();
+                throw unproven("the plan failed on the copy" + failed.map(change ->
+                        " at " + change.action() + " " + change.target()).orElse("")
+                        + ": " + e.getMessage(), e);
+            }
+            compared = new ProofRows(dialect, policy, subject.built(), result.applied(), actual, desired)
+                    .compare(before, seed.isPresent() ? copy.rows(after) : before);
+        } catch (SQLException e) {
+            throw unproven("the copy could not be read: " + e.getMessage(), e);
+        }
+        final var report = new ProofReport(result, seed.isPresent(), compared.tables(), compared.losses(),
+                hooks.stream().map(SchemaHook::id).toList(), Duration.ofNanos(System.nanoTime() - start));
+        final var refused = new ArrayList<String>();
+        unfinished.forEach(change -> refused.add(change.target() + " still needs a change after the plan ran"));
+        report.losses().stream().filter(loss -> !loss.approved()).map(ProofRows::describe).forEach(refused::add);
+        if (!refused.isEmpty()) {
+            throw new ProofException(named("the plan is not proven: " + String.join("; ", refused)), null, report);
+        }
+        if (!hooks.isEmpty()) {
+            LOG.log(System.Logger.Level.WARNING, named("the proof did not run the hooks "
+                    + quoted(report.hooksNotRun()) + ", so what they do is not proven"));
+        }
+        return report;
+    }
+
+    private ProofException unproven(String message, Exception cause) {
+        return new ProofException(named(message), cause, null);
+    }
+
+    /** What the policy applies of a plan; what it only reports may be left. */
+    private List<PlannedChange> applying(Dialect dialect, ReconcilePlan plan, SchemaSnapshot actual,
+                                         SchemaSnapshot desired) {
+        final var decisions = new PolicyEvaluator(dialect, policy).evaluate(plan, actual, desired).decisions();
+        return plan.changes().stream().filter(change -> decisions.get(change) == Decision.APPLY).toList();
+    }
+
+    /** This engine on the copy: same settings, but no hooks and no listener. */
+    private Engine on(Connection connection, Dialect dialect) {
+        final var twin = new Engine(dataSource, null, namespace, desiredState, dialect, policy, lockTimeout,
+                statementTimeout, ReconcileListener.NONE, objectFilter, concurrentIndexes, renameHints,
+                configuredRetireTargets, externalPartitionMatchers, pruneFilter, List.of(), null,
+                ddlLockTimeout, ddlLockRetries, stagedConstraints, connection);
+        twin.scriptHints = scriptHints;
+        twin.scriptRetireTargets = scriptRetireTargets;
+        return twin;
+    }
+
+    /** A plan may depend on what a hook does to the rows, and hooks do not run in a proof. */
+    private void refuseUnprovenHooks(List<PlannedChange> changes, Set<String> answered) {
+        final var unproven = hooks.stream()
+                .filter(hook -> hook.phase() != HookPhase.POST_COMMIT && !answered.contains(hook.id()))
+                .map(SchemaHook::id).toList();
+        if (!unproven.isEmpty() && !changes.isEmpty()) {
+            throw unproven("hooks do not run in a proof, and the plan may depend on " + quoted(unproven)
+                    + " because it changes " + changes.stream().map(change -> change.target().toString())
+                            .collect(Collectors.joining(", "))
+                    + ": seed the rows as they are after the hook and name it in hooksInSeed", null);
+        }
+    }
+
+    private static String quoted(List<String> ids) {
+        return ids.stream().map(id -> "'" + id + "'").collect(Collectors.joining(", "));
+    }
+
+    /** The objects in which a snapshot is not the expected one; empty when it is. */
+    private static String describeDifferences(SchemaSnapshot expected, SchemaSnapshot found) {
+        if (expected.fingerprint().equals(found.fingerprint())) {
+            return "";
+        }
+        final var ids = new TreeSet<>(ObjectIds.ORDER);
+        ids.addAll(expected.objects().keySet());
+        ids.addAll(found.objects().keySet());
+        final var out = new ArrayList<String>();
+        for (final var id : ids) {
+            final var want = expected.object(id);
+            final var have = found.object(id);
+            if (want.isEmpty()) {
+                out.add("unexpected " + id);
+            } else if (have.isEmpty()) {
+                out.add("missing " + id);
+            } else if (!want.get().definition().equals(have.get().definition())) {
+                out.add("different " + id);
+            }
+        }
+        return String.join(", ", out);
+    }
+
+    /** A checked connection to the scratch database, for the copy of a proof. */
+    private Connection connectScratch(Session session) {
+        final Connection scratch;
+        try {
+            scratch = scratchDataSource.getConnection();
+        } catch (SQLException e) {
+            throw new SchemaReconcilerException(named("could not obtain scratch connection"), e);
+        }
+        try {
+            checkSameEngine(session.conn, scratch, session.dialect);
+            session.dialect.checkAccess(scratch, null, true);
+            return scratch;
+        } catch (SQLException | RuntimeException e) {
+            closeScratch(scratch);
+            if (e instanceof ConfigurationException ce) {
+                throw names(ce) ? ce : new ConfigurationException(named(ce.getMessage()), ce);
+            }
+            throw e instanceof RuntimeException re ? re : new SchemaReconcilerException(
+                    named("could not prepare the scratch connection"), e);
+        }
+    }
+
+    private static void closeScratch(Connection connection) {
+        try {
+            connection.close();
+        } catch (SQLException e) {
+            LOG.log(System.Logger.Level.WARNING, "could not close the scratch connection", e);
+        }
+    }
+
+    /**
+     * Rejects a foreign plan before touching the database: a namespace or
+     * dialect mismatch needs no connection to diagnose (5.7).
+     */
+    private void refuseForeignPlan(ReconcilePlan plan) {
+        final var fixed = resolver.peek();
+        if (!namespace.equals(plan.targetNamespace())
+                || (fixed != null && !fixed.id().equals(plan.dialectId()))) {
+            throw new IllegalArgumentException("plan targets namespace '"
+                    + plan.targetNamespace() + "' on dialect '" + plan.dialectId()
+                    + "', this reconciler is bound to '" + namespace
+                    + (fixed != null ? "' on '" + fixed.id() + "'" : "'"));
         }
     }
 
@@ -750,12 +1034,11 @@ public final class Engine {
     /**
      * Refuses a plan this reconciler did not issue unless it is the one it
      * computes for the same state (5.7): the fingerprints bind the two states,
-     * not the statements and safety classes the plan carries. Returns the
-     * covered children of the computed plan.
+     * not the statements and safety classes the plan carries.
      */
-    private Map<ObjectId, Map<ObjectId, Definition>> recompute(ReconcilePlan plan,
+    private PlanBuilder.Built recompute(ReconcilePlan plan,
             Session session, SchemaSnapshot actual, SchemaSnapshot desired) {
-        final var computed = buildPlan(session, actual, desired);
+        final var computed = buildPlan(session.dialect, actual, desired);
         if (!plan.equals(computed.plan())) {
             throw new StalePlanException("namespace '" + namespace + "': the plan is not the one"
                     + " this reconciler computes for the same state, starting at "
@@ -763,7 +1046,7 @@ public final class Engine {
                     + ": it was edited, or issued with other planning settings"
                     + " or another library version", plan);
         }
-        return computed.coveredByParent();
+        return computed;
     }
 
     private static String firstMismatch(List<PlannedChange> given, List<PlannedChange> computed) {
@@ -813,8 +1096,8 @@ public final class Engine {
         return ExternalPartitions.suppress(actual, desired, externalPartitionMatchers, true);
     }
 
-    private PlanBuilder.Built buildPlan(Session session, SchemaSnapshot actual, SchemaSnapshot desired) {
-        final var differences = Differ.diff(actual, desired, session.dialect);
+    private PlanBuilder.Built buildPlan(Dialect dialect, SchemaSnapshot actual, SchemaSnapshot desired) {
+        final var differences = Differ.diff(actual, desired, dialect);
         final var hints = new ArrayList<RenameHint>(renameHints.size() + scriptHints.size());
         hints.addAll(renameHints);
         hints.addAll(scriptHints);
@@ -822,7 +1105,7 @@ public final class Engine {
                 + scriptRetireTargets.size());
         retired.addAll(configuredRetireTargets);
         retired.addAll(scriptRetireTargets);
-        return new PlanBuilder(session.dialect, namespace, actual, desired,
+        return new PlanBuilder(dialect, namespace, actual, desired,
                 policy.prune(), hints, retired, pruneFilter,
                 new RenderOptions(concurrentIndexes, Map.of(), stagedConstraints))
                 .build(differences);
@@ -1008,7 +1291,7 @@ public final class Engine {
 
         Session(boolean needsScratch) {
             try {
-                conn = dataSource.getConnection();
+                conn = copy != null ? copy : dataSource.getConnection();
             } catch (SQLException e) {
                 throw new SchemaReconcilerException(
                         "namespace '" + namespace + "': could not obtain a connection", e);
@@ -1228,7 +1511,9 @@ public final class Engine {
                 }
             } finally {
                 try {
-                    conn.close();
+                    if (copy == null) {
+                        conn.close();
+                    }
                 } catch (SQLException e) {
                     LOG.log(System.Logger.Level.WARNING,
                             "namespace ''" + namespace + "'': could not close the connection", e);
@@ -1238,7 +1523,9 @@ public final class Engine {
 
         private void closeQuietly() {
             try {
-                conn.close();
+                if (copy == null) {
+                    conn.close();
+                }
             } catch (SQLException ignored) {
                 // best effort
             }

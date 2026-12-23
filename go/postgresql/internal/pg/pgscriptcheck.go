@@ -169,15 +169,25 @@ var commentDatabaseWide = set(
 // substituted scratch name; pass "" to run only the namespace-agnostic
 // checks (scratchNamespace === undefined in the TypeScript original).
 func Check(script, scratchNamespace string) error {
+	return checkScript(script, scratchNamespace, false)
+}
+
+// CheckProof is Check for a script of a proof, which runs in a namespace under
+// its real name, where a literal that happens to be this name is ordinary text.
+func CheckProof(script, namespace string) error {
+	return checkScript(script, namespace, true)
+}
+
+func checkScript(script, scratchNamespace string, proof bool) error {
 	for _, statement := range Statements(script) {
-		if err := checkStatement(statement, scratchNamespace); err != nil {
+		if err := checkStatement(statement, scratchNamespace, proof); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkStatement(statement StatementTokens, scratchNamespace string) error {
+func checkStatement(statement StatementTokens, scratchNamespace string, proof bool) error {
 	t := statement.Tokens
 	first := t[0]
 	scratch := scratchNamespace != ""
@@ -247,8 +257,10 @@ func checkStatement(statement StatementTokens, scratchNamespace string) error {
 				return err
 			}
 		}
-		if err := checkScratchLiteral(statement, scratchNamespace); err != nil {
-			return err
+		if !proof {
+			if err := checkScratchLiteral(statement, scratchNamespace); err != nil {
+				return err
+			}
 		}
 	}
 	if sessionState[first] {
@@ -485,7 +497,7 @@ func checkDdl(statement StatementTokens, first string,
 			"CLUSTER membership is catalog state the snapshot does not model")
 	}
 	if first == "ALTER" && object == "TEXT" {
-		if err := checkFtsAlter(statement, scratchNamespace); err != nil {
+		if err := checkFtsAlter(statement); err != nil {
 			return err
 		}
 	}
@@ -1157,10 +1169,9 @@ func kindIndex(t []string) int {
 // (`(opt = value, …)`, the `dictinitoption` field). Every
 // other form — `RENAME`, `OWNER TO`, `SET SCHEMA` and
 // every parser/template body — touches state the snapshot does not
-// model and rejects. Dictionary references inside `WITH` and
-// `REPLACE` name lists still pass the qualifier check.
-func checkFtsAlter(statement StatementTokens,
-	scratchNamespace string) error {
+// model and rejects. The dictionaries of a mapping are references, so
+// they may be in any schema (3.2 rule 1).
+func checkFtsAlter(statement StatementTokens) error {
 	t := statement.Tokens
 	name := nameIndex(t)
 	kind := ""
@@ -1176,23 +1187,6 @@ func checkFtsAlter(statement StatementTokens,
 		if rest+1 < len(t) && (t[rest] == "ADD" ||
 			t[rest] == "ALTER" || t[rest] == "DROP") &&
 			t[rest+1] == "MAPPING" {
-			depth := 0
-			for i := rest + 2; i < len(t); i++ {
-				w := t[i]
-				if w == "(" {
-					depth++
-				} else if w == ")" {
-					depth--
-				} else if depth == 0 && scratchNamespace != "" &&
-					(w == "WITH" || w == "REPLACE") {
-					if err := checkQualifierAt(statement, i+1, scratchNamespace); err != nil {
-						return err
-					}
-					if err := checkNameList(statement, i+1, scratchNamespace); err != nil {
-						return err
-					}
-				}
-			}
 			return nil
 		}
 		return rejected(statement, "ALTER TEXT SEARCH "+kind+

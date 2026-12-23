@@ -3,6 +3,7 @@ package pg
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -319,7 +320,7 @@ func otherAnchor(id *model.ObjectId) bool {
 // privilegeDumpStatements — the GRANT list of a PRIVILEGES object: one
 // statement per `grantee:PRIVILEGE[*]` token of the canonical — a
 // bootstrap dump replays the grants the way the reconcile diff renders
-// them. Implicit `<owner>` rights are not grants and are skipped.
+// them, and one REVOKE per built-in grant it no longer has. Implicit `<owner>` rights are not grants and are skipped.
 func privilegeDumpStatements(o *objData) ([]string, error) {
 	target, ok := o.attrs[AttrGrantTarget]
 	if !ok {
@@ -338,9 +339,10 @@ func privilegeDumpStatements(o *objData) ([]string, error) {
 		c = string(*o.def)
 	}
 	c = strings.TrimPrefix(c, "privileges=")
-	var grants []string
+	var grants, tokens []string
 	if c != "" {
-		for _, tok := range SplitOutsideLiterals(c, ',') {
+		tokens = SplitOutsideLiterals(c, ',')
+		for _, tok := range tokens {
 			colon := strings.LastIndex(tok, ":")
 			g := tok[:colon]
 			if g == "<owner>" {
@@ -369,7 +371,32 @@ func privilegeDumpStatements(o *objData) ([]string, error) {
 				" TO "+gs+suffix)
 		}
 	}
+	for _, tok := range builtInGrants(o.attrs, target) {
+		if !slices.Contains(tokens, tok) {
+			grants = append(grants, "REVOKE "+strings.TrimPrefix(tok, "PUBLIC:")+" ON "+target+" FROM PUBLIC")
+		}
+	}
+	if len(grants) == 0 && colClause == "" && pfx == "" {
+		// only the owner's own rights are left, but spelled out: any statement does that
+		grants = append(grants, "REVOKE ALL PRIVILEGES ON "+target+" FROM PUBLIC")
+	}
 	return grants, nil
+}
+
+// builtInGrants are the grants an object has before any GRANT or REVOKE (A.5).
+func builtInGrants(attributes map[string]string, target string) []string {
+	_, column := attributes[AttrGrantColumn]
+	_, scoped := attributes[AttrGrantPrefix]
+	if column || scoped {
+		return nil
+	}
+	switch kind, _, _ := strings.Cut(target, " "); kind {
+	case "FUNCTION", "PROCEDURE", "ROUTINE":
+		return []string{"PUBLIC:EXECUTE"}
+	case "TYPE", "DOMAIN":
+		return []string{"PUBLIC:USAGE"}
+	}
+	return nil
 }
 
 func fragments(o *objData, keys ...string) []string {
@@ -574,6 +601,37 @@ func (d *catalogData) byOid(oid int64, ok bool) *model.ObjectId {
 		}
 	}
 	return nil
+}
+
+// byClass is the object a catalog row belongs to, if it is one of ours.
+func (d *catalogData) byClass(cls string, oid int64) *model.ObjectId {
+	var known *model.ObjectId
+	switch cls {
+	case "pg_class":
+		if known = oidLookup(d.conByIndexOid, oid); known == nil {
+			known = oidLookup(d.relByOid, oid)
+		}
+	case "pg_constraint":
+		known = oidLookup(d.conByOid, oid)
+	case "pg_policy":
+		known = oidLookup(d.polByOid, oid)
+	case "pg_trigger":
+		known = oidLookup(d.tgByOid, oid)
+	case "pg_statistic_ext":
+		known = oidLookup(d.stxByOid, oid)
+	case "pg_rewrite":
+		known = oidLookup(d.ruleByOid, oid)
+	case "pg_conversion":
+		known = oidLookup(d.convByOid, oid)
+	case "pg_collation":
+		known = oidLookup(d.collByOid, oid)
+	default:
+		known = d.byOid(oid, true)
+	}
+	if known == nil {
+		known = oidLookup(d.otherByOid[cls], oid)
+	}
+	return known
 }
 
 func (d *catalogData) depOid(from *model.ObjectId, refOid int64, ok bool) {

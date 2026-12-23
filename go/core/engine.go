@@ -19,7 +19,7 @@ import (
 
 // planMeta is the metadata retained per issued plan for Apply.
 type planMeta struct {
-	desired         model.SchemaSnapshot
+	desired         desiredAndHints
 	coveredByParent coverage
 }
 
@@ -91,6 +91,8 @@ type engine struct {
 	ddlLockTimeout     *time.Duration
 	ddlLockRetries     int
 	stagedConstraints  bool
+	// keepOpen: the connection belongs to the caller, as the copy of a proof does
+	keepOpen bool
 }
 
 func sortedHooks(hooks []SchemaHook) []SchemaHook {
@@ -163,6 +165,7 @@ func (e *engine) sessionConfig() sessionConfig {
 		ddlLockTimeout:    e.ddlLockTimeout,
 		objectFilter:      e.objectFilter,
 		resolver:          e.resolver,
+		keepOpen:          e.keepOpen,
 	}
 }
 
@@ -225,7 +228,7 @@ func (e *engine) PlanTimed(ctx context.Context) (TimedPlan, error) {
 			return nil, err
 		}
 		built, err := timed(clock, &clock.plan, func() (*builtPlan, error) {
-			return e.buildPlan(session, e.effectiveActual(actual, desired.snapshot), desired.snapshot, desired.hints, desired.retires)
+			return e.buildPlan(session.dialect, e.effectiveActual(actual, desired.snapshot), desired)
 		})
 		if err != nil {
 			return nil, err
@@ -237,7 +240,7 @@ func (e *engine) PlanTimed(ctx context.Context) (TimedPlan, error) {
 				e.namespace).WithCause(err)
 		}
 		e.planMeta.set(built.plan, planMeta{
-			desired:         desired.snapshot,
+			desired:         desired,
 			coveredByParent: built.coveredByParent,
 		})
 		return built, nil
@@ -311,7 +314,7 @@ func (e *engine) reconcileOnce(ctx context.Context, lockTimedOut *bool) (Reconci
 		}
 		effectiveActual := e.effectiveActual(actual, desired.snapshot)
 		built, err := timed(clock, &clock.plan, func() (*builtPlan, error) {
-			return e.buildPlan(session, effectiveActual, desired.snapshot, desired.hints, desired.retires)
+			return e.buildPlan(session.dialect, effectiveActual, desired)
 		})
 		if err != nil {
 			return ReconcileReport{}, err
@@ -367,18 +370,8 @@ func (e *engine) applyOnce(ctx context.Context, plan *model.ReconcilePlan,
 	lockTimedOut *bool) (ReconcileReport, error) {
 	start := time.Now()
 	clock := &phaseClock{}
-	// reject a foreign plan before touching the database: a namespace or
-	// dialect mismatch needs no connection to diagnose (5.7)
-	fixed := e.resolver.peek()
-	if e.namespace != plan.TargetNamespace ||
-		(fixed != nil && fixed.ID() != plan.DialectID) {
-		dialectSuffix := "'"
-		if fixed != nil {
-			dialectSuffix = "' on '" + fixed.ID() + "'"
-		}
-		return ReconcileReport{}, model.InvalidArgumentErrorf(
-			"plan targets namespace '%s' on dialect '%s', this reconciler is bound to '%s%s",
-			plan.TargetNamespace, plan.DialectID, e.namespace, dialectSuffix)
+	if err := e.refuseForeignPlan(plan); err != nil {
+		return ReconcileReport{}, err
 	}
 	session, err := openSession(ctx, e.sessionConfig(), true)
 	if err != nil {
@@ -418,12 +411,13 @@ func (e *engine) applyOnce(ctx context.Context, plan *model.ReconcilePlan,
 		if meta, ok := e.planMeta.get(plan); ok {
 			covered = meta.coveredByParent
 		} else {
-			covered, err = timed(clock, &clock.plan, func() (coverage, error) {
-				return e.recompute(plan, session, effectiveActual, desired)
+			built, err := timed(clock, &clock.plan, func() (*builtPlan, error) {
+				return e.recompute(plan, session.dialect, effectiveActual, desired)
 			})
 			if err != nil {
 				return ReconcileReport{}, err
 			}
+			covered = built.coveredByParent
 		}
 		if err := e.notifyPlanned(plan, nil); err != nil {
 			return ReconcileReport{}, err
@@ -488,6 +482,22 @@ func (e *engine) ApplyJSON(ctx context.Context, serializedPlan string) (Reconcil
 		return ReconcileReport{}, err
 	}
 	return e.Apply(ctx, &plan)
+}
+
+// refuseForeignPlan rejects a foreign plan before touching the database: a
+// namespace or dialect mismatch needs no connection to diagnose (5.7).
+func (e *engine) refuseForeignPlan(plan *model.ReconcilePlan) error {
+	fixed := e.resolver.peek()
+	if e.namespace == plan.TargetNamespace && (fixed == nil || fixed.ID() == plan.DialectID) {
+		return nil
+	}
+	dialectSuffix := "'"
+	if fixed != nil {
+		dialectSuffix = "' on '" + fixed.ID() + "'"
+	}
+	return model.InvalidArgumentErrorf(
+		"plan targets namespace '%s' on dialect '%s', this reconciler is bound to '%s%s",
+		plan.TargetNamespace, plan.DialectID, e.namespace, dialectSuffix)
 }
 
 func (e *engine) requireDesiredState(method string) error {
@@ -882,7 +892,7 @@ func (e *engine) verifyPlan(plan *model.ReconcilePlan, d spi.Dialect,
 func (e *engine) desiredFor(ctx context.Context, plan *model.ReconcilePlan,
 	session *engineSession) (desiredAndHints, error) {
 	if meta, ok := e.planMeta.get(plan); ok {
-		return desiredAndHints{snapshot: meta.desired}, nil
+		return meta.desired, nil
 	}
 	desired, err := e.loadDesired(ctx, session)
 	if err != nil {
@@ -898,11 +908,10 @@ func (e *engine) desiredFor(ctx context.Context, plan *model.ReconcilePlan,
 
 // recompute refuses a plan this reconciler did not issue unless it is the one
 // it computes for the same state (spec 5.7): the fingerprints bind the two
-// states, not the statements and safety classes the plan carries. It returns
-// the covered children of the computed plan.
-func (e *engine) recompute(plan *model.ReconcilePlan, session *engineSession,
-	actual model.SchemaSnapshot, desired desiredAndHints) (coverage, error) {
-	computed, err := e.buildPlan(session, actual, desired.snapshot, desired.hints, desired.retires)
+// states, not the statements and safety classes the plan carries.
+func (e *engine) recompute(plan *model.ReconcilePlan, d spi.Dialect,
+	actual model.SchemaSnapshot, desired desiredAndHints) (*builtPlan, error) {
+	computed, err := e.buildPlan(d, actual, desired)
 	if err != nil {
 		return nil, err
 	}
@@ -913,7 +922,7 @@ func (e *engine) recompute(plan *model.ReconcilePlan, session *engineSession,
 				" or another library version",
 			e.namespace, firstMismatch(plan.Changes, computed.plan.Changes)), plan)
 	}
-	return computed.coveredByParent, nil
+	return computed, nil
 }
 
 func firstMismatch(given, computed []model.PlannedChange) string {
@@ -984,13 +993,12 @@ func (e *engine) effectiveActual(actual, desired model.SchemaSnapshot) model.Sch
 	return suppressExternalPartitions(actual, &desired, e.externalPartitions, true)
 }
 
-func (e *engine) buildPlan(session *engineSession,
-	actual, desired model.SchemaSnapshot,
-	scriptHints []model.RenameHint, scriptRetires []model.ObjectId) (*builtPlan, error) {
-	differences := differDiff(actual, desired, session.dialect)
-	hints := append(append([]model.RenameHint{}, e.renameHints...), scriptHints...)
-	retires := append(append([]model.ObjectId{}, e.retireTargets...), scriptRetires...)
-	return newPlanBuilder(session.dialect, e.namespace, actual, desired,
+func (e *engine) buildPlan(d spi.Dialect, actual model.SchemaSnapshot,
+	desired desiredAndHints) (*builtPlan, error) {
+	differences := differDiff(actual, desired.snapshot, d)
+	hints := append(append([]model.RenameHint{}, e.renameHints...), desired.hints...)
+	retires := append(append([]model.ObjectId{}, e.retireTargets...), desired.retires...)
+	return newPlanBuilder(d, e.namespace, actual, desired.snapshot,
 		e.policy.prune, hints, retires, e.pruneFilter,
 		spi.RenderOptions{ConcurrentIndexes: e.concurrentIndexes,
 			StagedConstraints: e.stagedConstraints}).build(differences)

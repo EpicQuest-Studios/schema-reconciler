@@ -91,6 +91,8 @@ func holdsRows(kind model.ObjectKind) bool {
 type builtPlan struct {
 	plan            *model.ReconcilePlan
 	coveredByParent coverage
+	// renames are the renames the plan runs, those of dependent names included
+	renames []model.RenameHint
 }
 
 // tieCompare breaks topological-order ties per spec 5.8.5: kind ordinal,
@@ -391,6 +393,7 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 			Changes:            ordered,
 		},
 		coveredByParent: coveredByParent,
+		renames:         renamed,
 	}, nil
 }
 

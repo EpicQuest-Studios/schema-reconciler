@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -812,4 +813,141 @@ func TestDumpKeepsPartitioning(t *testing.T) {
 	copied := newChangeRun(t)
 	copied.converges(dump, core.DefaultPolicy())
 	copied.wantValue("p", "SELECT relkind::text FROM pg_class WHERE oid = '$ns.p'::regclass")
+}
+
+func TestDumpKeepsRevokedAndDefaultPrivileges(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';" +
+		" REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; CREATE TYPE e AS ENUM ('a');" +
+		" REVOKE USAGE ON TYPE e FROM PUBLIC; CREATE TABLE t (a int);" +
+		" GRANT SELECT ON t TO PUBLIC; REVOKE SELECT ON t FROM PUBLIC;" +
+		" ALTER DEFAULT PRIVILEGES IN SCHEMA " + quoteID(t, postgresql.Dialect{}, r.ns) +
+		" GRANT SELECT ON TABLES TO PUBLIC")
+	built, err := r.builder("", core.DefaultPolicy()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump, err := built.Dump(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`REVOKE EXECUTE ON FUNCTION .*f"?\(\) FROM PUBLIC`, `REVOKE USAGE ON TYPE .* FROM PUBLIC`,
+		`REVOKE ALL PRIVILEGES ON .*"t" FROM PUBLIC`, `ALTER DEFAULT PRIVILEGES .* GRANT SELECT ON TABLES TO PUBLIC`} {
+		if !regexp.MustCompile(want).MatchString(dump) {
+			t.Errorf("dump lacks %s", want)
+		}
+	}
+	if strings.Contains(dump, "-- unsupported") {
+		t.Error("dump has unsupported objects")
+	}
+	if t.Failed() {
+		t.Fatal(dump)
+	}
+	again, err := r.builder(dump, core.DefaultPolicy()).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := again.Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Differences) != 0 {
+		t.Errorf("differences = %v", plan.Differences)
+	}
+}
+
+func TestExtensionIsCreatedBeforeWhatUsesIt(t *testing.T) {
+	db := createDatabase(t, "feat_ext")
+	db.mustExecute(t, "CREATE SCHEMA n")
+	r, err := core.NewBuilder().DataSource(db.dataSource()).Namespace("n").Dialect(postgresql.Dialect{}).
+		DesiredState(core.DesiredStateOfScript("CREATE EXTENSION IF NOT EXISTS citext SCHEMA ${namespace};" +
+			" CREATE DOMAIN d AS citext; CREATE TABLE t (a d, b citext[]);" +
+			" CREATE VIEW v AS SELECT 'x'::citext AS c")).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, r, core.OutcomeReconciled)
+}
+
+func TestDependencyEdges(t *testing.T) {
+	db := createDatabase(t, "ext_edges")
+	extension := model.ObjectId{Kind: model.KindExtension, Name: "extension:seg"}
+	for i, c := range []struct {
+		script string
+		from   model.ObjectId
+		to     model.ObjectId
+	}{
+		{"CREATE TYPE pair AS (a int, b int); " +
+			"CREATE FUNCTION pair_from(internal) RETURNS internal LANGUAGE internal IMMUTABLE AS 'textin'; " +
+			"CREATE TRANSFORM FOR pair LANGUAGE plpgsql (FROM SQL WITH FUNCTION pair_from(internal))",
+			model.ObjectId{Kind: model.KindTransform, Name: "pair/plpgsql"},
+			model.ObjectId{Kind: model.KindRoutine, Name: "pair_from(internal)"}},
+		{"CREATE TABLE x (s seg)", model.ObjectId{Kind: model.KindColumn, Name: "s", Parent: "x"}, extension},
+		{"CREATE TABLE x (s seg)", model.ObjectId{Kind: model.KindTable, Name: "x"}, extension},
+		{"CREATE TABLE x (s seg[])", model.ObjectId{Kind: model.KindColumn, Name: "s", Parent: "x"}, extension},
+		{"CREATE TABLE x (b boolean DEFAULT seg_lt('1', '2'))", model.ObjectId{Kind: model.KindTable, Name: "x"}, extension},
+		{"CREATE VIEW x AS SELECT '1'::seg AS s", model.ObjectId{Kind: model.KindView, Name: "x"}, extension},
+		{"CREATE FUNCTION x(seg) RETURNS int LANGUAGE sql AS 'SELECT 1'", model.ObjectId{Kind: model.KindRoutine, Name: "x(seg)"}, extension},
+		{"CREATE DOMAIN x AS seg", model.ObjectId{Kind: model.KindDomain, Name: "x"}, extension},
+		{"CREATE DOMAIN x AS text CHECK (seg_lt(VALUE::seg, '2'))", model.ObjectId{Kind: model.KindDomain, Name: "x"}, extension},
+		{"CREATE TYPE x AS (s seg)", model.ObjectId{Kind: model.KindType, Name: "x"}, extension},
+		{"CREATE TABLE y (s seg); CREATE INDEX x ON y USING gist (s)", model.ObjectId{Kind: model.KindIndex, Name: "x", Parent: "y"}, extension},
+		{"CREATE TABLE y (s seg, CONSTRAINT x CHECK (s <> '1'))", model.ObjectId{Kind: model.KindCheck, Name: "x", Parent: "y"}, extension},
+		{"CREATE TABLE y (s text); CREATE POLICY x ON y USING (s::seg <> '1')", model.ObjectId{Kind: model.KindPolicy, Name: "x", Parent: "y"}, extension},
+	} {
+		ns := fmt.Sprintf("e%d", i)
+		db.mustExecute(t, "CREATE SCHEMA "+ns+"; SET search_path = "+ns+"; CREATE EXTENSION seg; "+c.script+"; RESET search_path")
+		conn, err := db.dataSource().Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetAutoCommit(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := postgresql.Dialect{}.ReadSnapshot(context.Background(), conn, ns)
+		conn.Rollback(context.Background())
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		object, ok := snapshot.Object(c.from)
+		if !ok || !object.DependsOn.Has(c.to) {
+			t.Errorf("%s: %s (found: %t) has no edge to %s", c.script, c.from, ok, c.to)
+		}
+		db.mustExecute(t, "DROP SCHEMA "+ns+" CASCADE")
+	}
+}
+
+func TestTextSearchMappingReadsTheSameUnderEveryQueryPlan(t *testing.T) {
+	db := createDatabase(t, "ts_order")
+	db.mustExecute(t, "CREATE SCHEMA e; SET search_path = e; "+
+		"CREATE TEXT SEARCH CONFIGURATION c (PARSER = pg_catalog.default); "+
+		"ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR word WITH simple, english_stem; "+
+		"ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR asciiword WITH simple; RESET search_path")
+	ctx := context.Background()
+	read := func(settings ...string) string {
+		conn, err := db.dataSource().Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetAutoCommit(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Rollback(ctx)
+		for _, setting := range settings {
+			if _, err := conn.ExecContext(ctx, "SET LOCAL "+setting+" = off"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snapshot, err := postgresql.Dialect{}.ReadSnapshot(ctx, conn, "e")
+		if err != nil {
+			t.Fatal(err)
+		}
+		object, _ := snapshot.Object(model.ObjectId{Kind: model.KindTextSearchConfiguration, Name: "c"})
+		return fmt.Sprint(object.Definition)
+	}
+	if table, index := read("enable_indexscan", "enable_bitmapscan", "enable_nestloop"), read("enable_seqscan"); table != index {
+		t.Errorf("read %s from the table, but %s through the index", table, index)
+	}
 }

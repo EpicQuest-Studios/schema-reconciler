@@ -118,6 +118,47 @@ policy.withDestructive(Decision.APPLY);
 triggers and, on PostgreSQL, constraints, because they hold no rows of their own; only drops that lose data need approval.
 To limit it, pass a `pruneFilter`, or leave pruning off and name single objects with `retire`.
 
+Prove a plan on a copy before you apply it. `prove(plan, options)` recreates the current schema in a scratch database, inserts
+your seed rows, runs the plan there, and checks that the schema is the desired one and that the rows are still there.
+The real database is only read:
+
+```java
+var reconciler = SchemaReconciler.builder()
+        .dataSource(dataSource)
+        .scratchDataSource(scratchDatabase)     // another, empty database
+        .namespace("svc")
+        .desiredState(desired)
+        .build();
+var plan = reconciler.plan();
+reconciler.prove(plan, ProofOptions.seed("""
+        INSERT INTO customers (id, email) VALUES (1, 'a@example.com'), (2, NULL);
+        INSERT INTO orders (id, customer_id) VALUES (10, 1);
+        """));
+reconciler.apply(plan);
+```
+
+The proof fails if the plan fails on the copy, or if a row or value is lost or changed. If the plan drops or converts
+seeded values on purpose, approve that change by its code or its object; "allow everything destructive" is not enough. So a
+forgotten rename hint is found here, not in production. The error gives the object, the number of values and the code.
+
+Hooks do not run in a proof. If the plan may depend on one, for example a backfill before a new unique index, the proof
+fails until you seed the rows as they are *after* the hook and name the hook:
+
+```java
+// the hook "backfill-email" gives every customer an e-mail address
+reconciler.prove(plan, ProofOptions
+        .seed("INSERT INTO customers (id, email) VALUES (1, 'a@example.com'), (2, 'unknown-2')")
+        .withHooksInSeed("backfill-email"));
+```
+
+`scratchDataSource` must point to another database than the real one, in which the schema does not exist yet. A new PostgreSQL
+database already has an empty schema `public`; to prove that one, remove it there once with `DROP SCHEMA public;`. The
+scratch server needs the same major version, roles and extensions. A proof finds only what your seed rows contain, and says
+nothing about how long the plan takes on a large table.
+
+In a build pipeline, `proveJson(savedPlan, options)` proves a plan saved in an earlier step.
+`ProofOptions.schemaOnly()` proves the schema without rows.
+
 Bootstrap a desired-state script from an existing schema (no `desiredState` needed):
 
 ```java

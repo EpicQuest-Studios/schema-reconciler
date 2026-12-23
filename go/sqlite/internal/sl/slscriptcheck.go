@@ -37,6 +37,10 @@ var schemaPragmas = map[string]bool{
 	"MODULE_LIST": true, "PRAGMA_LIST": true, "COLLATION_LIST": true,
 }
 
+var dataKeywords = map[string]bool{
+	"INSERT": true, "REPLACE": true, "UPDATE": true, "DELETE": true, "WITH": true, "SELECT": true,
+}
+
 // CheckScript is the frozen best-effort lexical guard of the SQLite profile.
 func CheckScript(script, scratchNamespace string) ScriptCheckReport {
 	for _, st := range SplitStatements(script) {
@@ -142,8 +146,22 @@ func CheckStatement(st Statement, scratchNamespace string) ScriptCheckReport {
 // with the scratch namespace, returning one executable statement per input
 // statement. It is lexical and mirrors the TypeScript implementation.
 func AnchorScript(script, scratchNamespace string) ([]string, error) {
+	return anchorScript(script, scratchNamespace, false)
+}
+
+// AnchorProofScript is AnchorScript for a script of a proof, whose seed also
+// holds statements that change rows.
+func AnchorProofScript(script, namespace string) ([]string, error) {
+	return anchorScript(script, namespace, true)
+}
+
+func anchorScript(script, scratchNamespace string, proof bool) ([]string, error) {
 	var out []string
 	for _, st := range SplitStatements(script) {
+		if proof && len(st.Tokens) > 0 && dataKeywords[st.Tokens[0].Upper] {
+			out = append(out, st.Text)
+			continue
+		}
 		anchored, err := AnchorStatement(st, scratchNamespace)
 		if err != nil {
 			return nil, err

@@ -52,6 +52,7 @@ Every API or SPI operation that performs I/O returns a `Promise` and is awaited 
 - `ReconcileListener.NONE` is replaced by the builder's default empty listener object.
 - `externalPartitions(parentTable, match?)` accepts a prefix string, `RegExp`, partition predicate or `(parentTable, partitionName)` predicate. `pruneFilter`, `retire` and `rename` use the same object-id semantics as the other bindings.
 - `ReconcilePolicy.withDestructiveCategory(category, decision)` and `withDestructiveObject(id, decision)` narrow `destructive`; `withApprovedChange(code)` approves the one change whose `PlannedChange.approvalCode` (`string | undefined`, set by the core) is `code`, and `approvedChanges` is a `ReadonlySet<string>`; `DestructiveAction` is the union `"create" | "alter" | "drop" | "recreate"`. The builders add `ddlLockTimeout(Duration)`, `ddlLockRetries(n)` and `stagedConstraints(boolean)`. A dialect supports `ddlLockTimeout` when it defines both the optional `ddlLockTimeout` and `isLockTimeout` methods.
+- `prove(plan, options?)` and `proveJson(json, options?)` return `Promise<ProofReport>`. `ProofOptions` is an object with the optional members `seed: string` and `hooksInSeed: Iterable<string>`; without options only the schema is proven. `RowEffect` is the union `"LOST" | "CHANGED" | "ADDED"`. A dialect supports proofs when it defines `createProofNamespace`, `dropProofNamespace`, `readRows` and `dumpStatements`; `readRows` returns one `ReadonlyMap<string, string | null>` per row.
 - Hooks are async-capable objects `{ id, phase, order?, runOnce?, checksum?, run(ctx) }`. `HookContext.connection` exposes the `HookSqlExecutor` surface (`execute`/`query`). `PgHookStore.inSchema(schema)` and `PgHookStore.of(schema, table?)` implement `HookStore` for PostgreSQL.
 - `int8` catalog values may arrive as strings because that is the `pg` driver's precision-safe default; identity and sequence-option reads use exact-string semantics so rendered SQL preserves the full value.
 
@@ -69,6 +70,7 @@ The specification's abstract `ReconcileError` is represented by `SchemaReconcile
 | `StalePlanError` | `StalePlanException` |
 | `ApplyError` | `ApplyException` |
 | `VerificationError` | `VerificationException` |
+| `ProofError` | `ProofException` (`report` when the plan ran to its end) |
 
 Argument-contract violations use `IllegalArgumentError`; null/wrong-type boundary failures use `TypeError`. Driver failures are wrapped as causes in the phase-appropriate domain error rather than leaking directly. `UnsafePlanError`, `UnsupportedConstructError` and `DialectError` remain the root specification's abstract categories/reasons, not additional concrete classes.
 
@@ -86,4 +88,4 @@ The package additionally exports `sqliteScriptCheck` and `anchorSqliteScript`, t
 
 ## Conformance
 
-`@epicquest-studios/schema-reconciler-tck` exposes `dialectConformanceSuite(spec)`, the same C-01 through C-70 scenario identifiers defined by the root specification, executed under `node:test`. Fixture files, PostgreSQL script-check rule lists, fuzz templates and expected behaviour are shared with the other implementations. Skips are allowed only for undeclared kinds/capabilities and must be reported.
+`@epicquest-studios/schema-reconciler-tck` exposes `dialectConformanceSuite(spec)`, the same C-01 through C-77 scenario identifiers defined by the root specification, executed under `node:test`. Fixture files, PostgreSQL script-check rule lists, fuzz templates and expected behaviour are shared with the other implementations. Skips are allowed only for undeclared kinds/capabilities and must be reported.

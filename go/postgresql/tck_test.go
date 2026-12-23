@@ -2,10 +2,14 @@ package postgresql_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/spi"
 	"github.com/EpicQuest-Studios/schema-reconciler/go/postgresql"
 	"github.com/EpicQuest-Studios/schema-reconciler/go/tck"
@@ -26,10 +30,37 @@ func TestDialectConformance(t *testing.T) {
 		return q
 	}
 
+	fixture := func(name string) string {
+		text, err := os.ReadFile(filepath.Join("..", "..", "java", "fixtures", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(text)
+	}
+	proof := createDatabase(t, "tck_proof")
 	tck.RunConformanceSuite(t, tck.Hooks{
 		DataSource:        dataSource,
 		ScratchDataSource: scratch,
 		Dialect:           func() spi.Dialect { return d },
+		ProofDataSource:   proof.dataSource,
+		CloneFixtures: func() []tck.CloneFixture {
+			var fixtures []tck.CloneFixture
+			for _, name := range []string{"clone/postgresql.sql", "fingerprint/schema.sql"} {
+				fixtures = append(fixtures, tck.CloneFixture{Name: name, Load: func(ctx context.Context, ns string) error {
+					setup, schema := fixture("clone/postgresql-setup.sql"), fixture(name)
+					if err := errors.Join(execute(ctx, setup), proof.execute(ctx, setup)); err != nil {
+						return err
+					}
+					return execute(ctx, "SET search_path = "+quote(ns)+"; SET check_function_bodies = off;"+
+						strings.ReplaceAll(schema, "${namespace}", quote(ns)))
+				}})
+			}
+			return fixtures
+		},
+		KindsWithoutCloneFixture: func() map[model.ObjectKind]string {
+			return map[model.ObjectKind]string{
+				model.KindSecurityLabel: "needs a label provider module, which no PostgreSQL package includes"}
+		},
 
 		CreateNamespace: func(ctx context.Context) (string, error) {
 			name := nextNamespace()

@@ -39,7 +39,6 @@ public class FakeDialect implements Dialect {
 
     private static final AtomicInteger SCRATCH = new AtomicInteger();
 
-    private final FakeDb db;
     private final Set<ObjectKind> supportedKinds;
 
     public FakeDialect(FakeDb db) {
@@ -47,7 +46,6 @@ public class FakeDialect implements Dialect {
     }
 
     public FakeDialect(FakeDb db, Set<ObjectKind> supportedKinds) {
-        this.db = db;
         this.supportedKinds = supportedKinds;
     }
 
@@ -69,7 +67,7 @@ public class FakeDialect implements Dialect {
     @Override
     public void acquireLock(Connection connection, String namespace, Duration timeout)
             throws SQLException {
-        if (!db.tryLock(handle(connection), namespace, timeout)) {
+        if (!handle(connection).db().tryLock(handle(connection), namespace, timeout)) {
             throw new LockTimeoutException("namespace '" + namespace
                     + "': lock not acquired within " + timeout);
         }
@@ -77,7 +75,7 @@ public class FakeDialect implements Dialect {
 
     @Override
     public void releaseLock(Connection connection, String namespace) throws SQLException {
-        db.unlock(handle(connection), namespace);
+        handle(connection).db().unlock(handle(connection), namespace);
     }
 
     @Override

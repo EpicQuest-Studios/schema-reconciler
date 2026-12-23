@@ -72,14 +72,20 @@ func quoteID(t *testing.T, d interface {
 // prepareEnvironment creates the roles referenced by GRANT/policy
 // statements, and the extensions the script declares (relocatable ones
 // go to pg_catalog so the scratch search_path still resolves them).
-// Returns a skip reason or "".
-func prepareEnvironment(t *testing.T, raw string) string {
+// copies are further databases that get the same. Returns a skip reason or "".
+func prepareEnvironment(t *testing.T, raw string, copies ...testDB) string {
 	t.Helper()
 	ctx := context.Background()
 	d := postgresql.Dialect{}
+	databases := []func(context.Context, string) error{execute}
+	for _, db := range copies {
+		databases = append(databases, db.execute)
+	}
 	if strings.Contains(raw, "uuidv7") {
-		if err := ensureUuidv7(ctx); err != nil {
-			t.Fatalf("ensureUuidv7: %v", err)
+		for _, run := range databases {
+			if err := ensureUuidv7(ctx, run); err != nil {
+				t.Fatalf("ensureUuidv7: %v", err)
+			}
 		}
 	}
 	roles := map[string]bool{}
@@ -118,9 +124,11 @@ func prepareEnvironment(t *testing.T, raw string) string {
 		if n == 0 {
 			return "extension " + ext + " not available on this server"
 		}
-		if err := execute(ctx, "CREATE EXTENSION IF NOT EXISTS "+
-			quoteID(t, d, ext)+" SCHEMA pg_catalog"); err != nil {
-			t.Fatalf("create extension %s: %v", ext, err)
+		for _, run := range databases {
+			if err := run(ctx, "CREATE EXTENSION IF NOT EXISTS "+
+				quoteID(t, d, ext)+" SCHEMA pg_catalog"); err != nil {
+				t.Fatalf("create extension %s: %v", ext, err)
+			}
 		}
 	}
 	return ""
@@ -171,6 +179,7 @@ func TestCorpusFixture(t *testing.T) {
 		t.Fatalf("no corpus files under %s", corpusDir)
 	}
 	sort.Strings(entries)
+	proof := createDatabase(t, "corpus_copy")
 
 	for _, path := range entries {
 		file := filepath.Base(path)
@@ -237,7 +246,7 @@ func TestCorpusFixture(t *testing.T) {
 			}
 		})
 
-		t.Run(file+" dump round-trips", func(t *testing.T) {
+		t.Run(file+" dump round-trips and copies the schema", func(t *testing.T) {
 			namespace := "corpus_" + nextNamespace()
 			if err := execute(ctx, "CREATE SCHEMA "+
 				quoteID(t, d, namespace)); err != nil {
@@ -246,7 +255,7 @@ func TestCorpusFixture(t *testing.T) {
 			defer execute(ctx, "DROP SCHEMA "+quoteID(t, d, namespace)+
 				" CASCADE")
 
-			if missing := prepareEnvironment(t, rawStr); missing != "" {
+			if missing := prepareEnvironment(t, rawStr, proof); missing != "" {
 				t.Skip(missing)
 			}
 			script := migratedCorpus(t, file)
@@ -282,6 +291,19 @@ func TestCorpusFixture(t *testing.T) {
 				t.Fatal(err)
 			} else if again != dump {
 				t.Error("second dump is not byte-identical")
+			}
+			prover, err := core.NewBuilder().DataSource(dataSource()).ScratchDataSource(proof.dataSource()).
+				Namespace(namespace).Dialect(d).Policy(core.ReportOnlyPolicy()).
+				DesiredState(core.DesiredStateOfScript("")).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := prover.Plan(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := prover.Prove(ctx, plan, core.ProofOfSchema()); err != nil {
+				t.Errorf("copy (5.9): %v", err)
 			}
 		})
 	}

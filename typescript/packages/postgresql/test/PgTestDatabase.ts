@@ -117,6 +117,15 @@ export class PgTestDataSource implements SqlDataSource {
     }
 }
 
+/** Another database on the same server. */
+export function database(name: string): PgTestDataSource {
+    const env = process.env.RECONCILER_TEST_URL;
+    const url = new URL(env === undefined || env === "" ? LOCAL_URL
+            : env.startsWith("postgres") ? env : "postgresql://" + env);
+    url.pathname = "/" + name;
+    return new PgTestDataSource(url.href);
+}
+
 /** True when the configured test database answers. */
 export async function available(): Promise<boolean> {
     try {

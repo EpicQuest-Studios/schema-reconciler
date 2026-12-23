@@ -34,6 +34,8 @@ var (
 	ErrApply = &ApplyError{}
 	// ErrVerification matches *VerificationError.
 	ErrVerification = &VerificationError{}
+	// ErrProof matches *ProofError.
+	ErrProof = &ProofError{}
 )
 
 // SchemaReconcilerError is the base of all errors raised by the reconciler
@@ -132,6 +134,9 @@ func matchesSchemaError(self, target error) bool {
 		return ok
 	case *VerificationError:
 		_, ok := self.(*VerificationError)
+		return ok
+	case *ProofError:
+		_, ok := self.(*ProofError)
 		return ok
 	}
 	return false
@@ -327,6 +332,29 @@ func (e *VerificationError) WithCause(cause error) *VerificationError {
 	return e
 }
 func (e *VerificationError) WithTimings(t RunTimings) *VerificationError {
+	e.timings = t
+	return e
+}
+
+// ProofError is raised when a plan was not proven (spec 5.9, 7). The target is
+// unchanged.
+type ProofError struct {
+	SchemaReconcilerError
+	// Report is set when the plan ran to its end on the copy; nil otherwise.
+	Report *ProofReport
+}
+
+// NewProofError builds the error; report may be nil.
+func NewProofError(message string, report *ProofReport) *ProofError {
+	return &ProofError{SchemaReconcilerError{message: message}, report}
+}
+
+func (e *ProofError) Is(target error) bool { return matchesSchemaError(e, target) }
+func (e *ProofError) WithCause(cause error) *ProofError {
+	e.cause = cause
+	return e
+}
+func (e *ProofError) WithTimings(t RunTimings) *ProofError {
 	e.timings = t
 	return e
 }

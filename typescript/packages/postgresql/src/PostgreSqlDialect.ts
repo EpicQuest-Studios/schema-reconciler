@@ -9,6 +9,7 @@ import { DialectCapabilities } from "@epicquest-studios/schema-reconciler-core";
 import type { Duration, SqlConnection } from "@epicquest-studios/schema-reconciler-core";
 import * as PgCatalog from "./internal/PgCatalog.ts";
 import * as PgIdentifiers from "./internal/PgIdentifiers.ts";
+import * as PgProof from "./internal/PgProof.ts";
 import * as PgRender from "./internal/PgRender.ts";
 import * as PgScriptCheck from "./internal/PgScriptCheck.ts";
 import * as PgSql from "./internal/PgSql.ts";
@@ -272,11 +273,29 @@ export class PostgreSqlDialect implements Dialect {
 
     // ---- A.4 script execution -----------------------------------------------
 
+    createProofNamespace(connection: SqlConnection, namespace: string,
+            target: SqlConnection): Promise<void> {
+        return PgProof.create(connection, namespace, target);
+    }
+
+    dropProofNamespace(connection: SqlConnection, namespace: string): Promise<void> {
+        return PgProof.drop(connection, namespace);
+    }
+
+    readRows(connection: SqlConnection, namespace: string,
+            table: ObjectId): Promise<ReadonlyMap<string, string | null>[]> {
+        return PgProof.readRows(connection, namespace, table);
+    }
+
     async executeScript(connection: SqlConnection, script: string,
             scratchNamespace: string): Promise<void> {
-        PgScriptCheck.check(script, scratchNamespace);
+        const proof = !PgIdentifiers.isScratchName(scratchNamespace);
+        PgScriptCheck.check(script, scratchNamespace, proof);
         await connection.execute(script);
-        await this.anchorScriptExtensions(connection, script, scratchNamespace);
+        if (!proof) {
+            // a proof commits, so it must not move an extension that was there before
+            await this.anchorScriptExtensions(connection, script, scratchNamespace);
+        }
     }
 
     /**

@@ -24,11 +24,10 @@ var fakeRelationNamespaceOthers = map[string]struct{}{
 }
 
 type fakeDialect struct {
-	db             *fakeDb
 	supportedKinds map[model.ObjectKind]struct{}
 }
 
-func newFakeDialect(db *fakeDb, supportedKinds ...model.ObjectKind) *fakeDialect {
+func newFakeDialect(_ *fakeDb, supportedKinds ...model.ObjectKind) *fakeDialect {
 	kinds := supportedKinds
 	if len(kinds) == 0 {
 		kinds = model.AllObjectKinds()
@@ -37,7 +36,7 @@ func newFakeDialect(db *fakeDb, supportedKinds ...model.ObjectKind) *fakeDialect
 	for _, k := range kinds {
 		set[k] = struct{}{}
 	}
-	return &fakeDialect{db: db, supportedKinds: set}
+	return &fakeDialect{supportedKinds: set}
 }
 
 func (d *fakeDialect) ID() string { return "fake" }
@@ -56,7 +55,7 @@ func (d *fakeDialect) Capabilities() spi.DialectCapabilities {
 
 func (d *fakeDialect) AcquireLock(ctx context.Context, conn spi.Conn,
 	namespace string, timeout time.Duration) error {
-	if !d.db.tryLock(fakeHandle(conn), namespace, timeout) {
+	if !fakeHandle(conn).db.tryLock(fakeHandle(conn), namespace, timeout) {
 		return NewLockTimeoutErrorf("namespace '%s': lock not acquired within %s",
 			namespace, timeout)
 	}
@@ -64,7 +63,7 @@ func (d *fakeDialect) AcquireLock(ctx context.Context, conn spi.Conn,
 }
 
 func (d *fakeDialect) ReleaseLock(ctx context.Context, conn spi.Conn, namespace string) error {
-	d.db.unlock(fakeHandle(conn), namespace)
+	fakeHandle(conn).db.unlock(fakeHandle(conn), namespace)
 	return nil
 }
 
@@ -77,18 +76,20 @@ func (d *fakeDialect) BindSessionNamespace(ctx context.Context, conn spi.Conn,
 
 func (d *fakeDialect) CreateScratchNamespace(ctx context.Context, conn spi.Conn,
 	targetNamespace string) (string, error) {
-	scratch := d.db.nextScratch()
-	d.db.mu.Lock()
-	d.db.stateOf(fakeHandle(conn), scratch)
-	d.db.mu.Unlock()
+	db := fakeHandle(conn).db
+	scratch := db.nextScratch()
+	db.mu.Lock()
+	db.stateOf(fakeHandle(conn), scratch)
+	db.mu.Unlock()
 	return scratch, nil
 }
 
 func (d *fakeDialect) DropScratchNamespace(ctx context.Context, conn spi.Conn,
 	scratchNamespace string) error {
-	d.db.mu.Lock()
-	clear(d.db.stateOf(fakeHandle(conn), scratchNamespace))
-	d.db.mu.Unlock()
+	db := fakeHandle(conn).db
+	db.mu.Lock()
+	clear(db.stateOf(fakeHandle(conn), scratchNamespace))
+	db.mu.Unlock()
 	return nil
 }
 
@@ -107,9 +108,10 @@ func (d *fakeDialect) ExecuteScript(ctx context.Context, conn spi.Conn,
 
 func (d *fakeDialect) ReadSnapshot(ctx context.Context, conn spi.Conn,
 	namespace string) (model.SchemaSnapshot, error) {
-	d.db.mu.Lock()
-	objects := copyObjects(d.db.stateOf(fakeHandle(conn), namespace))
-	d.db.mu.Unlock()
+	db := fakeHandle(conn).db
+	db.mu.Lock()
+	objects := copyObjects(db.stateOf(fakeHandle(conn), namespace))
+	db.mu.Unlock()
 	return model.NewSchemaSnapshot(objects), nil
 }
 

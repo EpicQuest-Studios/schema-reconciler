@@ -1,5 +1,6 @@
 package studio.epicquest.schema.reconciler.tck;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -11,27 +12,37 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
+import java.util.OptionalInt;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import studio.epicquest.schema.reconciler.ConfigurationException;
 import studio.epicquest.schema.reconciler.Decision;
 import studio.epicquest.schema.reconciler.DesiredState;
 import studio.epicquest.schema.reconciler.DesiredStateException;
+import studio.epicquest.schema.reconciler.HookPhase;
 import studio.epicquest.schema.reconciler.LockTimeoutException;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.PolicyViolationException;
+import studio.epicquest.schema.reconciler.ProofException;
+import studio.epicquest.schema.reconciler.ProofOptions;
+import studio.epicquest.schema.reconciler.ProofReport;
 import studio.epicquest.schema.reconciler.ReconcileOutcome;
 import studio.epicquest.schema.reconciler.ReconcilePolicy;
 import studio.epicquest.schema.reconciler.ReconcileReport;
+import studio.epicquest.schema.reconciler.SchemaHook;
 import studio.epicquest.schema.reconciler.SchemaReconciler;
 import studio.epicquest.schema.reconciler.StalePlanException;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
@@ -45,7 +56,7 @@ import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-70. A dialect
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-77. A dialect
  * is run by subclassing this class and providing a disposable database plus
  * per-test namespaces via the hooks below. Skips are permitted only for kinds
  * absent from {@code supportedKinds()} or undeclared capabilities, and every
@@ -72,6 +83,40 @@ public abstract class DialectConformanceTest {
     /** A second DataSource on the same engine, for {@code scratchDataSource} (C-26). */
     protected DataSource scratchDataSource() {
         return dataSource();
+    }
+
+    /**
+     * A separate, empty database of the same engine, for {@code prove()} (C-71
+     * to C-77). Every namespace name must be free in it. Required when the
+     * dialect supports {@code prove()}.
+     */
+    protected DataSource proofDataSource() {
+        return null;
+    }
+
+    /** Schemas that together hold every supported kind (C-71). Required like {@link #proofDataSource}. */
+    protected List<CloneFixture> cloneFixtures() {
+        return List.of();
+    }
+
+    /** The supported kinds that no fixture can hold, each with the reason (C-71). */
+    protected Map<ObjectKind, String> kindsWithoutCloneFixture() {
+        return Map.of();
+    }
+
+    /**
+     * A schema that must be copied without a difference (C-71).
+     *
+     * @param load creates the schema in the namespace, and outside of it, on
+     *        both databases, what it needs
+     */
+    public record CloneFixture(String name, Loader load) {
+
+        /** Loads a fixture into a namespace. */
+        @FunctionalInterface
+        public interface Loader {
+            void into(String namespace) throws Exception;
+        }
     }
 
     /** Asserts that no scratch namespace survives on the target database (C-15, C-22). */
@@ -2167,6 +2212,189 @@ public abstract class DialectConformanceTest {
                 () -> reconciler("CREATE TABLE a70 (id bigint)", approved).reconcile());
         assertTrue(present(column("a70", "kept70")), "the other column must stay");
         assertEquals(1, count("a70"), "the row must survive");
+    }
+
+    /** Skips a dialect without {@code prove()}; for the others the hooks are not optional. */
+    private void assumeProof() {
+        assumeTrue(dialect().supportsProof(), "skipped: the dialect does not support prove()");
+        assertTrue(proofDataSource() != null && !cloneFixtures().isEmpty(),
+                "a dialect that supports prove() needs proofDataSource and cloneFixtures");
+    }
+
+    private SchemaReconciler.Builder prover(String script, ReconcilePolicy policy) {
+        return SchemaReconciler.builder().dataSource(dataSource()).namespace(namespace)
+                .dialect(dialect()).scratchDataSource(proofDataSource()).policy(policy)
+                .desiredState(DesiredState.ofScript(script));
+    }
+
+    private static ProofReport prove(SchemaReconciler reconciler, String seed) {
+        return reconciler.prove(reconciler.plan(), ProofOptions.seed(seed));
+    }
+
+    private static void matches(Throwable e, String pattern) {
+        assertTrue(java.util.regex.Pattern.compile(pattern, java.util.regex.Pattern.DOTALL)
+                .matcher(e.getMessage()).find(), pattern + " in: " + e.getMessage());
+    }
+
+    @Test
+    @DisplayName("C-71 every schema can be copied without a difference")
+    void c71EverySchemaIsCopied() throws Exception {
+        assumeProof();
+        final var missing = EnumSet.copyOf(dialect().capabilities().supportedKinds());
+        for (final var fixture : cloneFixtures()) {
+            fixture.load().into(namespace);
+            snapshot().objects().keySet().forEach(id -> missing.remove(id.kind()));
+            final var reconciler = prover("", ReconcilePolicy.reportOnly()).build();
+            final var plan = reconciler.plan();
+            assertDoesNotThrow(() -> reconciler.prove(plan), fixture.name());
+            dropNamespace(namespace);
+            namespace = createNamespace();
+        }
+        for (final var kind : kindsWithoutCloneFixture().keySet()) {
+            assertTrue(missing.remove(kind), kind + " does not need an exception");
+        }
+        assertTrue(missing.isEmpty(), "no fixture holds these supported kinds: " + missing);
+    }
+
+    @Test
+    @DisplayName("C-72 a good plan is proven, and only the copy changes")
+    void c72GoodPlanIsProven() throws Exception {
+        assumeProof();
+        reconciler("CREATE TABLE a72 (id bigint NOT NULL, name text)").reconcile();
+        final var before = snapshot().fingerprint();
+        final var proven = prover("""
+                CREATE TABLE a72 (id bigint NOT NULL, name text, extra bigint);
+                CREATE VIEW v72 AS SELECT id FROM a72
+                """, ReconcilePolicy.defaults()).build();
+        final var plan = proven.plan();
+        // the second proof finds the namespace free again
+        for (final var seed : List.of("INSERT INTO a72 VALUES (1, 'x'), (2, NULL)",
+                "INSERT INTO ${namespace}.a72 VALUES (1, 'x')")) {
+            final var report = proven.prove(plan, ProofOptions.seed(seed));
+            final var rows = seed.contains("NULL") ? 2 : 1;
+            assertTrue(report.seeded());
+            assertEquals(List.of(new ProofReport.ProvenTable(table("a72"), rows,
+                    OptionalInt.of(rows))), report.tables());
+            assertEquals(List.of(), report.losses());
+            assertEquals(before, snapshot().fingerprint());
+            assertEquals(0, count("a72"), "the seed belongs to the copy only");
+        }
+        assertFalse(proven.proveJson(plan.toJson(), ProofOptions.schemaOnly()).seeded());
+        assertEquals(ReconcileOutcome.RECONCILED, proven.apply(plan).outcome());
+    }
+
+    @Test
+    @DisplayName("C-73 a forgotten rename hint fails the proof")
+    void c73ForgottenRenameHint() throws Exception {
+        assumeProof();
+        assumeKind(ObjectKind.COLUMN);
+        reconciler("CREATE TABLE a73 (id bigint, name text)").reconcile();
+        final var script = "CREATE TABLE a73 (id bigint, title text)";
+        final var seed = "INSERT INTO a73 VALUES (1, 'x'), (2, 'y'), (3, NULL)";
+        final var anything = ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY);
+        final var failed = assertThrows(ProofException.class,
+                () -> prove(prover(script, anything).build(), seed));
+        final var losses = failed.report().orElseThrow().losses();
+        assertEquals(1, losses.size());
+        final var loss = losses.getFirst();
+        assertEquals(column("a73", "name"), loss.object());
+        assertEquals(2, loss.count());
+        assertTrue(loss.planned());
+        assertFalse(loss.approved());
+        final var code = loss.approvalCode().orElseThrow();
+        assertTrue(failed.getMessage().contains(code), failed.getMessage());
+        assertTrue(prove(prover(script, anything.withApprovedChange(code)).build(), seed)
+                .losses().getFirst().approved());
+        assertEquals(List.of(), prove(prover("-- @reconciler rename COLUMN a73.name -> title\n" + script,
+                anything).build(), seed).losses());
+    }
+
+    @Test
+    @DisplayName("C-74 rows that do not fit the plan fail the proof")
+    void c74RowsThatDoNotFit() throws Exception {
+        assumeProof();
+        assumeKind(ObjectKind.INDEX);
+        reconciler("CREATE TABLE a74 (id bigint)").reconcile();
+        final var reconciler = prover("CREATE TABLE a74 (id bigint); CREATE UNIQUE INDEX u74 ON a74 (id)",
+                ReconcilePolicy.defaults()).build();
+        matches(assertThrows(ProofException.class,
+                () -> prove(reconciler, "INSERT INTO a74 VALUES (1), (1)")),
+                "failed on the copy at CREATE INDEX a74\\.u74: ");
+        prove(reconciler, "INSERT INTO a74 VALUES (1), (2)");
+        assertFalse(present(index("a74", "u74")), "the target must not change");
+    }
+
+    @Test
+    @DisplayName("C-75 a plan or seed that is not what it should be is refused")
+    void c75WrongPlanOrSeed() throws Exception {
+        assumeProof();
+        reconciler("CREATE TABLE a75 (id bigint)").reconcile();
+        final var reconciler = prover("CREATE TABLE a75 (id bigint); CREATE TABLE b75 (id bigint)",
+                ReconcilePolicy.defaults()).build();
+        final var plan = reconciler.plan();
+        final var edited = new ReconcilePlan(plan.targetNamespace(), plan.dialectId(),
+                plan.actualFingerprint(), plan.desiredFingerprint(), plan.differences(), List.of());
+        assertThrows(StalePlanException.class, () -> reconciler.prove(edited));
+        Map.of("CREATE TABLE c75 (id bigint)", "seed script changed the schema: .*TABLE c75",
+                "INSERT INTO nowhere VALUES (1)", "seed script failed",
+                "DELETE FROM a75", "inserted no rows").forEach((seed, message) ->
+                matches(assertThrows(ProofException.class,
+                        () -> reconciler.prove(plan, ProofOptions.seed(seed))), message));
+        reconciler.prove(plan);
+        execute("CREATE TABLE " + qualified("late75") + " (id bigint)");
+        assertThrows(StalePlanException.class, () -> reconciler.prove(plan));
+    }
+
+    @Test
+    @DisplayName("C-76 a hook that the plan may depend on fails the proof")
+    void c76HooksDoNotRun() throws Exception {
+        assumeProof();
+        assumeKind(ObjectKind.INDEX);
+        reconciler("CREATE TABLE a76 (id bigint)").reconcile();
+        final var ran = new AtomicInteger();
+        final var hook = SchemaHook.of("fill", HookPhase.PRE_APPLY, context -> ran.incrementAndGet());
+        final var unique = prover("CREATE TABLE a76 (id bigint); CREATE UNIQUE INDEX u76 ON a76 (id)",
+                ReconcilePolicy.defaults()).hook(hook).build();
+        final var plan = unique.plan();
+        final var failed = assertThrows(ProofException.class, () -> unique.prove(plan));
+        matches(failed, "'fill'");
+        matches(failed, "INDEX a76\\.u76");
+        assertEquals(List.of("fill"), unique.prove(plan,
+                ProofOptions.schemaOnly().withHooksInSeed("fill")).hooksNotRun());
+        assertThrows(ConfigurationException.class, () -> unique.prove(plan,
+                ProofOptions.schemaOnly().withHooksInSeed("fil")));
+        final var harmless = prover("CREATE TABLE a76 (id bigint); CREATE VIEW v76 AS SELECT id FROM a76",
+                ReconcilePolicy.defaults()).hook(hook).build();
+        assertEquals(List.of("fill"), harmless.prove(harmless.plan()).hooksNotRun());
+        assertEquals(0, ran.get(), "no hook may run in a proof");
+    }
+
+    @Test
+    @DisplayName("C-77 a scratch database that is not free is refused and left alone")
+    void c77OccupiedScratchDatabase() throws Exception {
+        assumeProof();
+        final var script = "CREATE TABLE a77 (id bigint)";
+        reconciler(script).reconcile();
+        final var before = snapshot().fingerprint();
+        final var free = prover(script, ReconcilePolicy.defaults()).build();
+        final var plan = free.plan();
+        final var same = prover(script, ReconcilePolicy.defaults()).scratchDataSource(dataSource()).build();
+        matches(assertThrows(ConfigurationException.class, () -> same.prove(plan)), "same database");
+        assertEquals(before, snapshot().fingerprint());
+        try (Connection other = proofDataSource().getConnection();
+                Connection own = dataSource().getConnection(); var s = other.createStatement()) {
+            other.setAutoCommit(false);
+            dialect().createProofNamespace(other, namespace, own);
+            s.execute("CREATE TABLE " + qualified("mine77") + " (id bigint)");
+            other.commit();
+            matches(assertThrows(ConfigurationException.class, () -> free.prove(plan)),
+                    "already .*1 object \\(.*mine77");
+            s.executeQuery("SELECT * FROM " + qualified("mine77")).close();
+            dialect().dropProofNamespace(other, namespace);
+            other.commit();
+            other.setAutoCommit(true);
+        }
+        free.prove(plan);
     }
 
     private static PlannedChange edited(PlannedChange c, ChangeSafety safety,

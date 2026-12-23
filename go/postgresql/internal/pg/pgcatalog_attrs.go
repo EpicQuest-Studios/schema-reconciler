@@ -2,14 +2,14 @@ package pg
 
 // Attribute keys used by the renderer (PgCatalog.ts).
 const (
-	AttrCreateSQL  = "createSql"
+	AttrCreateSQL = "createSql"
 	// AttrPartitionedIndex is true on a relkind I partitioned index.
 	AttrPartitionedIndex = "partitionedIndex"
-	AttrDropSQL    = "dropSql"
-	AttrPostSQL    = "postSql"
-	AttrOwnedSQL   = "ownedSql"
-	AttrOptionsSQL = "optionsSql"
-	AttrColumnSQL  = "columnSql"
+	AttrDropSQL          = "dropSql"
+	AttrPostSQL          = "postSql"
+	AttrOwnedSQL         = "ownedSql"
+	AttrOptionsSQL       = "optionsSql"
+	AttrColumnSQL        = "columnSql"
 	// AttrStorageSQL is the SET STORAGE of a column whose storage is not its
 	// type's default.
 	AttrStorageSQL = "storageSql"

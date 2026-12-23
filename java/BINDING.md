@@ -48,7 +48,7 @@ The core module declares `uses studio.epicquest.schema.reconciler.spi.Dialect`. 
 
 Public methods do not return `null`. Null arguments are rejected with `NullPointerException`; other argument-contract violations use `IllegalArgumentException`. Public signatures expose only Java SE types and types defined by this project.
 
-`SchemaReconciler` is a `final` class constructed by `SchemaReconciler.builder()`. Its operation names are the Java spellings of the specification: `plan()`, `planTimed()`, `reconcile()`, `apply(ReconcilePlan)`, `applyJson(String)` and `dump()`. `MultiNamespaceReconciler.builder()` is the multi-namespace entry point. `DesiredState` is a record with factories `ofScript(String)`, `ofResource(ClassLoader, String)` and `ofPath(Path)`; resource and file content is read once as UTF-8.
+`SchemaReconciler` is a `final` class constructed by `SchemaReconciler.builder()`. Its operation names are the Java spellings of the specification: `plan()`, `planTimed()`, `reconcile()`, `apply(ReconcilePlan)`, `applyJson(String)`, `prove(ReconcilePlan, ProofOptions)`, `proveJson(String, ProofOptions)` and `dump()`. `MultiNamespaceReconciler.builder()` is the multi-namespace entry point. `DesiredState` is a record with factories `ofScript(String)`, `ofResource(ClassLoader, String)` and `ofPath(Path)`; resource and file content is read once as UTF-8.
 
 The exact Java signatures and member-level contracts are carried by the source and generated Javadoc. The Javadoc is part of this binding specification by reference.
 
@@ -92,15 +92,22 @@ public final class SchemaReconciler {
     /** Deserialises a JSON plan produced by ReconcilePlan.toJson() and applies it if it is the plan this reconciler computes (4.4, 5.7). */
     public ReconcileReport applyJson(String serializedPlan) { ... }
 
+    /** Runs a plan on a copy of the target in the scratch database and checks schema and seeded rows (5.9). */
+    public ProofReport prove(ReconcilePlan plan, ProofOptions options) { ... }
+    public ProofReport prove(ReconcilePlan plan) { ... }              // schema only
+
+    /** Like prove(), for a JSON plan. */
+    public ProofReport proveJson(String serializedPlan, ProofOptions options) { ... }
+
     /** Reads the target namespace under the lock and returns an equivalent desired-state script. */
     public String dump() { ... }
 
     public static final class Builder {
         public Builder dataSource(DataSource dataSource) { ... }          // required
         public Builder namespace(String targetNamespace) { ... }          // required
-        public Builder desiredState(DesiredState desiredState) { ... }    // required for plan/reconcile/apply/applyJson; optional for dump()
+        public Builder desiredState(DesiredState desiredState) { ... }    // optional for dump() only
         public Builder dialect(Dialect dialect) { ... }                   // optional, see 3.4
-        public Builder scratchDataSource(DataSource dataSource) { ... }   // optional, see 6.3
+        public Builder scratchDataSource(DataSource dataSource) { ... }   // optional, see 6.3; required for prove (5.9)
         public Builder policy(ReconcilePolicy policy) { ... }             // default ReconcilePolicy.defaults()
         public Builder lockTimeout(Duration timeout) { ... }              // default 60 s
         public Builder statementTimeout(Duration timeout) { ... }         // optional, unbounded by default
@@ -187,6 +194,26 @@ public record RunTimings(
         Duration plan,          // diff, render and plan assembly
         Duration apply,         // the window in which applied DDL holds its locks
         Duration verify) { }    // post-apply snapshot re-read and comparison
+
+public record ProofOptions(Optional<String> seed, Set<String> hooksInSeed) {
+    public static ProofOptions schemaOnly() { ... }
+    public static ProofOptions seed(String script) { ... }
+    public ProofOptions withHooksInSeed(String... ids) { ... }
+}
+
+public record ProofReport(
+        ReconcileReport result,
+        boolean seeded,
+        List<ProvenTable> tables,
+        List<RowLoss> losses,
+        List<String> hooksNotRun,
+        Duration elapsed) {
+
+    public enum RowEffect { LOST, CHANGED, ADDED }
+    public record ProvenTable(ObjectId table, int rowsBefore, OptionalInt rowsAfter) { }
+    public record RowLoss(ObjectId object, RowEffect effect, int count, boolean planned,
+                          boolean approved, Optional<String> approvalCode) { }
+}
 ```
 
 ### Run listener
@@ -535,6 +562,18 @@ public interface Dialect {
      * Empty means the name is unique only within its ObjectId.
      */
     default Set<String> nameScopes(ObjectId id) { return Set.of(); }
+
+    /** Whether the three operations below and dumpStatements are implemented (5.9). */
+    default boolean supportsProof() { return false; }
+
+    default void createProofNamespace(Connection connection, String namespace, Connection target)
+            throws SQLException { throw new UnsupportedOperationException("createProofNamespace"); }
+
+    default void dropProofNamespace(Connection connection, String namespace)
+            throws SQLException { throw new UnsupportedOperationException("dropProofNamespace"); }
+
+    default List<Map<String, String>> readRows(Connection connection, String namespace, ObjectId table)
+            throws SQLException { throw new UnsupportedOperationException("readRows"); }
 }
 
 public record DialectCapabilities(
@@ -559,6 +598,7 @@ The specification's abstract `ReconcileError` is represented by the unchecked ba
 | `StalePlanError` | `StalePlanException` |
 | `ApplyError` | `ApplyException` (carries applied changes and the failed change when known) |
 | `VerificationError` | `VerificationException` (carries remaining differences) |
+| `ProofError` | `ProofException` (carries the `ProofReport` if the plan ran to its end) |
 
 `UnsafePlanError`, `UnsupportedConstructError` and `DialectError` are the specification's abstract categories/reasons, not additional Java classes: unsafe-plan failures surface as `PolicyViolationException` or `StalePlanException`; unsupported constructs are differences and policy failures as specified; JDBC/driver failures are wrapped causes rather than leaking as `SQLException`.
 
@@ -570,7 +610,7 @@ The PostgreSQL implementation is `studio.epicquest.schema.reconciler.postgresql.
 
 ## Conformance suite
 
-`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-70 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
+`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-77 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
 
 ## Compatibility
 

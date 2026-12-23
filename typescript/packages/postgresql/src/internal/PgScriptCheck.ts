@@ -181,7 +181,11 @@ const COMMENT_DATABASE_WIDE = new Set([
         "PUBLICATION", "SUBSCRIPTION", "EVENT", "LANGUAGE", "ACCESS",
         "LARGE", "PROCEDURAL", "EXTENSION"]);
 
-export function check(script: string, scratchNamespace?: string): void {
+/**
+ * With {@code proof} the script runs in a namespace under its real name, where
+ * a literal that happens to be this name is ordinary text.
+ */
+export function check(script: string, scratchNamespace?: string, proof = false): void {
     for (const statement of PgSql.statements(script)) {
         const t = statement.tokens;
         const first = t[0]!;
@@ -240,7 +244,9 @@ export function check(script: string, scratchNamespace?: string): void {
                 checkSequenceCalls(statement, collapseEscapes(statement.text),
                         scratchNamespace);
             }
-            checkScratchLiteral(statement, scratchNamespace);
+            if (!proof) {
+                checkScratchLiteral(statement, scratchNamespace);
+            }
         }
         if (SESSION_STATE.has(first)) {
             throw rejected(statement,
@@ -466,7 +472,7 @@ function checkDdl(statement: PgSql.StatementTokens, first: string,
                 "CLUSTER membership is catalog state the snapshot does not model");
     }
     if (first === "ALTER" && object === "TEXT") {
-        checkFtsAlter(statement, scratchNamespace);
+        checkFtsAlter(statement);
     }
     if (first === "ALTER" && object === "OPERATOR") {
         checkOperatorAlter(statement);
@@ -1128,11 +1134,10 @@ function kindIndex(t: readonly string[]): number {
  * (`(opt = value, …)`, the `dictinitoption` field). Every
  * other form — `RENAME`, `OWNER TO`, `SET SCHEMA` and
  * every parser/template body — touches state the snapshot does not
- * model and rejects. Dictionary references inside `WITH` and
- * `REPLACE` name lists still pass the qualifier check.
+ * model and rejects. The dictionaries of a mapping are references, so
+ * they may be in any schema (3.2 rule 1).
  */
-function checkFtsAlter(statement: PgSql.StatementTokens,
-                       scratchNamespace: string | undefined): void {
+function checkFtsAlter(statement: PgSql.StatementTokens): void {
     const t = statement.tokens;
     const name = nameIndex(t);
     const kind = name > 3 ? t[name - 1]! : "";
@@ -1145,19 +1150,6 @@ function checkFtsAlter(statement: PgSql.StatementTokens,
             if (rest + 1 < t.length && (t[rest] === "ADD"
                     || t[rest] === "ALTER" || t[rest] === "DROP")
                     && t[rest + 1] === "MAPPING") {
-                let depth = 0;
-                for (let i = rest + 2; i < t.length; i++) {
-                    const w = t[i]!;
-                    if (w === "(") {
-                        depth++;
-                    } else if (w === ")") {
-                        depth--;
-                    } else if (depth === 0 && scratchNamespace !== undefined
-                            && (w === "WITH" || w === "REPLACE")) {
-                        checkQualifierAt(statement, i + 1, scratchNamespace);
-                        checkNameList(statement, i + 1, scratchNamespace);
-                    }
-                }
                 return;
             }
             throw rejected(statement, "ALTER TEXT SEARCH " + kind

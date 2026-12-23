@@ -605,7 +605,7 @@ func missingPrivileges(id model.ObjectId, want model.SchemaObject, qns string) (
 	_, column := want.Attributes[AttrGrantColumn]
 	_, scoped := want.Attributes[AttrGrantPrefix]
 	plain := !column && !scoped
-	changes, err := privilegesChanges(id, want, builtInGrants(want, target), qns, reason, nil)
+	changes, err := privilegesChanges(id, want, builtInGrants(want.Attributes, target), qns, reason, nil)
 	if err != nil || len(changes) > 0 {
 		return changes, err
 	}
@@ -1232,22 +1232,6 @@ func columnGrantsBeside(id model.ObjectId, snapshot model.SchemaSnapshot,
 	return out
 }
 
-// builtInGrants are the grants an object has before any GRANT or REVOKE (A.5).
-func builtInGrants(object model.SchemaObject, target string) []string {
-	_, column := object.Attributes[AttrGrantColumn]
-	_, scoped := object.Attributes[AttrGrantPrefix]
-	if column || scoped {
-		return nil
-	}
-	switch kind, _, _ := strings.Cut(target, " "); kind {
-	case "FUNCTION", "PROCEDURE", "ROUTINE":
-		return []string{"PUBLIC:EXECUTE"}
-	case "TYPE", "DOMAIN":
-		return []string{"PUBLIC:USAGE"}
-	}
-	return nil
-}
-
 // aclTokens is the `grantee:PRIVILEGE[*]` token list of a
 // `privileges=` canonical.
 func aclTokens(canonical string) []string {
@@ -1817,7 +1801,7 @@ func unexpected(id model.ObjectId, have model.SchemaObject,
 		if err != nil {
 			return nil, err
 		}
-		stmts, err := privilegeStatements(have, builtInGrants(have, target),
+		stmts, err := privilegeStatements(have, builtInGrants(have.Attributes, target),
 			aclTokens(string(have.Definition)), qns, columnGrantsBeside(id, actual, options))
 		if err != nil || len(stmts) == 0 {
 			return nil, err

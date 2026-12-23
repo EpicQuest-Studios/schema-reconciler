@@ -165,6 +165,42 @@ JOIN pg_namespace cn ON cn.oid = cc.relnamespace AND cn.nspname = ?
 WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
   AND d.deptype IN ('a', 'P', 'n')
 
+-- name: dep_extension
+-- what uses an extension of this namespace: the extension itself (another
+-- extension requires it), one of its members, or the array, multirange or row
+-- type that comes with a member. The user is reported as the object it belongs
+-- to: a default as its column, a view's rule as the view, a check as its domain
+WITH used AS (
+    SELECT e.extname, 'pg_extension'::regclass::oid AS classid, e.oid AS objid
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace AND n.nspname = ?
+), member AS (
+    SELECT u.extname, m.classid, m.objid
+    FROM used u JOIN pg_depend m ON m.refclassid = u.classid AND m.refobjid = u.objid
+        AND m.deptype = 'e'
+), companion AS (
+    SELECT m.extname, d.classid, d.objid
+    FROM member m JOIN pg_depend d ON d.refclassid = m.classid AND d.refobjid = m.objid
+        AND d.deptype = 'i' AND d.classid = 'pg_type'::regclass
+)
+SELECT DISTINCT u.extname,
+       CASE WHEN ad.oid IS NOT NULL OR r.rulename = '_RETURN' THEN 'pg_class'
+            WHEN co.contypid <> 0 OR c.relkind = 'c' THEN 'pg_type'
+            ELSE d.classid::regclass::text END AS cls,
+       CASE WHEN ad.oid IS NOT NULL THEN ad.adrelid
+            WHEN r.rulename = '_RETURN' THEN r.ev_class
+            WHEN co.contypid <> 0 THEN co.contypid
+            WHEN c.relkind = 'c' THEN c.reltype
+            ELSE d.objid END AS objid,
+       a.attname AS col
+FROM (SELECT * FROM used UNION SELECT * FROM member UNION SELECT * FROM companion) u
+JOIN pg_depend d ON d.refclassid = u.classid AND d.refobjid = u.objid AND d.deptype <> 'e'
+LEFT JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass AND ad.oid = d.objid
+LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+LEFT JOIN pg_constraint co ON d.classid = 'pg_constraint'::regclass AND co.oid = d.objid
+LEFT JOIN pg_class c ON d.classid = 'pg_class'::regclass AND c.oid = d.objid
+LEFT JOIN pg_attribute a ON a.attrelid = COALESCE(ad.adrelid, CASE WHEN c.relkind <> 'c' THEN c.oid END)
+    AND a.attnum = COALESCE(ad.adnum, d.objsubid) AND a.attnum > 0
+
 -- name: dep_other
 SELECT d.classid::regclass::text AS cls, d.objid,
        d.refclassid::regclass::text AS refcls, d.refobjid AS dep

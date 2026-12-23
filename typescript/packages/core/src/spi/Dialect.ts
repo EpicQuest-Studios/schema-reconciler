@@ -110,6 +110,30 @@ export interface Dialect {
     dropScratchNamespace(connection: SqlConnection, scratchNamespace: string): Promise<void>;
 
     /**
+     * Creates {@code namespace}, empty, in the scratch database for
+     * {@code prove()} (5.9), in the current transaction. MUST throw
+     * {@link ConfigurationException}, having changed nothing, when
+     * {@code connection} and {@code target} are connected to the same database
+     * and when the namespace already exists or holds anything. Two proofs at
+     * the same time must not both succeed. Copies what the target's namespace
+     * itself has and a script cannot declare. Implemented together with
+     * {@link dropProofNamespace} and {@link readRows}, or not at all.
+     */
+    createProofNamespace?(connection: SqlConnection, namespace: string,
+                          target: SqlConnection): Promise<void>;
+
+    /** Removes what {@link createProofNamespace} created, with everything in it. */
+    dropProofNamespace?(connection: SqlConnection, namespace: string): Promise<void>;
+
+    /**
+     * Every row of a table: its stored columns by name, without generated ones,
+     * and their values as text. Two values have the same text exactly when a
+     * change of type that loses nothing leads from one to the other.
+     */
+    readRows?(connection: SqlConnection, namespace: string,
+              table: ObjectId): Promise<ReadonlyMap<string, string | null>[]>;
+
+    /**
      * Executes a complete script in the scratch namespace; the dialect decides
      * whether to batch or split it. {@code scratchNamespace} is the name
      * {@link createScratchNamespace} returned — the script's qualified

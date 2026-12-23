@@ -54,6 +54,22 @@ func newScriptProcessor(script, targetNamespace, scratchNamespace string,
 	if err != nil {
 		return nil, err
 	}
+	substituted, found := substituteNamespace(script, quotedScratch)
+	directives, err := parseScriptDirectives(script)
+	if err != nil {
+		return nil, err
+	}
+	return &scriptProcessor{
+		Substituted:    substituted,
+		HasPlaceholder: found,
+		RenameHints:    directives.renames,
+		RetireTargets:  directives.retires,
+	}, nil
+}
+
+// substituteNamespace replaces the placeholders, and says whether there were
+// any.
+func substituteNamespace(script, quotedNamespace string) (string, bool) {
 	var out strings.Builder
 	found := false
 	for i := 0; i < len(script); {
@@ -61,7 +77,7 @@ func newScriptProcessor(script, targetNamespace, scratchNamespace string,
 			out.WriteString("\x00")
 			i += len(scriptEscaped)
 		} else if strings.HasPrefix(script[i:], scriptToken) {
-			out.WriteString(quotedScratch)
+			out.WriteString(quotedNamespace)
 			found = true
 			i += len(scriptToken)
 		} else {
@@ -69,16 +85,7 @@ func newScriptProcessor(script, targetNamespace, scratchNamespace string,
 			i++
 		}
 	}
-	directives, err := parseScriptDirectives(script)
-	if err != nil {
-		return nil, err
-	}
-	return &scriptProcessor{
-		Substituted:    strings.ReplaceAll(out.String(), "\x00", scriptToken),
-		HasPlaceholder: found,
-		RenameHints:    directives.renames,
-		RetireTargets: directives.retires,
-	}, nil
+	return strings.ReplaceAll(out.String(), "\x00", scriptToken), found
 }
 
 // checkLiteralTarget is spec 3.2 rule 5: reject literal references to the

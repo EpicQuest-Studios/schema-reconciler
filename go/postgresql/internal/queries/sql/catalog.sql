@@ -446,7 +446,7 @@ LEFT JOIN LATERAL (
     WHERE tokid = m.maptokentype
 ) tt ON true
 WHERE m.mapcfg = ?
-ORDER BY m.mapseqno
+ORDER BY m.maptokentype, m.mapseqno
 
 -- name: operators
 SELECT o.oid, o.oprname, o.oprleft, o.oprright,

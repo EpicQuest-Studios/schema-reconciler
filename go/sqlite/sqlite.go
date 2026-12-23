@@ -234,8 +234,27 @@ func (Dialect) DropScratchNamespace(ctx context.Context, conn spi.Conn, scratchN
 	return nil
 }
 
+// CreateProofNamespace implements spi.ProofSupporter (spec 5.9, D.7).
+func (Dialect) CreateProofNamespace(ctx context.Context, conn spi.Conn, namespace string, target spi.Conn) error {
+	return sl.CreateProof(ctx, conn, namespace, target, sqliteBusy)
+}
+
+// DropProofNamespace implements spi.ProofSupporter.
+func (Dialect) DropProofNamespace(ctx context.Context, conn spi.Conn, namespace string) error {
+	return sl.DropProof(ctx, conn, namespace)
+}
+
+// ReadRows implements spi.ProofSupporter.
+func (Dialect) ReadRows(ctx context.Context, conn spi.Conn, namespace string, table model.ObjectId) (spi.TableRows, error) {
+	return sl.ReadRows(ctx, conn, namespace, table)
+}
+
 func (Dialect) ExecuteScript(ctx context.Context, conn spi.Conn, script, scratchNamespace string) error {
-	statements, err := sl.AnchorScript(script, scratchNamespace)
+	anchor := sl.AnchorScript
+	if !sl.IsScratchName(scratchNamespace) {
+		anchor = sl.AnchorProofScript
+	}
+	statements, err := anchor(script, scratchNamespace)
 	if err != nil {
 		return err
 	}

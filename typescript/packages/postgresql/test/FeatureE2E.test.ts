@@ -12,7 +12,7 @@ import { Decision, DesiredState, DesiredStateException, DifferenceType, Duration
         from "@epicquest-studios/schema-reconciler-core";
 import { PostgreSqlDialect } from "../src/PostgreSqlDialect.ts";
 import { PgHookStore } from "../src/PgHookStore.ts";
-import { PgTestDataSource, available, execute } from "./PgTestDatabase.ts";
+import { PgTestDataSource, available, database, execute } from "./PgTestDatabase.ts";
 
 /**
  * End-to-end coverage of the spec 5.5/5.6 features on a live PostgreSQL:
@@ -1931,6 +1931,36 @@ describe("FeatureE2ETest", {
                     + " WHERE oid = '$ns.p'::regclass")).map(r => r.kind), ["p"]);
         });
     }));
+
+    it("a dump keeps revoked and default privileges", () => inNamespace(async ns => {
+        await execute(ds, `SET search_path = ${ns}; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';`
+                + " REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; CREATE TYPE e AS ENUM ('a');"
+                + " REVOKE USAGE ON TYPE e FROM PUBLIC; CREATE TABLE t (a int);"
+                + " GRANT SELECT ON t TO PUBLIC; REVOKE SELECT ON t FROM PUBLIC;"
+                + ` ALTER DEFAULT PRIVILEGES IN SCHEMA ${ns} GRANT SELECT ON TABLES TO PUBLIC; RESET search_path`);
+        const dump = await reconciler(ns, "").build().dump();
+        assert.doesNotMatch(dump, /-- unsupported/);
+        assert.match(dump, /REVOKE EXECUTE ON FUNCTION .*f"?\(\) FROM PUBLIC/);
+        assert.match(dump, /REVOKE USAGE ON TYPE .* FROM PUBLIC/);
+        assert.match(dump, /REVOKE ALL PRIVILEGES ON .*"t" FROM PUBLIC/);
+        assert.match(dump, /ALTER DEFAULT PRIVILEGES .* GRANT SELECT ON TABLES TO PUBLIC/);
+        assert.equal((await reconciler(ns, dump).build().plan()).differences.length, 0);
+    }));
+
+    it("an extension is created before what uses it", async () => {
+        const name = "feat_ext_" + RUN_ID;
+        await execute(ds, "CREATE DATABASE " + name);
+        const own = database(name);
+        try {
+            await execute(own, "CREATE SCHEMA n");
+            const result = await reconciler("n", "CREATE EXTENSION IF NOT EXISTS citext SCHEMA ${namespace};"
+                    + " CREATE DOMAIN d AS citext; CREATE TABLE t (a d, b citext[]);"
+                    + " CREATE VIEW v AS SELECT 'x'::citext AS c").dataSource(own).build().reconcile();
+            assert.equal(result.outcome, ReconcileOutcome.RECONCILED);
+        } finally {
+            await execute(ds, "DROP DATABASE " + name);
+        }
+    });
 
     it("a saved plan with a rename, a retirement, a kept grant and late phases applies", async () => {
         const ns = await namespace();

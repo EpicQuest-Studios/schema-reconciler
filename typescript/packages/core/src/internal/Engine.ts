@@ -10,6 +10,9 @@ import { Duration } from "../Duration.ts";
 import { IllegalArgumentError } from "../IllegalArgumentError.ts";
 import { LockTimeoutException } from "../LockTimeoutException.ts";
 import { PlanningException } from "../PlanningException.ts";
+import { ProofException } from "../ProofException.ts";
+import type { ProofOptions } from "../ProofOptions.ts";
+import { ProofReport } from "../ProofReport.ts";
 import type { ReconcileListener } from "../ReconcileListener.ts";
 import { ReconcileOutcome } from "../ReconcileOutcome.ts";
 import type { ReconcilePolicy } from "../ReconcilePolicy.ts";
@@ -24,7 +27,9 @@ import { ChangeAction } from "../model/ChangeAction.ts";
 import { Difference } from "../model/Difference.ts";
 import { DifferenceType } from "../model/DifferenceType.ts";
 import type { ObjectId } from "../model/ObjectId.ts";
+import { ObjectIds } from "../model/ObjectIds.ts";
 import { ObjectMap } from "../model/ObjectMap.ts";
+import { ObjectSet } from "../model/ObjectSet.ts";
 import { PlannedChange } from "../model/PlannedChange.ts";
 import { ReconcilePlan } from "../model/ReconcilePlan.ts";
 import type { RenameHint } from "../model/RenameHint.ts";
@@ -39,6 +44,8 @@ import { suppressExternalPartitions, type ExternalPartitionMatcher } from "./Ext
 import { PlanBuilder, type Built } from "./PlanBuilder.ts";
 import type { Coverage } from "./PlanBuilder.ts";
 import { PolicyEvaluator, type Evaluation } from "./PolicyEvaluator.ts";
+import { ProofCopy } from "./ProofCopy.ts";
+import { ProofRows, changesHooksMayServe, describeLoss, type TableRows } from "./ProofRows.ts";
 import { ScriptProcessor } from "./ScriptProcessor.ts";
 
 /** Metadata retained per issued plan for {@code apply()}. */
@@ -111,6 +118,7 @@ export class Engine {
     private readonly ddlLockTimeout: Duration | undefined;
     private readonly ddlLockRetries: number;
     private readonly stagedConstraints: boolean;
+    private readonly keepOpen: boolean;
     private scriptHints: readonly RenameHint[] = [];
     private scriptRetireTargets: readonly ObjectId[] = [];
 
@@ -133,7 +141,9 @@ export class Engine {
                 hookStore: HookStore | undefined = undefined,
                 ddlLockTimeout: Duration | undefined = undefined,
                 ddlLockRetries = 0,
-                stagedConstraints = false) {
+                stagedConstraints = false,
+                keepOpen = false) {
+        this.keepOpen = keepOpen;
         this.dataSource = dataSource;
         this.scratchDataSource = scratchDataSource;
         this.namespace = namespace;
@@ -313,16 +323,7 @@ export class Engine {
     private async applyOnce(plan: ReconcilePlan, attempt: Attempt): Promise<ReconcileReport> {
         const start = performance.now();
         const clock = new PhaseClock();
-        // reject a foreign plan before touching the database: a namespace or
-        // dialect mismatch needs no connection to diagnose (5.7)
-        const fixed = this.resolver.peek();
-        if (this.namespace !== plan.targetNamespace
-                || (fixed !== undefined && fixed.id() !== plan.dialectId)) {
-            throw new IllegalArgumentError("plan targets namespace '"
-                    + plan.targetNamespace + "' on dialect '" + plan.dialectId
-                    + "', this reconciler is bound to '" + this.namespace
-                    + (fixed !== undefined ? "' on '" + fixed.id() + "'" : "'"));
-        }
+        this.refuseForeignPlan(plan);
         const session = await this.open();
         try {
             let t = clock.now();
@@ -356,7 +357,7 @@ export class Engine {
             if (covered === undefined) {
                 t = clock.now();
                 try {
-                    covered = this.recompute(plan, session, effectiveActual, desired);
+                    covered = this.recompute(plan, session, effectiveActual, desired).coveredByParent;
                 } finally {
                     clock.plan = clock.since(t);
                 }
@@ -398,6 +399,220 @@ export class Engine {
                             this.externalPartitionMatchers, false));
         } finally {
             await session.close();
+        }
+    }
+
+    /** Spec 3.1 {@code proveJson()}. */
+    async proveJson(serializedPlan: string, options: ProofOptions): Promise<ProofReport> {
+        return this.prove(ReconcilePlan.fromJson(serializedPlan), options);
+    }
+
+    /** Spec 5.9: runs a plan on a copy of the target, which is only read. */
+    async prove(plan: ReconcilePlan, options: ProofOptions): Promise<ProofReport> {
+        this.requireDesiredState("prove");
+        const start = performance.now();
+        const answered = new Set(options.hooksInSeed ?? []);
+        for (const id of answered) {
+            if (!this.hooks.some(hook => hook.id === id)) {
+                throw new ConfigurationException(this.named("hooksInSeed names '" + id
+                        + "', but no hook with this id is registered"));
+            }
+        }
+        this.refuseForeignPlan(plan);
+        const subject = await this.copyTarget(plan, answered);
+        const { copy } = subject;
+        let failure: unknown;
+        try {
+            return await this.proveOn(copy, plan, subject, options.seed, start);
+        } catch (e) {
+            failure = e;
+            throw e;
+        } finally {
+            try {
+                await copy.drop();
+            } catch (e) {
+                const message = this.named("could not remove the copy from the scratch database: "
+                        + messageOf(e));
+                if (failure === undefined) {
+                    throw new SchemaReconcilerException(message, e);
+                }
+                warn(message);
+            } finally {
+                await closeQuietly(copy.connection);
+            }
+        }
+    }
+
+    /**
+     * The part of a proof that needs the target: checks that the plan would be
+     * applied there now, reads the schema, and creates the empty copy. The
+     * namespace lock is released before anything runs on the copy.
+     */
+    private async copyTarget(plan: ReconcilePlan, answered: ReadonlySet<string>): Promise<ProofSubject> {
+        if (this.scratchDataSource === undefined) {
+            throw new ConfigurationException(this.named("prove() needs a scratchDataSource"
+                    + " that points to another database than the target"));
+        }
+        const session = await this.open(false);
+        try {
+            const { dialect } = session;
+            if (dialect.createProofNamespace === undefined || dialect.dropProofNamespace === undefined
+                    || dialect.readRows === undefined || dialect.dumpStatements === undefined) {
+                throw new ConfigurationException(this.named("dialect '" + dialect.id()
+                        + "' does not support prove()"));
+            }
+            await session.lock();
+            const actual = await session.readActual();
+            if (this.externalPartitionMatchers.length === 0) {
+                this.verifyPlan(plan, dialect, actual);
+            }
+            const desired = await this.desiredFor(plan, session);
+            const effectiveActual = this.effectiveActual(actual, desired);
+            this.verifyPlan(plan, dialect, effectiveActual);
+            const built = this.recompute(plan, session, effectiveActual, desired);
+            const { decisions } = new PolicyEvaluator(dialect, this.policy)
+                    .evaluate(plan, effectiveActual, desired, built.coveredByParent);
+            const applying = plan.changes.filter(change => decisions.get(change) === Decision.APPLY);
+            this.refuseUnprovenHooks(changesHooksMayServe(applying, actual, desired, built.renames),
+                    answered);
+            const schema = DumpRenderer.render(dialect, this.namespace, actual);
+            const connection = await this.connectScratch(session);
+            const copy = new ProofCopy(connection, dialect, this.namespace,
+                    this.statementTimeout, this.objectFilter);
+            try {
+                await copy.create(session.conn);
+            } catch (e) {
+                try {
+                    await copy.drop();
+                } catch {
+                    // nothing was created
+                }
+                await closeQuietly(connection);
+                if (e instanceof SchemaReconcilerException && this.names(e)) {
+                    throw e;
+                }
+                if (e instanceof ConfigurationException) {
+                    throw new ConfigurationException(this.named(messageOf(e)), e);
+                }
+                throw new SchemaReconcilerException(this.named(
+                        "could not create the copy in the scratch database: " + messageOf(e)), e);
+            }
+            return { copy, dialect, actual, desired, schema, built };
+        } finally {
+            await session.close();
+        }
+    }
+
+    private async proveOn(copy: ProofCopy, plan: ReconcilePlan, subject: ProofSubject,
+                          seed: string | undefined, start: number): Promise<ProofReport> {
+        const { dialect, actual, desired, schema, built } = subject;
+        const unproven = (message: string, cause?: unknown, report?: ProofReport) =>
+                new ProofException(this.named(message), report, cause);
+        try {
+            await copy.run(schema);
+        } catch (e) {
+            throw unproven("the target's schema could not be loaded into the copy: " + messageOf(e), e);
+        }
+        const loaded = describeDifferences(actual, await copy.read());
+        if (loaded !== "") {
+            throw unproven("the copy is not identical to the target: " + loaded);
+        }
+        let before: TableRows = new Map();
+        if (seed !== undefined) {
+            try {
+                await copy.run(seed);
+            } catch (e) {
+                throw unproven("the seed script failed: " + messageOf(e), e);
+            }
+            const seeded = describeDifferences(actual, await copy.read());
+            if (seeded !== "") {
+                throw unproven("the seed script changed the schema: " + seeded);
+            }
+            before = await copy.rows(actual);
+            if (![...before.values()].some(rows => rows.length > 0)) {
+                throw unproven("the seed script inserted no rows");
+            }
+        }
+        const twin = this.on(copy.connection, dialect);
+        twin.planMeta.set(plan, { desired, coveredByParent: built.coveredByParent });
+        let result: ReconcileReport;
+        let after: SchemaSnapshot;
+        let unfinished: readonly PlannedChange[];
+        try {
+            result = await twin.apply(plan);
+            after = await copy.read();
+            unfinished = twin.stillToApply(dialect, after, desired);
+        } catch (e) {
+            const failed = e instanceof ApplyException ? e.failed : undefined;
+            throw unproven("the plan failed on the copy" + (failed === undefined ? ""
+                    : " at " + failed.action + " " + failed.target) + ": " + messageOf(e), e);
+        }
+        const { tables, losses } = new ProofRows(dialect, this.policy, built.renames,
+                built.coveredByParent, result.applied, actual, desired)
+                .compare(before, seed === undefined ? before : await copy.rows(after));
+        const report = new ProofReport(result, seed !== undefined, tables, losses,
+                this.hooks.map(hook => hook.id), Duration.ofMillis(performance.now() - start));
+        const refused = [
+            ...unfinished.map(change => change.target + " still needs a change after the plan ran"),
+            ...losses.filter(loss => !loss.approved).map(describeLoss),
+        ];
+        if (refused.length > 0) {
+            throw unproven("the plan is not proven: " + refused.join("; "), undefined, report);
+        }
+        if (this.hooks.length > 0) {
+            warn(this.named("the proof did not run the hooks " + quoted(report.hooksNotRun)
+                    + ", so what they do is not proven"));
+        }
+        return report;
+    }
+
+    /** What the policy would still apply once the plan ran; what it only reports may be left. */
+    private stillToApply(dialect: Dialect, after: SchemaSnapshot,
+                         desired: SchemaSnapshot): readonly PlannedChange[] {
+        const actual = this.effectiveActual(after, desired);
+        const { plan, coveredByParent } = this.buildPlan({ dialect }, actual, desired);
+        const { decisions } = new PolicyEvaluator(dialect, this.policy)
+                .evaluate(plan, actual, desired, coveredByParent);
+        return plan.changes.filter(change => decisions.get(change) === Decision.APPLY);
+    }
+
+    /** This engine on the copy: same settings, but no hooks and no listener. */
+    private on(connection: SqlConnection, dialect: Dialect): Engine {
+        const twin = new Engine({ connect: () => Promise.resolve(connection) }, undefined,
+                this.namespace, this.desiredState, dialect, this.policy, this.lockTimeout,
+                this.statementTimeout, {}, this.objectFilter, this.concurrentIndexes,
+                this.renameHints, this.retireTargets, this.externalPartitionMatchers,
+                this.pruneFilter, [], undefined, this.ddlLockTimeout, this.ddlLockRetries,
+                this.stagedConstraints, true);
+        twin.scriptHints = this.scriptHints;
+        twin.scriptRetireTargets = this.scriptRetireTargets;
+        return twin;
+    }
+
+    /** A plan may depend on what a hook does to the rows, and hooks do not run in a proof. */
+    private refuseUnprovenHooks(changes: readonly PlannedChange[], answered: ReadonlySet<string>): void {
+        const hooks = this.hooks.filter(hook => hook.phase !== "POST_COMMIT" && !answered.has(hook.id))
+                .map(hook => hook.id);
+        if (hooks.length > 0 && changes.length > 0) {
+            throw new ProofException(this.named("hooks do not run in a proof, and the plan may depend on "
+                    + quoted(hooks) + " because it changes "
+                    + changes.map(change => String(change.target)).join(", ")
+                    + ": seed the rows as they are after the hook and name it in hooksInSeed"));
+        }
+    }
+
+    /**
+     * Rejects a foreign plan before touching the database: a namespace or
+     * dialect mismatch needs no connection to diagnose (5.7).
+     */
+    private refuseForeignPlan(plan: ReconcilePlan): void {
+        const fixed = this.resolver.peek();
+        if (this.namespace !== plan.targetNamespace
+                || (fixed !== undefined && fixed.id() !== plan.dialectId)) {
+            throw new IllegalArgumentError("plan targets namespace '"
+                    + plan.targetNamespace + "' on dialect '" + plan.dialectId
+                    + "', this reconciler is bound to '" + this.namespace
+                    + (fixed !== undefined ? "' on '" + fixed.id() + "'" : "'"));
         }
     }
 
@@ -703,11 +918,10 @@ export class Engine {
     /**
      * Refuses a plan this reconciler did not issue unless it is the one it
      * computes for the same state (5.7): the fingerprints bind the two states,
-     * not the statements and safety classes the plan carries. Returns the
-     * covered children of the computed plan.
+     * not the statements and safety classes the plan carries.
      */
     private recompute(plan: ReconcilePlan, session: Session,
-                      actual: SchemaSnapshot, desired: SchemaSnapshot): Built["coveredByParent"] {
+                      actual: SchemaSnapshot, desired: SchemaSnapshot): Built {
         const computed = this.buildPlan(session, actual, desired);
         if (plan.toJson() !== computed.plan.toJson()) {
             throw new StalePlanException("namespace '" + this.namespace + "': the plan is not the one"
@@ -716,7 +930,7 @@ export class Engine {
                     + ": it was edited, or issued with other planning settings"
                     + " or another library version", plan);
         }
-        return computed.coveredByParent;
+        return computed;
     }
 
     private unsupported(plan: ReconcilePlan): Difference[] {
@@ -751,7 +965,7 @@ export class Engine {
                 this.externalPartitionMatchers, true);
     }
 
-    private buildPlan(session: Session, actual: SchemaSnapshot, desired: SchemaSnapshot): Built {
+    private buildPlan(session: { readonly dialect: Dialect }, actual: SchemaSnapshot, desired: SchemaSnapshot): Built {
         const differences = Differ.diff(actual, desired, session.dialect);
         return new PlanBuilder(session.dialect, this.namespace, actual, desired,
                 this.policy.prune, [...this.renameHints, ...this.scriptHints],
@@ -875,6 +1089,27 @@ export class Engine {
         }
     }
 
+    /** A checked connection to the scratch database, for the copy of a proof. */
+    private async connectScratch(session: Session): Promise<SqlConnection> {
+        let scratch: SqlConnection;
+        try {
+            scratch = await this.scratchDataSource!.connect();
+        } catch (e) {
+            throw new SchemaReconcilerException(this.named("could not obtain scratch connection"), e);
+        }
+        try {
+            await this.checkSameEngine(session.conn, scratch, session.dialect);
+            await session.dialect.checkAccess?.(scratch, undefined, true);
+            return scratch;
+        } catch (e) {
+            await closeQuietly(scratch);
+            if (e instanceof ConfigurationException && !this.names(e)) {
+                throw new ConfigurationException(this.named(messageOf(e)), e);
+            }
+            throw e;
+        }
+    }
+
     private async checkSameEngine(target: SqlConnection, scratch: SqlConnection,
                                   dialect: Dialect): Promise<void> {
         const tm = await target.metadata();
@@ -953,6 +1188,7 @@ export class Engine {
             ddlLockTimeout: this.ddlLockTimeout,
             objectFilter: this.objectFilter,
             resolver: this.resolver,
+            keepOpen: this.keepOpen,
         };
     }
 }
@@ -966,6 +1202,19 @@ interface SessionConfig {
     readonly ddlLockTimeout: Duration | undefined;
     readonly objectFilter: (id: ObjectId) => boolean;
     readonly resolver: DialectResolver;
+    /** The connection belongs to the caller, as the copy of a proof does. */
+    readonly keepOpen: boolean;
+}
+
+/** What a proof learned from the target. */
+interface ProofSubject {
+    readonly copy: ProofCopy;
+    readonly dialect: Dialect;
+    readonly actual: SchemaSnapshot;
+    readonly desired: SchemaSnapshot;
+    /** The target's schema as a script. */
+    readonly schema: string;
+    readonly built: Built;
 }
 
 /** Accumulates per-phase durations for {@link RunTimings}; monotonic clock. */
@@ -1247,13 +1496,42 @@ class Session {
             }
         } finally {
             try {
-                await this.conn.close();
+                if (!this.config.keepOpen) {
+                    await this.conn.close();
+                }
             } catch (e) {
                 warn("namespace '" + namespace + "': could not close the connection: "
                         + messageOf(e));
             }
         }
     }
+}
+
+async function closeQuietly(connection: SqlConnection): Promise<void> {
+    try {
+        await connection.close();
+    } catch (e) {
+        warn("could not close the scratch connection: " + messageOf(e));
+    }
+}
+
+function quoted(ids: readonly string[]): string {
+    return ids.map(id => "'" + id + "'").join(", ");
+}
+
+/** The objects in which a snapshot is not the expected one; empty when it is. */
+function describeDifferences(expected: SchemaSnapshot, found: SchemaSnapshot): string {
+    if (expected.fingerprint === found.fingerprint) {
+        return "";
+    }
+    const ids = [...new ObjectSet([...expected.objects.keys(), ...found.objects.keys()])]
+            .sort(ObjectIds.ORDER);
+    return ids.flatMap(id => {
+        const want = expected.object(id);
+        const have = found.object(id);
+        return want === undefined ? ["unexpected " + id] : have === undefined ? ["missing " + id]
+                : want.definition.equals(have.definition) ? [] : ["different " + id];
+    }).join(", ");
 }
 
 /** Names the first change in which two plans differ. */

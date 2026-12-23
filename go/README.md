@@ -13,7 +13,7 @@ for what schema reconciliation is and how the engine works.
 | `…/go/core/spi` | Dialect SPI + the `database/sql` adapter (`spi.NewDB`) |
 | `…/go/postgresql` | PostgreSQL 14+ dialect |
 | `…/go/sqlite` | SQLite 3.37+ dialect and `database/sql` session adapters |
-| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-70) |
+| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-77) |
 
 Zero runtime dependencies — the core and dialects build on `database/sql`
 alone. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are **test-only**
@@ -152,7 +152,7 @@ the conversion, for example `converts stored values of v from TEXT to INTEGER
 `VARCHAR(50)` to `VARCHAR(100)`, alters no value and runs under the default
 policy; the table is still copied, which takes time on a large one.
 
-Of the conformance scenarios C-01…C-70, SQLite skips C-10 and
+Of the conformance scenarios C-01…C-77, SQLite skips C-10 and
 C-37…C-67. They cover objects SQLite does not have, such as routines,
 enums, domains, sequences, policies and grants. All others run.
 
@@ -225,6 +225,50 @@ everything := policy.WithDestructive(core.DecisionApply)
 `WithPrune(true)` drops objects that the script does not mention. Under the default policy that includes indexes, views,
 triggers and, on PostgreSQL, constraints, because they hold no rows of their own; only drops that lose data need approval.
 To limit it, pass a `PruneFilter`, or leave pruning off and name single objects with `Retire`.
+
+Prove a plan on a copy before you apply it. `Prove(ctx, plan, options)` recreates the current schema in a scratch database, inserts
+your seed rows, runs the plan there, and checks that the schema is the desired one and that the rows are still there.
+The real database is only read:
+
+```go
+reconciler, err := core.NewBuilder().
+	DataSource(ds).
+	ScratchDataSource(scratchDatabase). // another, empty database
+	Namespace("svc").
+	DesiredState(desired).
+	Dialect(postgresql.Dialect{}).
+	Build()
+// ...
+plan, err := reconciler.Plan(ctx)
+// ...
+if _, err := reconciler.Prove(ctx, plan, core.ProofOfSeed(`
+	INSERT INTO customers (id, email) VALUES (1, 'a@example.com'), (2, NULL);
+	INSERT INTO orders (id, customer_id) VALUES (10, 1);`)); err != nil {
+	return err // errors.Is(err, core.ErrProof)
+}
+_, err = reconciler.Apply(ctx, plan)
+```
+
+The proof fails if the plan fails on the copy, or if a row or value is lost or changed. If the plan drops or converts
+seeded values on purpose, approve that change by its code or its object; "allow everything destructive" is not enough. So a
+forgotten rename hint is found here, not in production. The error gives the object, the number of values and the code.
+
+Hooks do not run in a proof. If the plan may depend on one, for example a backfill before a new unique index, the proof
+fails until you seed the rows as they are *after* the hook and name the hook:
+
+```go
+// the hook "backfill-email" gives every customer an e-mail address
+seed := "INSERT INTO customers (id, email) VALUES (1, 'a@example.com'), (2, 'unknown-2')"
+_, err = reconciler.Prove(ctx, plan, core.ProofOfSeed(seed).WithHooksInSeed("backfill-email"))
+```
+
+`ScratchDataSource` must point to another database than the real one, in which the schema does not exist yet. A new PostgreSQL
+database already has an empty schema `public`; to prove that one, remove it there once with `DROP SCHEMA public;`. The
+scratch server needs the same major version, roles and extensions. A proof finds only what your seed rows contain, and says
+nothing about how long the plan takes on a large table.
+
+In a build pipeline, `ProveJSON(ctx, savedPlan, options)` proves a plan saved in an earlier step.
+`core.ProofOfSchema()` proves the schema without rows. An empty `core.ProofOptions{}` is refused.
 
 Bootstrap a desired-state script from an existing schema (no `DesiredState` needed):
 

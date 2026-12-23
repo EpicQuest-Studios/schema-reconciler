@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,6 +91,45 @@ func (d sqliteTestDB) Conn(ctx context.Context) (spi.Conn, error) {
 		}
 	}
 	return sqlite.NewConn(raw), nil
+}
+
+// proofTestDB has a second file per namespace, so that what a proof leaves
+// behind would be found.
+type proofTestDB struct {
+	base *sql.DB
+	reg  *nsRegistry
+}
+
+func (d proofTestDB) Conn(ctx context.Context) (spi.Conn, error) {
+	raw, err := d.base.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn := sqlite.NewConn(raw)
+	var attached []string
+	rows, err := raw.QueryContext(ctx, "SELECT name FROM pragma_database_list WHERE name NOT IN ('main', 'temp')")
+	if err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, errors.Join(err, rows.Close(), conn.Close())
+		}
+		attached = append(attached, name)
+	}
+	rows.Close()
+	for _, name := range attached {
+		if err := execRaw(ctx, raw, "DETACH DATABASE "+sl.QuoteIdentifier(name)); err != nil {
+			return nil, errors.Join(err, conn.Close())
+		}
+	}
+	current, _ := d.reg.current.Load().(string)
+	if err := execRaw(ctx, raw, "ATTACH DATABASE "+sl.StringLiteral(filepath.Join(d.reg.dir, current+".proof.db"))+
+		" AS "+sl.QuoteIdentifier(current)); err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	return conn, nil
 }
 
 func execRaw(ctx context.Context, c *sql.Conn, statement string) error {
@@ -187,12 +227,33 @@ func TestSQLiteConformance(t *testing.T) {
 	scratchBase := openBase(t)
 	ds := sqliteTestDB{base: base, reg: reg}
 	scratch := sqliteTestDB{base: scratchBase, reg: reg}
+	proof := proofTestDB{base: openBase(t), reg: reg}
 	tck.RunConformanceSuite(t, tck.Hooks{
 		DataSource:        func() spi.DB { return ds },
 		Dialect:           func() spi.Dialect { return sqlite.New() },
 		CreateNamespace:   func(ctx context.Context) (string, error) { return reg.create() },
 		DropNamespace:     func(ctx context.Context, ns string) error { return reg.drop(ns) },
 		ScratchDataSource: func() spi.DB { return scratch },
+		ProofDataSource:   func() spi.DB { return proof },
+		CloneFixtures: func() []tck.CloneFixture {
+			var fixtures []tck.CloneFixture
+			for _, name := range []string{"clone/sqlite.sql", "fingerprint/sqlite-schema.sql"} {
+				fixtures = append(fixtures, tck.CloneFixture{Name: name, Load: func(ctx context.Context, ns string) error {
+					script, err := os.ReadFile(filepath.Join("..", "..", "java", "fixtures", name))
+					if err != nil {
+						return err
+					}
+					db, err := sql.Open("sqlite", reg.paths[ns])
+					if err != nil {
+						return err
+					}
+					defer db.Close()
+					_, err = db.ExecContext(ctx, strings.ReplaceAll(string(script), "${namespace}.", ""))
+					return err
+				}})
+			}
+			return fixtures
+		},
 		AssertNoScratchNamespacesLeft: func(ctx context.Context) error {
 			c, err := ds.Conn(ctx)
 			if err != nil {

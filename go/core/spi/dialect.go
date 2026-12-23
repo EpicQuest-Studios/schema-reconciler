@@ -178,6 +178,32 @@ type StatementDumper interface {
 	DumpStatements(object model.SchemaObject) []string
 }
 
+// ProofSupporter lets Prove run a plan on a copy of the target (spec 5.9). It
+// needs StatementDumper as well. Default: Prove is refused.
+type ProofSupporter interface {
+	// CreateProofNamespace creates namespace, empty, in the scratch database, in
+	// the current transaction. It MUST return a ConfigurationError, having
+	// changed nothing, when conn and target are connected to the same database
+	// and when the namespace already exists or holds anything. Two proofs at the
+	// same time must not both succeed. It copies what the target's namespace
+	// itself has and a script cannot declare.
+	CreateProofNamespace(ctx context.Context, conn Conn, namespace string, target Conn) error
+	// DropProofNamespace removes what CreateProofNamespace created, with
+	// everything in it.
+	DropProofNamespace(ctx context.Context, conn Conn, namespace string) error
+	// ReadRows returns every row of a table. Two values have the same text
+	// exactly when a change of type that loses nothing leads from one to the
+	// other.
+	ReadRows(ctx context.Context, conn Conn, namespace string, table model.ObjectId) (TableRows, error)
+}
+
+// TableRows are the stored columns of a table, without generated ones, and the
+// values of each row as text in that order; nil is SQL NULL.
+type TableRows struct {
+	Columns []string
+	Rows    [][]*string
+}
+
 // ChildrenCoverer reports the objects, other than the difference's own
 // object, that the dialect's Render output for a MISSING difference creates
 // as a side effect (spec 5.8.4 — for example the columns of a new table).

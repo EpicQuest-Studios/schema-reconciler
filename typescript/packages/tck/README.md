@@ -1,7 +1,7 @@
 # @epicquest-studios/schema-reconciler-tck
 
 Dialect conformance suite for the schema reconciler — scenarios
-C-01…C-70 of SPEC.md 9.2 as a reusable `node:test` suite. Third-party
+C-01…C-77 of SPEC.md 9.2 as a reusable `node:test` suite. Third-party
 dialects prove conformance by running it against a live database.
 
 ```ts

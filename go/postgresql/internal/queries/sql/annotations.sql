@@ -243,7 +243,7 @@ WHERE EXISTS (SELECT 1 FROM pg_type t
 ORDER BY c.oid
 
 -- name: transforms
-SELECT t.oid, t.trftype, t.trffromsql, t.trftosql,
+SELECT t.oid, t.trftype, t.trffromsql::oid, t.trftosql::oid,
        'transform:' || format_type(t.trftype, NULL)
         || '/' || l.lanname AS name,
        format_type(t.trftype, NULL)

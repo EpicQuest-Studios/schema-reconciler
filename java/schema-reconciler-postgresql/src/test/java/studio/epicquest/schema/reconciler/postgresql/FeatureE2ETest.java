@@ -1564,4 +1564,44 @@ class FeatureE2ETest {
             drop(ns);
         }
     }
+
+    @Test
+    void aDumpKeepsRevokedAndDefaultPrivileges() throws Exception {
+        final var ns = namespace();
+        try {
+            execute("SET search_path = " + ns + "; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';"
+                    + " REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; CREATE TYPE e AS ENUM ('a');"
+                    + " REVOKE USAGE ON TYPE e FROM PUBLIC; CREATE TABLE t (a int);"
+                    + " GRANT SELECT ON t TO PUBLIC; REVOKE SELECT ON t FROM PUBLIC;"
+                    + " ALTER DEFAULT PRIVILEGES IN SCHEMA " + ns + " GRANT SELECT ON TABLES TO PUBLIC");
+            final var dump = reconciler(ns, "").build().dump();
+            assertFalse(dump.contains("-- unsupported"), dump);
+            for (final var pattern : java.util.List.of(
+                    "REVOKE EXECUTE ON FUNCTION .*f\"?\\(\\) FROM PUBLIC",
+                    "REVOKE USAGE ON TYPE .* FROM PUBLIC",
+                    "REVOKE ALL PRIVILEGES ON .*\"t\" FROM PUBLIC",
+                    "ALTER DEFAULT PRIVILEGES .* GRANT SELECT ON TABLES TO PUBLIC")) {
+                assertTrue(java.util.regex.Pattern.compile(pattern).matcher(dump).find(), pattern + "\n" + dump);
+            }
+            assertTrue(reconciler(ns, dump).build().plan().differences().isEmpty());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    @Test
+    void anExtensionIsCreatedBeforeWhatUsesIt() throws Exception {
+        final var name = "feat_ext_" + RUN_ID;
+        execute("CREATE DATABASE " + name);
+        try {
+            final var own = PgTestDatabase.database(name);
+            PgTestDatabase.execute(own, "CREATE SCHEMA n");
+            assertEquals(ReconcileOutcome.RECONCILED, reconciler("n",
+                    "CREATE EXTENSION IF NOT EXISTS citext SCHEMA ${namespace};"
+                    + " CREATE DOMAIN d AS citext; CREATE TABLE t (a d, b citext[]);"
+                    + " CREATE VIEW v AS SELECT 'x'::citext AS c").dataSource(own).build().reconcile().outcome());
+        } finally {
+            execute("DROP DATABASE " + name);
+        }
+    }
 }

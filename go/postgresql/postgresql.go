@@ -441,15 +441,44 @@ func (Dialect) CheckAccess(ctx context.Context, conn spi.Conn,
 	return nil
 }
 
+// CreateProofNamespace implements spi.ProofSupporter (spec 5.9, A.8).
+func (Dialect) CreateProofNamespace(ctx context.Context, conn spi.Conn, namespace string, target spi.Conn) error {
+	return pg.CreateProof(ctx, conn, namespace, target, func(err error) bool {
+		state := sqlState(err)
+		return state == "42P06" || state == "23505"
+	})
+}
+
+// DropProofNamespace implements spi.ProofSupporter.
+func (Dialect) DropProofNamespace(ctx context.Context, conn spi.Conn, namespace string) error {
+	return pg.DropProof(ctx, conn, namespace)
+}
+
+// ReadRows implements spi.ProofSupporter.
+func (Dialect) ReadRows(ctx context.Context, conn spi.Conn, namespace string,
+	table model.ObjectId) (spi.TableRows, error) {
+	return pg.ReadRows(ctx, conn, namespace, table)
+}
+
 // ExecuteScript runs the frozen lexical guard, then the complete
-// desired script inside the scratch transaction (spec A.4).
+// desired script inside the scratch transaction (spec A.4), or a script
+// of a proof in its namespace.
 func (d Dialect) ExecuteScript(ctx context.Context, conn spi.Conn,
 	script, scratchNamespace string) error {
-	if err := pg.Check(script, scratchNamespace); err != nil {
+	proof := !pg.IsScratchName(scratchNamespace)
+	check := pg.Check
+	if proof {
+		check = pg.CheckProof
+	}
+	if err := check(script, scratchNamespace); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, script); err != nil {
 		return err
+	}
+	if proof {
+		// a proof commits, so it must not move an extension that was there before
+		return nil
 	}
 	return d.anchorScriptExtensions(ctx, conn, script, scratchNamespace)
 }

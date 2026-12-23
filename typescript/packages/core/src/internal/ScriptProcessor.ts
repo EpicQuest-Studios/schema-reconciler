@@ -42,7 +42,17 @@ export class ScriptProcessor {
                             + " must not be quoted; the replacement is already quoted");
         }
         checkLiteralTarget(script, targetNamespace, dialect);
-        const quotedScratch = dialect.quoteIdentifier(scratchNamespace);
+        const { text, found } = ScriptProcessor.substitute(script,
+                dialect.quoteIdentifier(scratchNamespace));
+        this.substituted = text;
+        this.hasPlaceholder = found;
+        const directives = RenameHints.parseDirectives(script);
+        this.renameHints = directives.renameHints;
+        this.retireTargets = directives.retireTargets;
+    }
+
+    /** Replaces the placeholders, and says whether there were any. */
+    static substitute(script: string, quotedNamespace: string): { text: string, found: boolean } {
         const out: string[] = [];
         let found = false;
         let i = 0;
@@ -51,18 +61,14 @@ export class ScriptProcessor {
                 out.push("\u0000");
                 i += ESCAPED.length;
             } else if (script.startsWith(TOKEN, i)) {
-                out.push(quotedScratch);
+                out.push(quotedNamespace);
                 found = true;
                 i += TOKEN.length;
             } else {
                 out.push(script.charAt(i++));
             }
         }
-        this.substituted = out.join("").replaceAll("\u0000", TOKEN);
-        this.hasPlaceholder = found;
-        const directives = RenameHints.parseDirectives(script);
-        this.renameHints = directives.renameHints;
-        this.retireTargets = directives.retireTargets;
+        return { text: out.join("").replaceAll("\u0000", TOKEN), found };
     }
 }
 
