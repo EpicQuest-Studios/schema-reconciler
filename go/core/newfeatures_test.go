@@ -7,6 +7,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -88,6 +89,67 @@ func TestFeatPruneDropsAnUnexpectedTableDestructively(t *testing.T) {
 	}
 	if drop.Safety != model.SafetyDestructive {
 		t.Fatalf("safety = %s, want DESTRUCTIVE", drop.Safety)
+	}
+}
+
+func TestFeatWarningNamesOnlyUnexpectedObjectsThatAreStillThere(t *testing.T) {
+	original := warnf
+	defer func() { warnf = original }()
+	for _, c := range []struct {
+		before, after string
+		prune         bool
+		destructive   Decision
+		left          []string
+	}{
+		{"CREATE TABLE keep DEF k; CREATE TABLE gone DEF g; CREATE TABLE guarded DEF s",
+			"CREATE TABLE keep DEF k", true, DecisionApply, []string{"TABLE guarded"}},
+		{"CREATE TABLE keep DEF k; CREATE TABLE gone DEF g",
+			"CREATE TABLE keep DEF k", true, DecisionReport, []string{"TABLE gone"}},
+		{"CREATE TABLE keep DEF k; CREATE TABLE extra DEF e",
+			"CREATE TABLE keep DEF k; CREATE TABLE added DEF a", false, DecisionReport, []string{"TABLE extra"}},
+		{"CREATE TABLE keep DEF k; CREATE TABLE extra DEF e",
+			"CREATE TABLE keep DEF k", false, DecisionReport, []string{"TABLE extra"}},
+		{"CREATE TABLE old DEF v",
+			"-- @reconciler rename TABLE old -> new\nCREATE TABLE new DEF v", false, DecisionReport, nil},
+	} {
+		var left []string
+		warnf = func(format string, args ...any) {
+			if strings.Contains(format, "unexpected object") {
+				left = append(left, fmt.Sprint(args[1]))
+			}
+		}
+		db, dialect := featFixture()
+		db.executeDirect(featNS, c.before)
+		if _, err := mustBuild(t, featReconciler(db, dialect, c.after,
+			DefaultPolicy().WithPrune(c.prune).WithDestructive(c.destructive)).
+			PruneFilter(func(id model.ObjectId) bool { return id.Name != "guarded" })).
+			Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(left, c.left) {
+			t.Errorf("%s: warned about %v, want %v", c.before, left, c.left)
+		}
+	}
+}
+
+func TestFeatUnexpectedObjectThatOnlyRestatesTheDefaultsIsNoDifference(t *testing.T) {
+	db, dialect := featFixture()
+	db.putObject(featNS, model.NewSchemaObject(model.ObjectId{Kind: model.KindPrivileges, Name: "t"},
+		"defaults", nil, map[string]string{spi.ImplicitAttribute: "true"}))
+	for script, want := range map[string][]model.DifferenceType{
+		"": nil, "CREATE PRIVILEGES t DEF more": {model.DifferenceDrifted},
+	} {
+		plan, err := mustBuild(t, featReconciler(db, dialect, script)).Plan(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []model.DifferenceType
+		for _, d := range plan.Differences {
+			got = append(got, d.Type)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: differences = %v, want %v", script, got, want)
+		}
 	}
 }
 

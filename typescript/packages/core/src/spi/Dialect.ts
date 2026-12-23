@@ -244,7 +244,7 @@ export interface Dialect {
     nameScopes?(id: ObjectId): Iterable<string>;
 }
 
-/** Attribute keys a dialect marks snapshot objects with (spec 5.4, 5.8.3). */
+/** Attribute keys a dialect marks snapshot objects with (spec 5.4, 5.5, 5.8.3). */
 export const Dialect = {
     /**
      * Attributes key marking a snapshot object that lives outside the
@@ -262,4 +262,11 @@ export const Dialect = {
      * the marker an unsupported object is always reported.
      */
     CONTENT_COMPARED_ATTRIBUTE: "contentCompared",
+
+    /**
+     * Attributes key marking an object that only spells out the database's
+     * defaults, such as grants that were taken back. The core reports no
+     * {@code UNEXPECTED} difference for it (5.5): there is nothing to remove.
+     */
+    IMPLICIT_ATTRIBUTE: "implicit",
 } as const;

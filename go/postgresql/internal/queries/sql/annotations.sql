@@ -61,10 +61,15 @@ LEFT JOIN pg_attribute a ON d.classoid = 'pg_class'::regclass
 ORDER BY 1, 2, 3
 
 -- name: privileges
+-- is_default: the acl only spells out what NULL stands for, as it does
+-- once every grant was taken back
 SELECT 'pg_class' AS cls, 'privileges:' || c.relname AS name,
        c.oid, '' AS attname,
        (SELECT string_agg(tok, ',' ORDER BY tok) FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' WHEN a.grantee = c.relowner THEN '<owner>' ELSE a.grantee::regrole::text END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END AS tok FROM aclexplode(c.relacl) a) toks)
-       AS acl
+       AS acl,
+       (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(c.relacl) i)
+         = (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(acldefault(CASE c.relkind WHEN 'S' THEN 's'::"char" ELSE 'r'::"char" END, c.relowner)) i)
+       AS is_default
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = ? AND c.relacl IS NOT NULL
 UNION ALL
@@ -72,20 +77,26 @@ SELECT 'pg_proc', 'privileges:' || p.proname || '('
         || pg_get_function_identity_arguments(p.oid) || ')',
         p.oid, '',
        (SELECT string_agg(tok, ',' ORDER BY tok) FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' WHEN a.grantee = p.proowner THEN '<owner>' ELSE a.grantee::regrole::text END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END AS tok FROM aclexplode(p.proacl) a) toks)
-       AS acl
+       AS acl,
+       (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(p.proacl) i)
+         = (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(acldefault('f', p.proowner)) i)
+       AS is_default
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = ? AND p.proacl IS NOT NULL
 UNION ALL
 SELECT 'pg_type', 'privileges:' || t.typname, t.oid, '',
        (SELECT string_agg(tok, ',' ORDER BY tok) FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' WHEN a.grantee = t.typowner THEN '<owner>' ELSE a.grantee::regrole::text END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END AS tok FROM aclexplode(t.typacl) a) toks)
-       AS acl
+       AS acl,
+       (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(t.typacl) i)
+         = (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(acldefault('T', t.typowner)) i)
+       AS is_default
 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
 WHERE n.nspname = ? AND t.typacl IS NOT NULL
 UNION ALL
 SELECT 'pg_attribute', 'privileges:' || c.relname
         || '.' || a.attname, a.attrelid, a.attname,
        (SELECT string_agg(tok, ',' ORDER BY tok) FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' WHEN a.grantee = c.relowner THEN '<owner>' ELSE a.grantee::regrole::text END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END AS tok FROM aclexplode(a.attacl) a) toks)
-       AS acl
+       AS acl, false
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -150,7 +161,10 @@ WHERE n.nspname = ?
 -- ({owner=UC/owner,=U/owner}), which a script declaring nothing leaves
 -- in place; same grantee:<owner>/PUBLIC normalization as 'privileges'
 SELECT (SELECT string_agg(tok, ',' ORDER BY tok) FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' WHEN a.grantee = n.nspowner THEN '<owner>' ELSE a.grantee::regrole::text END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END AS tok FROM aclexplode(n.nspacl) a) toks)
-       AS acl
+       AS acl,
+       (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(n.nspacl) i)
+         = (SELECT array_agg(i::text ORDER BY i::text) FROM unnest(acldefault('n', n.nspowner)) i)
+       AS is_default
 FROM pg_namespace n
 WHERE n.nspname = ? AND n.nspacl IS NOT NULL
 

@@ -17,12 +17,15 @@ import { parseDirectives } from "../src/internal/RenameHints.ts";
 import { ChangeAction } from "../src/model/ChangeAction.ts";
 import { ChangeHazard } from "../src/model/ChangeHazard.ts";
 import { ChangeSafety } from "../src/model/ChangeSafety.ts";
+import { Definition } from "../src/model/Definition.ts";
+import { DifferenceType } from "../src/model/DifferenceType.ts";
 import { LockLevel } from "../src/model/LockLevel.ts";
 import { ObjectId } from "../src/model/ObjectId.ts";
 import { ObjectKind } from "../src/model/ObjectKind.ts";
 import { PlannedChange } from "../src/model/PlannedChange.ts";
 import { ReconcilePlan } from "../src/model/ReconcilePlan.ts";
-import type { Dialect } from "../src/spi/Dialect.ts";
+import { SchemaObject } from "../src/model/SchemaObject.ts";
+import { Dialect } from "../src/spi/Dialect.ts";
 import { FakeDb } from "./fake/FakeDb.ts";
 import { FakeDialect } from "./fake/FakeDialect.ts";
 
@@ -98,6 +101,42 @@ test("pruneDropsAnUnexpectedViewAsRebuild", async () => {
             && c.target.kind === ObjectKind.VIEW);
     assert.ok(drop !== undefined);
     assert.equal(drop.safety, ChangeSafety.REBUILD);
+});
+
+test("theWarningNamesOnlyUnexpectedObjectsThatAreStillThere", async t => {
+    const warn = t.mock.method(console, "warn", () => {});
+    for (const [before, after, prune, drop, left] of [
+        ["CREATE TABLE keep DEF k; CREATE TABLE gone DEF g; CREATE TABLE guarded DEF s",
+            "CREATE TABLE keep DEF k", true, true, ["TABLE guarded"]],
+        ["CREATE TABLE keep DEF k; CREATE TABLE gone DEF g",
+            "CREATE TABLE keep DEF k", true, false, ["TABLE gone"]],
+        ["CREATE TABLE keep DEF k; CREATE TABLE extra DEF e",
+            "CREATE TABLE keep DEF k; CREATE TABLE added DEF a", false, false, ["TABLE extra"]],
+        ["CREATE TABLE keep DEF k; CREATE TABLE extra DEF e",
+            "CREATE TABLE keep DEF k", false, false, ["TABLE extra"]],
+        ["CREATE TABLE old DEF v",
+            "-- @reconciler rename TABLE old -> new\nCREATE TABLE new DEF v", false, false, []],
+    ] as const) {
+        warn.mock.resetCalls();
+        const { db, dialect } = fixture();
+        db.executeDirect(NS, before);
+        await reconciler(db, dialect, after, ReconcilePolicy.defaults().withPrune(prune)
+                .withDestructive(drop ? Decision.APPLY : Decision.REPORT))
+                .pruneFilter(id => id.name !== "guarded").build().reconcile();
+        assert.deepEqual(warn.mock.calls.flatMap(c =>
+                /unexpected object (.*) is not/.exec(String(c.arguments[0]))?.[1] ?? []), left, before);
+    }
+});
+
+test("anUnexpectedObjectThatOnlyRestatesTheDefaultsIsNoDifference", async () => {
+    const { db, dialect } = fixture();
+    const id = new ObjectId(ObjectKind.PRIVILEGES, "t");
+    db.putObject(NS, new SchemaObject(id, new Definition("defaults"), new Set(),
+            new Map([[Dialect.IMPLICIT_ATTRIBUTE, "true"]])));
+    const absent = await reconciler(db, dialect, "").build().plan();
+    assert.deepEqual(absent.differences, []);
+    const drifted = await reconciler(db, dialect, "CREATE PRIVILEGES t DEF more").build().plan();
+    assert.deepEqual(drifted.differences.map(d => d.type), [DifferenceType.DRIFTED]);
 });
 
 test("pruneSuppressesChildDropsCoveredByAnUnexpectedParent", async () => {

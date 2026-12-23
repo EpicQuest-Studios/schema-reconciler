@@ -248,6 +248,15 @@ function privilegesId(target: ObjectId, suffix: string): ObjectId {
             : new ObjectId(ObjectKind.PRIVILEGES, name);
 }
 
+/** The attributes of the grants on `target`, marked when they are only the defaults. */
+function grantAttributes(target: string, isDefault: unknown): Map<string, string> {
+    const attributes = new Map([[GRANT_TARGET, target]]);
+    if (bool(isDefault)) {
+        attributes.set(Dialect.IMPLICIT_ATTRIBUTE, "true");
+    }
+    return attributes;
+}
+
 /**
  * The GRANT object-class word of a `pg_default_acl` objtype —
  * `r` tables, `S` sequences, `f` functions and
@@ -2067,7 +2076,7 @@ class Data {
                         .toLowerCase() + ")");
             }
             this.define(pid, "privileges=" + acl,
-                    new Map([[GRANT_TARGET, this.grantTarget(target)]]));
+                    grantAttributes(this.grantTarget(target), row.is_default));
             this.dep(pid, target);
         }
         // schema-scoped default privileges (pg_default_acl) — future
@@ -2157,7 +2166,7 @@ class Data {
             }
             this.define(new ObjectId(ObjectKind.PRIVILEGES, "<namespace>"),
                     "privileges=" + acl,
-                    new Map([[GRANT_TARGET, "SCHEMA ${namespace}"]]));
+                    grantAttributes("SCHEMA ${namespace}", row.is_default));
         }
         // publication bindings on namespace tables (the publication itself
         // is a cluster-level reference, 4.1; the FOR TABLE edge is the

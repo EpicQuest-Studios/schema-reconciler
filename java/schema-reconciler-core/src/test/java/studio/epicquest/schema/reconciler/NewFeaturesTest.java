@@ -6,8 +6,16 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import studio.epicquest.schema.reconciler.fake.FakeDb;
 import studio.epicquest.schema.reconciler.fake.FakeDialect;
@@ -15,13 +23,17 @@ import studio.epicquest.schema.reconciler.internal.Json;
 import studio.epicquest.schema.reconciler.model.ChangeAction;
 import studio.epicquest.schema.reconciler.model.ChangeHazard;
 import studio.epicquest.schema.reconciler.model.ChangeSafety;
+import studio.epicquest.schema.reconciler.model.Definition;
 import studio.epicquest.schema.reconciler.model.Difference;
+import studio.epicquest.schema.reconciler.model.DifferenceType;
 import studio.epicquest.schema.reconciler.model.LockLevel;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectKind;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.ReconcilePlan;
+import studio.epicquest.schema.reconciler.model.SchemaObject;
 import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
+import studio.epicquest.schema.reconciler.spi.Dialect;
 import studio.epicquest.schema.reconciler.spi.RenderOptions;
 
 /**
@@ -76,6 +88,69 @@ class NewFeaturesTest {
                         && c.target().name().equals("extra"))
                 .findFirst().orElseThrow();
         assertEquals(ChangeSafety.DESTRUCTIVE, drop.safety());
+    }
+
+    private record Left(String before, String after, boolean prune, Decision destructive, List<String> left) { }
+
+    @Test
+    void theWarningNamesOnlyUnexpectedObjectsThatAreStillThere() {
+        for (final var c : List.of(
+                new Left("CREATE TABLE keep DEF k; CREATE TABLE gone DEF g; CREATE TABLE guarded DEF s",
+                        "CREATE TABLE keep DEF k", true, Decision.APPLY, List.of("TABLE guarded")),
+                new Left("CREATE TABLE keep DEF k; CREATE TABLE gone DEF g",
+                        "CREATE TABLE keep DEF k", true, Decision.REPORT, List.of("TABLE gone")),
+                new Left("CREATE TABLE keep DEF k; CREATE TABLE extra DEF e",
+                        "CREATE TABLE keep DEF k; CREATE TABLE added DEF a", false, Decision.REPORT, List.of("TABLE extra")),
+                new Left("CREATE TABLE keep DEF k; CREATE TABLE extra DEF e",
+                        "CREATE TABLE keep DEF k", false, Decision.REPORT, List.of("TABLE extra")),
+                new Left("CREATE TABLE old DEF v",
+                        "-- @reconciler rename TABLE old -> new\nCREATE TABLE new DEF v", false, Decision.REPORT, List.of()))) {
+            final var db = new FakeDb();
+            db.executeDirect(NS, c.before());
+            final var reconciler = SchemaReconciler.builder().dataSource(db.dataSource()).namespace(NS)
+                    .desiredState(DesiredState.ofScript(c.after())).dialect(new FakeDialect(db))
+                    .policy(ReconcilePolicy.defaults().withPrune(c.prune()).withDestructive(c.destructive()))
+                    .pruneFilter(id -> !id.name().equals("guarded")).build();
+            assertEquals(c.left(), warnedAbout(reconciler::reconcile), c.before());
+        }
+    }
+
+    /** The unexpected objects that a run warns about. */
+    private static List<String> warnedAbout(Runnable run) {
+        final var logger = Logger.getLogger("studio.epicquest.schema.reconciler");
+        final var left = new ArrayList<String>();
+        final var handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                final var message = Pattern.compile("unexpected object (.*) is not")
+                        .matcher(new SimpleFormatter().formatMessage(record));
+                if (message.find()) {
+                    left.add(message.group(1));
+                }
+            }
+
+            @Override
+            public void flush() { }
+
+            @Override
+            public void close() { }
+        };
+        logger.addHandler(handler);
+        try {
+            run.run();
+        } finally {
+            logger.removeHandler(handler);
+        }
+        return left;
+    }
+
+    @Test
+    void anUnexpectedObjectThatOnlyRestatesTheDefaultsIsNoDifference() {
+        db.putObject(NS, new SchemaObject(new ObjectId(ObjectKind.PRIVILEGES, "t"), new Definition("defaults"),
+                Set.of(), Map.of(Dialect.IMPLICIT_ATTRIBUTE, "true")));
+        assertEquals(List.of(), reconciler("").build().plan().differences());
+        assertEquals(List.of(DifferenceType.DRIFTED), reconciler("CREATE PRIVILEGES t DEF more").build()
+                .plan().differences().stream().map(Difference::type).toList());
     }
 
     @Test

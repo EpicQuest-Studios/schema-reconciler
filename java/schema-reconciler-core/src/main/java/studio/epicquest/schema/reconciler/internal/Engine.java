@@ -321,9 +321,9 @@ public final class Engine {
             final var outcome = applyAndVerify(session, built.plan(), evaluation,
                     built.coveredByParent(), clock, desired, attempt);
             session.commit();
-            final var unexpected = unexpected(built.plan());
+            final var unexpected = unexpected(built.plan().differences());
             final var unsupported = unsupported(built.plan());
-            logUnexpectedAndUnsupported(unexpected, unsupported);
+            logUnexpectedAndUnsupported(outcome.left(), unsupported);
             return new ReconcileReport(outcome.outcome(), built.plan(), outcome.applied(),
                     outcome.reported(), unexpected, unsupported,
                     Duration.ofNanos(System.nanoTime() - start), clock.snapshot());
@@ -398,9 +398,9 @@ public final class Engine {
             final var outcome = applyAndVerify(session, plan, evaluation, covered, clock,
                     desired, attempt);
             session.commit();
-            final var unexpected = unexpected(plan);
+            final var unexpected = unexpected(plan.differences());
             final var unsupported = unsupported(plan);
-            logUnexpectedAndUnsupported(unexpected, unsupported);
+            logUnexpectedAndUnsupported(outcome.left(), unsupported);
             return new ReconcileReport(outcome.outcome(), plan, outcome.applied(),
                     outcome.reported(), unexpected, unsupported,
                     Duration.ofNanos(System.nanoTime() - start), clock.snapshot());
@@ -452,8 +452,9 @@ public final class Engine {
         }
     }
 
+    /** {@code left} holds the unexpected objects that are still there after the run. */
     private record RunOutcome(ReconcileOutcome outcome, List<PlannedChange> applied,
-                              List<PlannedChange> reported) { }
+                              List<PlannedChange> reported, List<Difference> left) { }
 
     /** Spec 3.1 {@code applyJson()}: applies a plan serialised by {@code toJson()}. */
     public ReconcileReport applyJson(String serializedPlan) {
@@ -494,6 +495,7 @@ public final class Engine {
         // friends) run in a second phase, after the transactional work
         // verifies and commits
         final var deferred = new ArrayList<PlannedChange>();
+        var left = unexpected(plan.differences());
         session.bindNamespace();
         session.boundLockWaits();
         final var anyApply = plan.changes().stream()
@@ -541,7 +543,7 @@ public final class Engine {
         }
         final var verifyStart = clock.now();
         try {
-            verify(session, applied, coveredByParent, desired);
+            left = verify(session, applied, coveredByParent, desired, left);
         } finally {
             clock.verify = clock.since(verifyStart);
         }
@@ -561,8 +563,8 @@ public final class Engine {
                     // a dialect may read its snapshot under transaction-scoped settings
                     session.autoCommit(false);
                     try {
-                        verify(session, applied.subList(phase1Count, applied.size()),
-                                coveredByParent, desired);
+                        left = verify(session, applied.subList(phase1Count, applied.size()),
+                                coveredByParent, desired, left);
                         session.commit();
                         session.autoCommit(true);
                     } finally {
@@ -582,7 +584,7 @@ public final class Engine {
                 ? (plan.changes().isEmpty() ? ReconcileOutcome.UP_TO_DATE
                         : ReconcileOutcome.REPORTED_ONLY)
                 : ReconcileOutcome.RECONCILED;
-        return new RunOutcome(outcome, List.copyOf(applied), List.copyOf(reported));
+        return new RunOutcome(outcome, List.copyOf(applied), List.copyOf(reported), left);
     }
 
     /** Runs the deterministic hook slice of one phase, including run-once bookkeeping. */
@@ -666,9 +668,13 @@ public final class Engine {
         notifyApplied(change, Duration.ofNanos(System.nanoTime() - t0), applied);
     }
 
-    private void verify(Session session, List<PlannedChange> applied,
-                        Map<ObjectId, Map<ObjectId, Definition>> coveredByParent,
-                        SchemaSnapshot desired) {
+    /**
+     * Checks that the applied changes had their effect. Returns which of the
+     * unexpected objects are still there, under their current names.
+     */
+    private List<Difference> verify(Session session, List<PlannedChange> applied,
+                                    Map<ObjectId, Map<ObjectId, Definition>> coveredByParent,
+                                    SchemaSnapshot desired, List<Difference> unexpected) {
         final var expectations = new LinkedHashMap<ObjectId, Definition>();
         final var droppedTargets = new ArrayList<ObjectId>();
         for (final var change : applied) {
@@ -683,8 +689,9 @@ public final class Engine {
                 expectations.putAll(covered);
             }
         }
-        if (expectations.isEmpty() && droppedTargets.isEmpty()) {
-            return;
+        if (expectations.isEmpty() && droppedTargets.isEmpty()
+                && (applied.isEmpty() || unexpected.isEmpty())) {
+            return unexpected;
         }
         final var after = session.readActual();
         final var remaining = new ArrayList<Difference>();
@@ -710,6 +717,8 @@ public final class Engine {
                     + " object(s) did not converge after apply: " + remaining.stream()
                             .map(d -> d.id().toString()).toList(), List.copyOf(remaining));
         }
+        return unexpected.isEmpty() ? unexpected
+                : unexpected(Differ.diff(effectiveActual(after, desired), desired, session.dialect));
     }
 
     private void verifyPlan(ReconcilePlan plan, Dialect dialect, SchemaSnapshot actual) {
@@ -766,8 +775,8 @@ public final class Engine {
         return "its differences";
     }
 
-    private List<Difference> unexpected(ReconcilePlan plan) {
-        return plan.differences().stream()
+    private static List<Difference> unexpected(List<Difference> differences) {
+        return differences.stream()
                 .filter(d -> d.type() == DifferenceType.UNEXPECTED).toList();
     }
 
@@ -779,12 +788,13 @@ public final class Engine {
     }
 
     /**
-     * The WARNING logs of spec 3.3 and 5.5: unexpected objects and, under a
-     * REPORT unsupported policy, each UNSUPPORTED difference.
+     * The WARNING logs of spec 3.3 and 5.5: the unexpected objects that are
+     * still there and, under a REPORT unsupported policy, each UNSUPPORTED
+     * difference.
      */
-    private void logUnexpectedAndUnsupported(List<Difference> unexpected,
+    private void logUnexpectedAndUnsupported(List<Difference> left,
                                              List<Difference> unsupported) {
-        for (final var d : unexpected) {
+        for (final var d : left) {
             LOG.log(System.Logger.Level.WARNING,
                     "namespace ''{0}'': unexpected object {1} is not in the desired state"
                             + " and was left unchanged",

@@ -32,7 +32,7 @@ export const Differ = {
             }
         }
         for (const have of sorted(actual)) {
-            if (!desired.objects.has(have.id) && !isExternalDependent(have)) {
+            if (!desired.objects.has(have.id) && !isExternalDependent(have) && !isImplicit(have)) {
                 out.push(new Difference(have.id, DifferenceType.UNEXPECTED,
                         undefined, have.definition));
             }
@@ -48,6 +48,10 @@ function isContentCompared(object: SchemaObject): boolean {
 
 function isExternalDependent(object: SchemaObject): boolean {
     return object.attributes.get(Dialect.EXTERNAL_DEPENDENT_ATTRIBUTE) === "true";
+}
+
+function isImplicit(object: SchemaObject): boolean {
+    return object.attributes.get(Dialect.IMPLICIT_ATTRIBUTE) === "true";
 }
 
 function definitionOf(o: SchemaObject | undefined): Definition | undefined {

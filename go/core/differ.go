@@ -41,7 +41,7 @@ func differDiff(actual, desired model.SchemaSnapshot, d spi.Dialect) []model.Dif
 		}
 	}
 	for _, have := range sortedObjects(actual.Objects) {
-		if _, wanted := desired.Objects[have.ID]; !wanted && !isExternalDependent(have) {
+		if _, wanted := desired.Objects[have.ID]; !wanted && !isExternalDependent(have) && !isImplicit(have) {
 			out = append(out, model.Difference{
 				ID:     have.ID,
 				Type:   model.DifferenceUnexpected,
@@ -65,6 +65,12 @@ func isContentCompared(object model.SchemaObject) bool {
 // the snapshot's namespace recorded only to name dependents in errors.
 func isExternalDependent(object model.SchemaObject) bool {
 	return object.Attributes[spi.ExternalDependentAttribute] == "true"
+}
+
+// isImplicit reports the marker of spec 5.5: an object that only spells out the
+// database's defaults, so there is nothing to remove.
+func isImplicit(object model.SchemaObject) bool {
+	return object.Attributes[spi.ImplicitAttribute] == "true"
 }
 
 func definitionOf(o model.SchemaObject, ok bool) *model.Definition {

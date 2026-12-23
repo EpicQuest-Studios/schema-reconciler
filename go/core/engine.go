@@ -332,9 +332,9 @@ func (e *engine) reconcileOnce(ctx context.Context, lockTimedOut *bool) (Reconci
 		if err := session.commit(ctx); err != nil {
 			return ReconcileReport{}, err
 		}
-		unexpected := unexpectedDifferences(built.plan)
+		unexpected := unexpectedDifferences(built.plan.Differences)
 		unsupported := e.unsupportedDifferences(built.plan)
-		e.logUnexpectedAndUnsupported(unexpected, unsupported)
+		e.logUnexpectedAndUnsupported(outcome.left, unsupported)
 		return ReconcileReport{
 			Outcome:     outcome.outcome,
 			Plan:        built.plan,
@@ -441,9 +441,9 @@ func (e *engine) applyOnce(ctx context.Context, plan *model.ReconcilePlan,
 		if err := session.commit(ctx); err != nil {
 			return ReconcileReport{}, err
 		}
-		unexpected := unexpectedDifferences(plan)
+		unexpected := unexpectedDifferences(plan.Differences)
 		unsupported := e.unsupportedDifferences(plan)
-		e.logUnexpectedAndUnsupported(unexpected, unsupported)
+		e.logUnexpectedAndUnsupported(outcome.left, unsupported)
 		return ReconcileReport{
 			Outcome:     outcome.outcome,
 			Plan:        plan,
@@ -502,6 +502,8 @@ type runOutcome struct {
 	outcome  ReconcileOutcome
 	applied  []model.PlannedChange
 	reported []model.PlannedChange
+	// left holds the unexpected objects that are still there after the run
+	left []model.Difference
 }
 
 func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
@@ -577,7 +579,8 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 		return runOutcome{}, applyErr
 	}
 	verifyStart := clock.now()
-	verifyErr := e.verify(ctx, session, applied, coveredByParent, desired)
+	left, verifyErr := e.verify(ctx, session, applied, coveredByParent, desired,
+		unexpectedDifferences(plan.Differences))
 	clock.verify = clock.since(verifyStart)
 	if verifyErr != nil {
 		return runOutcome{}, verifyErr
@@ -613,7 +616,8 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 					return err
 				}
 				deferredVerifyStart := clock.now()
-				verifyErr := e.verifyDeferred(ctx, session, applied[phase1Count:], coveredByParent, desired)
+				var verifyErr error
+				left, verifyErr = e.verifyDeferred(ctx, session, applied[phase1Count:], coveredByParent, desired, left)
 				clock.verify += clock.since(deferredVerifyStart)
 				if verifyErr != nil {
 					return verifyErr
@@ -638,7 +642,7 @@ func (e *engine) applyAndVerify(ctx context.Context, session *engineSession,
 			outcome = OutcomeReportedOnly
 		}
 	}
-	return runOutcome{outcome: outcome, applied: applied, reported: reported}, nil
+	return runOutcome{outcome: outcome, applied: applied, reported: reported, left: left}, nil
 }
 
 // applyCommitsFirst applies and commits the changes whose result the rest of
@@ -756,24 +760,27 @@ func (e *engine) executeChange(ctx context.Context, session *engineSession,
 // dialect may read its snapshot under transaction-scoped settings.
 func (e *engine) verifyDeferred(ctx context.Context, session *engineSession,
 	applied []model.PlannedChange,
-	coveredByParent coverage,
-	desired model.SchemaSnapshot) error {
+	coveredByParent coverage, desired model.SchemaSnapshot,
+	unexpected []model.Difference) ([]model.Difference, error) {
 	if err := session.autoCommit(ctx, false); err != nil {
-		return err
+		return nil, err
 	}
-	if err := e.verify(ctx, session, applied, coveredByParent, desired); err != nil {
-		return err
+	left, err := e.verify(ctx, session, applied, coveredByParent, desired, unexpected)
+	if err != nil {
+		return nil, err
 	}
 	if err := session.commit(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	return session.autoCommit(ctx, true)
+	return left, session.autoCommit(ctx, true)
 }
 
+// verify checks that the applied changes had their effect. It returns which of
+// the unexpected objects are still there, under their current names.
 func (e *engine) verify(ctx context.Context, session *engineSession,
 	applied []model.PlannedChange,
-	coveredByParent coverage,
-	desired model.SchemaSnapshot) error {
+	coveredByParent coverage, desired model.SchemaSnapshot,
+	unexpected []model.Difference) ([]model.Difference, error) {
 	expectations := map[model.ObjectId]model.Definition{}
 	var expectationOrder []model.ObjectId
 	setExpected := func(id model.ObjectId, def model.Definition) {
@@ -803,12 +810,13 @@ func (e *engine) verify(ctx context.Context, session *engineSession,
 			}
 		}
 	}
-	if len(expectations) == 0 && len(droppedTargets) == 0 {
-		return nil
+	if len(expectations) == 0 && len(droppedTargets) == 0 &&
+		(len(applied) == 0 || len(unexpected) == 0) {
+		return unexpected, nil
 	}
 	after, err := session.readActual(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var remaining []model.Difference
 	for _, id := range expectationOrder {
@@ -832,11 +840,14 @@ func (e *engine) verify(ctx context.Context, session *engineSession,
 		}
 	}
 	if len(remaining) > 0 {
-		return NewVerificationError(fmt.Sprintf(
+		return nil, NewVerificationError(fmt.Sprintf(
 			"namespace '%s': %d object(s) did not converge after apply: %s",
 			e.namespace, len(remaining), joinDifferenceIDs(remaining)), remaining)
 	}
-	return nil
+	if len(unexpected) == 0 {
+		return nil, nil
+	}
+	return unexpectedDifferences(differDiff(e.effectiveActual(after, desired), desired, session.dialect)), nil
 }
 
 func joinDifferenceIDs(diffs []model.Difference) string {
@@ -922,9 +933,9 @@ func sameChange(a, b model.PlannedChange) bool {
 	return bytes.Equal(one, two)
 }
 
-func unexpectedDifferences(plan *model.ReconcilePlan) []model.Difference {
+func unexpectedDifferences(differences []model.Difference) []model.Difference {
 	var out []model.Difference
-	for _, d := range plan.Differences {
+	for _, d := range differences {
 		if d.Type == model.DifferenceUnexpected {
 			out = append(out, d)
 		}
@@ -944,10 +955,10 @@ func (e *engine) unsupportedDifferences(plan *model.ReconcilePlan) []model.Diffe
 }
 
 // logUnexpectedAndUnsupported emits the WARNING logs of spec 3.3 and 5.5:
-// unexpected objects and, under a REPORT unsupported policy, each
-// UNSUPPORTED difference.
-func (e *engine) logUnexpectedAndUnsupported(unexpected, unsupported []model.Difference) {
-	for _, d := range unexpected {
+// the unexpected objects that are still there and, under a REPORT unsupported
+// policy, each UNSUPPORTED difference.
+func (e *engine) logUnexpectedAndUnsupported(left, unsupported []model.Difference) {
+	for _, d := range left {
 		warnf("namespace '%s': unexpected object %s is not in the desired state and was left unchanged",
 			e.namespace, d.ID)
 	}

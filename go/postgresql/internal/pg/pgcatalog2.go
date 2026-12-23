@@ -668,7 +668,7 @@ func (d *catalogData) loadOther(ctx context.Context, conn spi.Conn) error {
 		if err != nil {
 			return err
 		}
-		d.define(pid, "privileges="+acl, map[string]string{AttrGrantTarget: gt})
+		d.define(pid, "privileges="+acl, grantAttributes(gt, r["is_default"]))
 		d.dep(&pid, target)
 	}
 	// schema-scoped default privileges (pg_default_acl) — future
@@ -785,8 +785,7 @@ func (d *catalogData) loadOther(ctx context.Context, conn spi.Conn) error {
 			continue
 		}
 		d.define(model.ObjectId{Kind: model.KindPrivileges, Name: "<namespace>"},
-			"privileges="+acl, map[string]string{
-				AttrGrantTarget: "SCHEMA ${namespace}"})
+			"privileges="+acl, grantAttributes("SCHEMA ${namespace}", r["is_default"]))
 	}
 	// publication bindings on namespace tables (the publication itself
 	// is a cluster-level reference, 4.1; the FOR TABLE edge is the
@@ -1788,4 +1787,14 @@ func (d *catalogData) tableDumpStatements(id model.ObjectId, table *objData) ([]
 		}
 	}
 	return statements, nil
+}
+
+// grantAttributes holds the attributes of the grants on target, marked when
+// they are only the defaults.
+func grantAttributes(target string, isDefault any) map[string]string {
+	attributes := map[string]string{AttrGrantTarget: target}
+	if boolOf(isDefault) {
+		attributes[spi.ImplicitAttribute] = "true"
+	}
+	return attributes
 }

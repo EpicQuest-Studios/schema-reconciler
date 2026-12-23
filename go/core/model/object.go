@@ -5,8 +5,8 @@ package model
 // Attributes carry dialect-specific details such as a column's type or
 // nullability, for display and diagnostics — informational only, never
 // compared. Comparison uses Definition only. The only attributes the core
-// reads are the markers spi.ExternalDependentAttribute (5.8.3) and
-// spi.ContentComparedAttribute (5.4).
+// reads are the markers spi.ExternalDependentAttribute (5.8.3),
+// spi.ContentComparedAttribute (5.4) and spi.ImplicitAttribute (5.5).
 type SchemaObject struct {
 	ID         ObjectId
 	Definition Definition

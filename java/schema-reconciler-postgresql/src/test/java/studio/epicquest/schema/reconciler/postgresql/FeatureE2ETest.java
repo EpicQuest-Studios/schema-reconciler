@@ -11,12 +11,18 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
+import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -615,6 +621,68 @@ class FeatureE2ETest {
                 drop(ns);
             }
         }
+    }
+
+    private record Left(String before, String after, List<String> left) { }
+
+    @Test
+    void theWarningNamesOnlyUnexpectedObjectsThatAreStillThere() throws Exception {
+        for (final var c : List.of(
+                new Left("GRANT USAGE ON SCHEMA ${namespace} TO pg_monitor; CREATE TABLE t (v int); "
+                                + "CREATE VIEW w AS SELECT 1 AS a; CREATE SEQUENCE q; "
+                                + "CREATE TYPE e AS ENUM ('a'); "
+                                + "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; "
+                                + "GRANT SELECT ON t, w, q TO PUBLIC; GRANT USAGE ON TYPE e TO pg_monitor; "
+                                + "GRANT EXECUTE ON FUNCTION f() TO pg_monitor; CREATE TABLE gone (c int); "
+                                + "CREATE VIEW s AS SELECT 1 AS a",
+                        "CREATE TABLE t (v int); CREATE VIEW w AS SELECT 1 AS a; CREATE SEQUENCE q; "
+                                + "CREATE TYPE e AS ENUM ('a'); "
+                                + "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", List.of("VIEW s")),
+                new Left("CREATE TABLE t (v int, k int); CREATE INDEX i ON t (k); GRANT SELECT ON t TO PUBLIC",
+                        "-- @reconciler rename TABLE t -> u\nCREATE TABLE u (v int, k int)", List.of("INDEX u.i")))) {
+            final var ns = namespace();
+            try {
+                reconciler(ns, c.before()).build().reconcile();
+                final var pruning = reconciler(ns, c.after()).policy(ReconcilePolicy.defaults()
+                                .withPrune(true).withDestructive(Decision.APPLY))
+                        .pruneFilter(id -> !Set.of("s", "i").contains(id.name())).build();
+                for (final var outcome : List.of(ReconcileOutcome.RECONCILED, ReconcileOutcome.UP_TO_DATE)) {
+                    assertEquals(c.left(), warnedAbout(() ->
+                            assertEquals(outcome, pruning.reconcile().outcome())));
+                }
+            } finally {
+                drop(ns);
+            }
+        }
+    }
+
+    /** The unexpected objects that a run warns about. */
+    private static List<String> warnedAbout(Runnable run) {
+        final var logger = Logger.getLogger("studio.epicquest.schema.reconciler");
+        final var left = new ArrayList<String>();
+        final var handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                final var message = Pattern.compile("unexpected object (.*) is not")
+                        .matcher(new SimpleFormatter().formatMessage(record));
+                if (message.find()) {
+                    left.add(message.group(1));
+                }
+            }
+
+            @Override
+            public void flush() { }
+
+            @Override
+            public void close() { }
+        };
+        logger.addHandler(handler);
+        try {
+            run.run();
+        } finally {
+            logger.removeHandler(handler);
+        }
+        return left;
     }
 
     /** {@code changes} is 0 where the number does not matter. */

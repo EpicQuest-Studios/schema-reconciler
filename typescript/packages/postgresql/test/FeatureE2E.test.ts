@@ -559,6 +559,40 @@ describe("FeatureE2ETest", {
         }
     });
 
+    it("the warning names only unexpected objects that are still there", async t => {
+        const warn = t.mock.method(console, "warn", () => {});
+        for (const [before, after, left] of [
+            ["GRANT USAGE ON SCHEMA ${namespace} TO pg_monitor; CREATE TABLE t (v int); "
+                    + "CREATE VIEW w AS SELECT 1 AS a; CREATE SEQUENCE q; "
+                    + "CREATE TYPE e AS ENUM ('a'); "
+                    + "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; "
+                    + "GRANT SELECT ON t, w, q TO PUBLIC; GRANT USAGE ON TYPE e TO pg_monitor; "
+                    + "GRANT EXECUTE ON FUNCTION f() TO pg_monitor; CREATE TABLE gone (c int); "
+                    + "CREATE VIEW s AS SELECT 1 AS a",
+                "CREATE TABLE t (v int); CREATE VIEW w AS SELECT 1 AS a; CREATE SEQUENCE q; "
+                    + "CREATE TYPE e AS ENUM ('a'); "
+                    + "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", ["VIEW s"]],
+            ["CREATE TABLE t (v int, k int); CREATE INDEX i ON t (k); GRANT SELECT ON t TO PUBLIC",
+                "-- @reconciler rename TABLE t -> u\nCREATE TABLE u (v int, k int)", ["INDEX u.i"]],
+        ] as const) {
+            const ns = await namespace();
+            try {
+                await reconciler(ns, before).build().reconcile();
+                for (const outcome of [ReconcileOutcome.RECONCILED, ReconcileOutcome.UP_TO_DATE]) {
+                    warn.mock.resetCalls();
+                    const report = await reconciler(ns, after, ReconcilePolicy.defaults().withPrune(true)
+                            .withDestructive(Decision.APPLY))
+                            .pruneFilter(id => id.name !== "s" && id.name !== "i").build().reconcile();
+                    assert.equal(report.outcome, outcome);
+                    assert.deepEqual(warn.mock.calls.flatMap(c =>
+                            /unexpected object (.*) is not/.exec(String(c.arguments[0]))?.[1] ?? []), left);
+                }
+            } finally {
+                await drop(ns);
+            }
+        }
+    });
+
     it("a renamed index is not built again", async () => {
         for (const [before, after, from, to, changes] of [
             ["CREATE TABLE t (a int); CREATE INDEX i ON t (a)",

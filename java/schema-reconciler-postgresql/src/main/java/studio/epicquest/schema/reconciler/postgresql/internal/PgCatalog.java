@@ -2090,7 +2090,7 @@ public final class PgCatalog {
                                     .toLowerCase(Locale.ROOT) + ")");
                         }
                         define(pid, "privileges=" + acl,
-                                Map.of(GRANT_TARGET, grantTarget(target)));
+                                grantAttributes(grantTarget(target), rs.getBoolean("is_default")));
                         dep(pid, target);
                     }
                 }
@@ -2197,7 +2197,7 @@ public final class PgCatalog {
                         }
                         define(new ObjectId(ObjectKind.PRIVILEGES, "<namespace>"),
                                 "privileges=" + acl,
-                                Map.of(GRANT_TARGET, "SCHEMA ${namespace}"));
+                                grantAttributes("SCHEMA ${namespace}", rs.getBoolean("is_default")));
                     }
                 }
             }
@@ -2531,6 +2531,12 @@ public final class PgCatalog {
                 case "T" -> "TYPES";
                 default -> null;
             };
+        }
+
+        /** The attributes of the grants on {@code target}, marked when they are only the defaults. */
+        private static Map<String, String> grantAttributes(String target, boolean isDefault) {
+            return isDefault ? Map.of(GRANT_TARGET, target, Dialect.IMPLICIT_ATTRIBUTE, "true")
+                    : Map.of(GRANT_TARGET, target);
         }
 
         /** The mirrored PRIVILEGES id for a managed target, with the optional

@@ -5,10 +5,13 @@ package postgresql_test
 // concurrent-index phase, and ACL canonicalization of quoted role names.
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -1300,6 +1303,56 @@ func TestFeatureColumnGrantsFollowRecreatedViewsAndRenames(t *testing.T) {
 			}
 			if len(again.Changes) != 0 || !slices.Equal(grants, c.grants) {
 				t.Errorf("changes = %v, grants = %v, want %v", again.Changes, grants, c.grants)
+			}
+		})
+	}
+}
+
+func TestFeatureWarningNamesOnlyUnexpectedObjectsThatAreStillThere(t *testing.T) {
+	requireDB(t)
+	defer log.SetOutput(log.Writer())
+	for _, c := range []struct {
+		before, after string
+		left          []string
+	}{
+		{"GRANT USAGE ON SCHEMA ${namespace} TO pg_monitor; CREATE TABLE t (v int); " +
+			"CREATE VIEW w AS SELECT 1 AS a; CREATE SEQUENCE q; " +
+			"CREATE TYPE e AS ENUM ('a'); " +
+			"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; " +
+			"GRANT SELECT ON t, w, q TO PUBLIC; GRANT USAGE ON TYPE e TO pg_monitor; " +
+			"GRANT EXECUTE ON FUNCTION f() TO pg_monitor; CREATE TABLE gone (c int); " +
+			"CREATE VIEW s AS SELECT 1 AS a",
+			"CREATE TABLE t (v int); CREATE VIEW w AS SELECT 1 AS a; CREATE SEQUENCE q; " +
+				"CREATE TYPE e AS ENUM ('a'); " +
+				"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", []string{"VIEW s"}},
+		{"CREATE TABLE t (v int, k int); CREATE INDEX i ON t (k); GRANT SELECT ON t TO PUBLIC",
+			"-- @reconciler rename TABLE t -> u\nCREATE TABLE u (v int, k int)", []string{"INDEX u.i"}},
+	} {
+		t.Run(c.after, func(t *testing.T) {
+			ns := createFeatureNamespace(t)
+			defer dropFeatureNamespace(t, ns)
+			featureOutcome(t, ns, c.before, core.OutcomeReconciled)
+			r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).
+				DesiredState(core.DesiredStateOfScript(c.after)).Dialect(postgresql.Dialect{}).
+				Policy(core.DefaultPolicy().WithPrune(true).WithDestructive(core.DecisionApply)).
+				PruneFilter(func(id model.ObjectId) bool { return id.Name != "s" && id.Name != "i" }).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []core.ReconcileOutcome{core.OutcomeReconciled, core.OutcomeUpToDate} {
+				var output bytes.Buffer
+				log.SetOutput(&output)
+				report, err := r.Reconcile(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var left []string
+				for _, match := range regexp.MustCompile(`unexpected object (.*) is not`).FindAllStringSubmatch(output.String(), -1) {
+					left = append(left, match[1])
+				}
+				if report.Outcome != want || !slices.Equal(left, c.left) {
+					t.Errorf("%s run warned about %v, want %s and %v", report.Outcome, left, want, c.left)
+				}
 			}
 		})
 	}

@@ -42,7 +42,7 @@ final class Differ {
         }
         sorted(actual).stream()
                 .filter(have -> !desired.objects().containsKey(have.id())
-                        && !isExternalDependent(have))
+                        && !isExternalDependent(have) && !isImplicit(have))
                 .map(have -> new Difference(have.id(), DifferenceType.UNEXPECTED,
                         Optional.empty(), Optional.of(have.definition())))
                 .forEach(out::add);
@@ -56,6 +56,10 @@ final class Differ {
 
     private static boolean isExternalDependent(SchemaObject object) {
         return "true".equals(object.attributes().get(Dialect.EXTERNAL_DEPENDENT_ATTRIBUTE));
+    }
+
+    private static boolean isImplicit(SchemaObject object) {
+        return "true".equals(object.attributes().get(Dialect.IMPLICIT_ATTRIBUTE));
     }
 
     private static Optional<Definition> definitionOf(SchemaObject o) {

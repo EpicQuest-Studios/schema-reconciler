@@ -56,6 +56,8 @@ interface RunOutcome {
     readonly outcome: ReconcileOutcome;
     readonly applied: readonly PlannedChange[];
     readonly reported: readonly PlannedChange[];
+    /** The unexpected objects that are still there after the run. */
+    readonly left: readonly Difference[];
 }
 
 /** Whether a lock timeout is anywhere in the error's cause chain. */
@@ -66,6 +68,10 @@ function isLockTimeout(dialect: Dialect, error: unknown): boolean {
         }
     }
     return false;
+}
+
+function unexpected(differences: readonly Difference[]): Difference[] {
+    return differences.filter(d => d.type === DifferenceType.UNEXPECTED);
 }
 
 function warn(message: string): void {
@@ -258,11 +264,11 @@ export class Engine {
             const outcome = await this.applyAndVerify(session, built.plan, evaluation,
                     built.coveredByParent, clock, desired, attempt);
             await session.commit();
-            const unexpected = this.unexpected(built.plan);
+            const listed = unexpected(built.plan.differences);
             const unsupported = this.unsupported(built.plan);
-            this.logUnexpectedAndUnsupported(unexpected, unsupported);
+            this.logUnexpectedAndUnsupported(outcome.left, unsupported);
             return new ReconcileReport(outcome.outcome, built.plan, outcome.applied,
-                    outcome.reported, unexpected, unsupported,
+                    outcome.reported, listed, unsupported,
                     Duration.ofMillis(performance.now() - start), clock.snapshot());
         } catch (e) {
             if (e instanceof SchemaReconcilerException) {
@@ -362,11 +368,11 @@ export class Engine {
             const outcome = await this.applyAndVerify(session, plan, evaluation,
                     covered, clock, desired, attempt);
             await session.commit();
-            const unexpected = this.unexpected(plan);
+            const listed = unexpected(plan.differences);
             const unsupported = this.unsupported(plan);
-            this.logUnexpectedAndUnsupported(unexpected, unsupported);
+            this.logUnexpectedAndUnsupported(outcome.left, unsupported);
             return new ReconcileReport(outcome.outcome, plan, outcome.applied,
-                    outcome.reported, unexpected, unsupported,
+                    outcome.reported, listed, unsupported,
                     Duration.ofMillis(performance.now() - start), clock.snapshot());
         } catch (e) {
             if (e instanceof SchemaReconcilerException) {
@@ -423,6 +429,7 @@ export class Engine {
         const applied: PlannedChange[] = [];
         const reported: PlannedChange[] = [];
         const deferred: PlannedChange[] = [];
+        let left: readonly Difference[] = unexpected(plan.differences);
         await session.bindNamespace();
         await session.boundLockWaits();
         const anyApply = plan.changes.some(change =>
@@ -468,7 +475,7 @@ export class Engine {
         }
         const verifyStart = clock.now();
         try {
-            await this.verify(session, applied, coveredByParent, desired);
+            left = await this.verify(session, applied, coveredByParent, desired, left);
         } finally {
             clock.verify = clock.since(verifyStart);
         }
@@ -488,8 +495,8 @@ export class Engine {
                     // a dialect may read its snapshot under transaction-scoped settings
                     await session.autoCommit(false);
                     try {
-                        await this.verify(session, applied.slice(phase1Count),
-                                coveredByParent, desired);
+                        left = await this.verify(session, applied.slice(phase1Count),
+                                coveredByParent, desired, left);
                         await session.commit();
                         await session.autoCommit(true);
                     } finally {
@@ -508,7 +515,7 @@ export class Engine {
                 ? (plan.changes.length === 0 ? ReconcileOutcome.UP_TO_DATE
                         : ReconcileOutcome.REPORTED_ONLY)
                 : ReconcileOutcome.RECONCILED;
-        return { outcome, applied, reported };
+        return { outcome, applied, reported, left };
     }
 
     /**
@@ -606,9 +613,13 @@ export class Engine {
         }
     }
 
+    /**
+     * Checks that the applied changes had their effect. Returns which of the
+     * unexpected objects are still there, under their current names.
+     */
     private async verify(session: Session, applied: readonly PlannedChange[],
-                         coveredByParent: Coverage,
-                         desired: SchemaSnapshot): Promise<void> {
+                         coveredByParent: Coverage, desired: SchemaSnapshot,
+                         unexpectedBefore: readonly Difference[]): Promise<readonly Difference[]> {
         const expectations = new ObjectMap<Definition>();
         const droppedTargets: ObjectId[] = [];
         for (const change of applied) {
@@ -630,8 +641,9 @@ export class Engine {
                 }
             }
         }
-        if (expectations.size === 0 && droppedTargets.length === 0) {
-            return;
+        if (expectations.size === 0 && droppedTargets.length === 0
+                && (applied.length === 0 || unexpectedBefore.length === 0)) {
+            return unexpectedBefore;
         }
         const after = await session.readActual();
         const remaining: Difference[] = [];
@@ -657,6 +669,8 @@ export class Engine {
                     + remaining.map(d => d.id.toString()).join(", "),
                     [...remaining]);
         }
+        return unexpectedBefore.length === 0 ? unexpectedBefore
+                : unexpected(Differ.diff(this.effectiveActual(after, desired), desired, session.dialect));
     }
 
     private verifyPlan(plan: ReconcilePlan, dialect: Dialect, actual: SchemaSnapshot): void {
@@ -704,22 +718,19 @@ export class Engine {
         return computed.coveredByParent;
     }
 
-    private unexpected(plan: ReconcilePlan): Difference[] {
-        return plan.differences.filter(d => d.type === DifferenceType.UNEXPECTED);
-    }
-
     private unsupported(plan: ReconcilePlan): Difference[] {
         return plan.differences.filter(d => d.type === DifferenceType.UNSUPPORTED
                 && this.policy.unsupportedDecision(d) === Decision.REPORT);
     }
 
     /**
-     * The WARNING logs of spec 3.3 and 5.5: unexpected objects and, under a
-     * REPORT unsupported policy, each UNSUPPORTED difference.
+     * The WARNING logs of spec 3.3 and 5.5: the unexpected objects that are
+     * still there and, under a REPORT unsupported policy, each UNSUPPORTED
+     * difference.
      */
-    private logUnexpectedAndUnsupported(unexpected: readonly Difference[],
+    private logUnexpectedAndUnsupported(left: readonly Difference[],
                                         unsupported: readonly Difference[]): void {
-        for (const d of unexpected) {
+        for (const d of left) {
             warn("namespace '" + this.namespace + "': unexpected object " + d.id
                     + " is not in the desired state and was left unchanged");
         }

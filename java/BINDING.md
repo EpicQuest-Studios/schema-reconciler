@@ -387,6 +387,7 @@ public interface Dialect {
     /** Marker attributes read by the core (never part of equality). */
     String EXTERNAL_DEPENDENT_ATTRIBUTE = "externalDependent";
     String CONTENT_COMPARED_ATTRIBUTE = "contentCompared";
+    String IMPLICIT_ATTRIBUTE = "implicit";
 
     /** Stable identifier, e.g. "postgresql". */
     String id();

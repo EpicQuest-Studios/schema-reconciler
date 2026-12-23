@@ -8,7 +8,7 @@ import (
 )
 
 // Marker attribute keys a dialect sets on snapshot objects (spec 4.2, 5.4,
-// 5.8.3).
+// 5.5, 5.8.3).
 const (
 	// ExternalDependentAttribute marks a snapshot object that lives outside
 	// the snapshot's own namespace: a dependent detected from catalog
@@ -22,6 +22,11 @@ const (
 	// definition, the core reports no UNSUPPORTED difference for it (5.4);
 	// without the marker an unsupported object is always reported.
 	ContentComparedAttribute = "contentCompared"
+
+	// ImplicitAttribute marks an object that only spells out the database's
+	// defaults, such as grants that were taken back. The core reports no
+	// UNEXPECTED difference for it (5.5): there is nothing to remove.
+	ImplicitAttribute = "implicit"
 )
 
 // Dialect is the Service Provider Interface implemented once per database

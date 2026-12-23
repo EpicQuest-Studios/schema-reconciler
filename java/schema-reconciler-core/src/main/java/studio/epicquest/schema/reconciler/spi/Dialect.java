@@ -38,6 +38,13 @@ public interface Dialect {
      */
     String CONTENT_COMPARED_ATTRIBUTE = "contentCompared";
 
+    /**
+     * Attributes key marking an object that only spells out the database's
+     * defaults, such as grants that were taken back. The core reports no
+     * {@code UNEXPECTED} difference for it (5.5): there is nothing to remove.
+     */
+    String IMPLICIT_ATTRIBUTE = "implicit";
+
     /** Stable identifier, for example {@code "postgresql"}. */
     String id();
 
