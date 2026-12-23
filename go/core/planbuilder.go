@@ -346,9 +346,24 @@ func (pb *planBuilder) build(differences []model.Difference) (*builtPlan, error)
 	if err := pb.checkNameCollisions(changes); err != nil {
 		return nil, err
 	}
+	oldNames := map[string]string{}
+	for _, hint := range renamed {
+		if hint.From.Parent == "" {
+			oldNames[hint.To.Name] = hint.From.Name
+		}
+	}
+	codes := (&approvalCodes{dialect: pb.dialect, actual: pb.moved, desired: pb.desired,
+		covered: coveredByParent, oldNames: oldNames}).of(changes)
 	ordered, err := pb.orderChanges(changes, renameChanges)
 	if err != nil {
 		return nil, err
+	}
+	for i, c := range ordered {
+		// only the core assigns codes
+		ordered[i].ApprovalCode = ""
+		if c.Safety == model.SafetyDestructive {
+			ordered[i].ApprovalCode = codes[c.Target]
+		}
 	}
 
 	for _, d := range pb.settledByRename {

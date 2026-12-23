@@ -95,7 +95,7 @@ npm test -w @epicquest-studios/schema-reconciler-sqlite
 `npm test` at the workspace root also builds first and runs this package
 together with core, PostgreSQL and TCK tests.
 
-Of the conformance scenarios C-01…C-69, SQLite skips C-10 and
+Of the conformance scenarios C-01…C-70, SQLite skips C-10 and
 C-37…C-67. They cover objects SQLite does not have, such as routines,
 enums, domains, sequences, policies and grants. All others run.
 

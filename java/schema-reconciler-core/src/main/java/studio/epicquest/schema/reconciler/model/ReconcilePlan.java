@@ -84,6 +84,7 @@ public record ReconcilePlan(
         out.put("reason", c.reason());
         out.put("nonTransactional", c.nonTransactional());
         out.put("hazard", hazard);
+        out.put("approvalCode", c.approvalCode().orElse(null));
         return out;
     }
 
@@ -158,7 +159,9 @@ public record ReconcilePlan(
                             Boolean.TRUE.equals(hz.get("rewritesTable")),
                             Boolean.TRUE.equals(hz.get("validatesRows")),
                             requireStrings(notes == null ? List.of() : notes,
-                                    "changes[" + i + "].hazard.notes"))));
+                                    "changes[" + i + "].hazard.notes")),
+                    cc.get("approvalCode") == null ? Optional.empty() : Optional.of(
+                            requireString(cc.get("approvalCode"), "changes[" + i + "].approvalCode"))));
         }
         return new ReconcilePlan(
                 requireString(o.get("targetNamespace"), "targetNamespace"),

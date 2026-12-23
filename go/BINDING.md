@@ -20,7 +20,7 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 | `github.com/EpicQuest-Studios/schema-reconciler/go/core/spi` | `spi` | Dialect SPI, connection abstraction and `database/sql` adapters |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/postgresql` | `postgresql` | PostgreSQL 14+ reference dialect |
 | `github.com/EpicQuest-Studios/schema-reconciler/go/sqlite` | `sqlite` | SQLite 3.37+ dialect and specialized `database/sql` adapters |
-| `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-69 conformance-suite runner |
+| `github.com/EpicQuest-Studios/schema-reconciler/go/tck` | `tck` | C-01 through C-70 conformance-suite runner |
 
 The core and dialects have zero non-standard runtime dependencies. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are test-only dependencies used by the live PostgreSQL and SQLite tests; applications supply the `database/sql` driver appropriate to their database.
 
@@ -82,7 +82,7 @@ The `sqlite` package contains no SQLite driver import. Tests blank-import `moder
 
 `core.NewBuilder()` constructs the single-namespace builder. Setters use Go capitalization: `DataSource`, `Namespace`, `DesiredState`, `Dialect`, `ScratchDataSource`, `Policy`, `LockTimeout`, `StatementTimeout`, `ConcurrentIndexes`, `DDLLockTimeout`, `DDLLockRetries`, `StagedConstraints`, `Rename`, `Retire`, `ExternalPartitions`, `ExternalPartitionsPrefix`, `ExternalPartitionsFunc`, `PruneFilter`, `Hook`, `HookStore`, `Listener` and `Filter`. `Build()` validates configuration and returns `(*SchemaReconciler, error)` without opening a connection.
 
-`ReconcilePolicy.WithDestructiveCategory(category, decision)` and `WithDestructiveObject(id, decision)` narrow the destructive decision. Unlike the other `With...` methods they return `(ReconcilePolicy, error)`, because an unknown category or an invalid object id is rejected. `DestructiveAction` has the values `DestructiveCreate`, `DestructiveAlter`, `DestructiveDrop` and `DestructiveRecreate`. Cancelling the context ends the wait before a lock-timeout retry.
+`ReconcilePolicy.WithDestructiveCategory(category, decision)` and `WithDestructiveObject(id, decision)` narrow the destructive decision, and `WithApprovedChange(code)` approves the one change whose `PlannedChange.ApprovalCode` (empty when absent, set by the core) is `code`. Unlike the other `With...` methods they return `(ReconcilePolicy, error)`, because an unknown category, an invalid object id or a malformed code is rejected. `ApprovedChanges()` returns the codes, sorted. `DestructiveAction` has the values `DestructiveCreate`, `DestructiveAlter`, `DestructiveDrop` and `DestructiveRecreate`. Cancelling the context ends the wait before a lock-timeout retry.
 
 `SchemaReconciler` operations are `Plan(ctx)`, `PlanTimed(ctx)`, `Reconcile(ctx)`, `Apply(ctx, plan)`, `ApplyJSON(ctx, serializedPlan)` and `Dump(ctx)`. `DesiredStateOfScript`, `DesiredStateOfReader` and `DesiredStateOfPath` construct desired state.
 
@@ -102,4 +102,4 @@ The PostgreSQL dialect is `postgresql.Dialect`. Its hook store is constructed wi
 
 ## Conformance
 
-`tck.RunConformanceSuite(t, hooks)` registers scenarios C-01 through C-69 as subtests using the standard `testing` package. `tck.Hooks` supplies the data source, dialect, namespace lifecycle and optional capability hooks. Skips are allowed only for undeclared kinds/capabilities and must be visible as test skips.
+`tck.RunConformanceSuite(t, hooks)` registers scenarios C-01 through C-70 as subtests using the standard `testing` package. `tck.Hooks` supplies the data source, dialect, namespace lifecycle and optional capability hooks. Skips are allowed only for undeclared kinds/capabilities and must be visible as test skips.

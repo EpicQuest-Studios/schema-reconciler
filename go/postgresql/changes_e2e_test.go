@@ -318,6 +318,57 @@ func TestChangeApprovalForOneKindOfChangeDoesNotCoverAnother(t *testing.T) {
 	r.converges("CREATE TABLE t (id int NOT NULL)", object)
 }
 
+// codeOf is the approval code of the change to one object.
+func (r changeRun) codeOf(script, name string) string {
+	r.t.Helper()
+	built, err := r.builder(script, core.DefaultPolicy().WithPrune(true)).Build()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	plan, err := built.Plan(context.Background())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for _, c := range plan.Changes {
+		if c.Target.Name == name {
+			return c.ApprovalCode
+		}
+	}
+	r.t.Fatalf("no change of %s", name)
+	return ""
+}
+
+func approvingCode(t *testing.T, p core.ReconcilePolicy, code string) core.ReconcilePolicy {
+	t.Helper()
+	out, err := p.WithApprovedChange(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestChangeApprovalCodeOfARefilledViewDependsOnTheViewThatChanged(t *testing.T) {
+	r := newChangeRun(t)
+	script := func(typ string) string {
+		return "CREATE TABLE t (id int); CREATE VIEW v AS SELECT id::" + typ + " AS id FROM t;" +
+			" CREATE MATERIALIZED VIEW m AS SELECT id FROM v"
+	}
+	r.converges(script("int"), core.DefaultPolicy())
+	approved := approvingCode(t, core.DefaultPolicy(), r.codeOf(script("bigint"), "m"))
+	r.refused(script("text"), approved, core.ErrPolicyViolation)
+	r.converges(script("bigint"), approved)
+}
+
+func TestChangeApprovalCodeAllowsItsDropNextToARenameAndNothingMore(t *testing.T) {
+	r := newChangeRun(t)
+	r.setup("CREATE TABLE old (id int, gone int, kept int)")
+	rename := "-- @reconciler rename TABLE old -> t\n-- @reconciler rename COLUMN old.id -> t.key\n"
+	script := rename + "CREATE TABLE t (key int, kept int)"
+	approved := approvingCode(t, core.DefaultPolicy().WithPrune(true), r.codeOf(script, "gone"))
+	r.refused(rename+"CREATE TABLE t (key int)", approved, core.ErrPolicyViolation)
+	r.converges(script, approved)
+}
+
 // ---- DDL lock timeout -------------------------------------------------
 
 // whileReading runs body while another session holds an ACCESS SHARE lock on t.

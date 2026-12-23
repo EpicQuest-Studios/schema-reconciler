@@ -13,7 +13,7 @@ import type { Dialect, SchemaSnapshot, SqlDataSource }
 import { TrackingDataSource } from "./TrackingDataSource.ts";
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-69.
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-70.
  * Where Java subclasses {@code DialectConformanceTest}, TypeScript calls
  * {@link dialectConformanceSuite} with the same hooks: a disposable
  * database plus per-test namespaces. Skips are permitted only for kinds
@@ -86,7 +86,7 @@ export interface ConformanceHooks {
     ownershipRoleTeardownDdl?(): MaybePromise<string | undefined>;
 }
 
-/** Registers the C-01…C-69 scenarios under one {@link describe} block. */
+/** Registers the C-01…C-70 scenarios under one {@link describe} block. */
 export function dialectConformanceSuite(hooks: ConformanceHooks,
         options?: { skip?: boolean | string }): void {
     let namespace = "";
@@ -252,7 +252,7 @@ export function dialectConformanceSuite(hooks: ConformanceHooks,
                 + JSON.stringify(changes.map(c => c.target + " "
                         + c.action + "/" + c.safety)));
 
-    describe("DialectConformanceTest (C-01…C-69)", {
+    describe("DialectConformanceTest (C-01…C-70)", {
         skip: options?.skip ?? false,
     }, () => {
         const dropNamespace = async () => {
@@ -1773,6 +1773,26 @@ CREATE OPERATOR CLASS oc FOR TYPE int USING btree FAMILY fam
             assert.equal(await count("b69"), 2, "the rows must survive");
             assert.equal((await reconciler(script, approve).reconcile()).outcome,
                     ReconcileOutcome.UP_TO_DATE);
+        });
+
+        it("C-70 an approval code allows exactly one destructive change", async (t) => {
+            if (!assumeKind(t, ObjectKind.COLUMN)) { return; }
+            await reconciler("CREATE TABLE a70 (id bigint, gone70 text, kept70 text)").reconcile();
+            await execute("INSERT INTO " + qualified("a70") + " VALUES (1, 'x', 'y')");
+            const prune = ReconcilePolicy.defaults().withPrune(true);
+            const script = "CREATE TABLE a70 (id bigint, kept70 text)";
+            const code = (await reconciler(script, prune).plan()).changes[0]!.approvalCode;
+            assert.match(code ?? "none", /^[0-9a-f]{32}$/);
+            await assert.rejects(reconciler(script, prune).reconcile(), (e: Error) =>
+                    e instanceof PolicyViolationException && e.message.includes(code!));
+            const approved = prune.withApprovedChange(code!);
+            assert.equal((await reconciler(script, approved).reconcile()).outcome,
+                    ReconcileOutcome.RECONCILED);
+            assert.ok(!(await present(column("a70", "gone70"))), "the approved column must be gone");
+            await assert.rejects(reconciler("CREATE TABLE a70 (id bigint)", approved).reconcile(),
+                    PolicyViolationException);
+            assert.ok(await present(column("a70", "kept70")), "the other column must stay");
+            assert.equal(await count("a70"), 1, "the row must survive");
         });
     });
 }

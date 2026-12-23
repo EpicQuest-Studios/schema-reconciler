@@ -1,6 +1,6 @@
 import { Decision } from "../Decision.ts";
 import { PolicyViolationException } from "../PolicyViolationException.ts";
-import type { DestructiveAction, ReconcilePolicy } from "../ReconcilePolicy.ts";
+import type { ReconcilePolicy } from "../ReconcilePolicy.ts";
 import { ChangeAction } from "../model/ChangeAction.ts";
 import { ChangeSafety } from "../model/ChangeSafety.ts";
 import type { Difference } from "../model/Difference.ts";
@@ -13,6 +13,7 @@ import type { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
 import { ObjectMap } from "../model/ObjectMap.ts";
 import { ObjectSet } from "../model/ObjectSet.ts";
 import type { Dialect } from "../spi/Dialect.ts";
+import { byTarget, destructiveAction } from "./ApprovalCodes.ts";
 import { Dependencies } from "./Dependencies.ts";
 import type { Coverage } from "./PlanBuilder.ts";
 
@@ -38,22 +39,14 @@ export class PolicyEvaluator {
 
     evaluate(plan: ReconcilePlan, actual: SchemaSnapshot, desired: SchemaSnapshot,
              covered: Coverage = new ObjectMap()): Evaluation {
-        const byTarget = new ObjectMap<PlannedChange[]>();
-        for (const c of plan.changes) {
-            let list = byTarget.get(c.target);
-            if (list === undefined) {
-                list = [];
-                byTarget.set(c.target, list);
-            }
-            list.push(c);
-        }
-
+        const siblings = byTarget(plan.changes);
         const decisions = new Map<PlannedChange, Decision>();
-        let fail = false;
+        const refused = new Set<string>();
         for (const change of plan.changes) {
-            let decision = this.decisionFor(change, byTarget.get(change.target)!);
+            let decision = this.decisionFor(change, siblings.get(change.target)!);
             // a compound change that also drops columns needs their approval too
-            for (const [id, expected] of covered.get(change.target) ?? []) {
+            for (const [id, expected] of this.isApproved(change) ? []
+                    : covered.get(change.target) ?? []) {
                 if (id.kind === ObjectKind.COLUMN && expected === undefined
                         && !id.equals(change.target)) {
                     decision = stricter(decision, this.policy.destructiveDecision(id, "drop"));
@@ -64,15 +57,22 @@ export class PolicyEvaluator {
             }
             decisions.set(change, decision);
             if (decision === Decision.FAIL) {
-                fail = true;
+                refused.add(this.describe(change, siblings.get(change.target)!));
             }
         }
-        const unsupported = plan.differences.some(d => d.type === DifferenceType.UNSUPPORTED
-                && this.policy.unsupportedDecision(d) === Decision.FAIL);
-        if (fail || unsupported) {
+        for (const d of plan.differences) {
+            if (d.type === DifferenceType.UNSUPPORTED
+                    && this.policy.unsupportedDecision(d) === Decision.FAIL) {
+                refused.add("unsupported " + d.id);
+            }
+        }
+        if (refused.size > 0) {
+            const more = refused.size - MAX_REFUSED;
             throw new PolicyViolationException(
                     "namespace '" + plan.targetNamespace
-                            + "': plan contains changes or unsupported differences mapped to FAIL",
+                            + "': plan contains changes or unsupported differences mapped to FAIL: "
+                            + [...refused].slice(0, MAX_REFUSED).join(", ")
+                            + (more > 0 ? " and " + more + " more" : ""),
                     plan);
         }
 
@@ -114,7 +114,7 @@ export class PolicyEvaluator {
                 if (blocker === undefined) {
                     continue;
                 }
-                for (const half of byTarget.get(change.target) ?? [change]) {
+                for (const half of siblings.get(change.target) ?? [change]) {
                     if (decisions.get(half) === Decision.APPLY) {
                         decisions.set(half, Decision.REPORT);
                         if (!demotedBy.has(half)) {
@@ -129,28 +129,34 @@ export class PolicyEvaluator {
         return { decisions, demotedBy };
     }
 
-    /**
-     * A {@code DESTRUCTIVE} change answers to the object it really affects:
-     * both halves of a recreate share one action, a pair that keeps the object
-     * alters it, and a compound change is approved through its owner.
-     */
+    private isApproved(change: PlannedChange): boolean {
+        return change.approvalCode !== undefined
+                && this.policy.approvedChanges.has(change.approvalCode);
+    }
+
+    /** An approved code decides first; else the entries for the object the change answers for. */
     private decisionFor(change: PlannedChange, siblings: readonly PlannedChange[]): Decision {
         if (change.safety !== ChangeSafety.DESTRUCTIVE) {
             return this.policy.decisionFor(change.safety);
         }
-        const target = this.dialect.approvalTarget?.(change) ?? change.target;
-        const drop = siblings.find(c => c.action === ChangeAction.DROP);
-        let action = change.action.toLowerCase() as DestructiveAction;
-        if (!target.equals(change.target)
-                || (drop !== undefined && this.dialect.keepsObject?.(drop) === true)) {
-            action = "alter";
-        } else if (change.action !== ChangeAction.ALTER && drop !== undefined
-                && siblings.some(c => c.action === ChangeAction.CREATE)) {
-            action = "recreate";
-        }
-        return this.policy.destructiveDecision(target, action);
+        return this.isApproved(change) ? Decision.APPLY : this.policy.destructiveDecision(
+                this.dialect.approvalTarget?.(change) ?? change.target,
+                destructiveAction(this.dialect, change, siblings));
+    }
+
+    /** A refused change in the error message: never its statements. */
+    private describe(change: PlannedChange, siblings: readonly PlannedChange[]): string {
+        const recreated = change.safety === ChangeSafety.DESTRUCTIVE
+                && destructiveAction(this.dialect, change, siblings) === "recreate";
+        return (recreated ? "RECREATE" : change.action) + " " + change.target
+                + (change.isManual ? " (manual: " + change.reason + ")"
+                        : change.approvalCode === undefined ? ""
+                                : " (approval code " + change.approvalCode + ")");
     }
 }
+
+/** How many refused changes and objects the error message names. */
+const MAX_REFUSED = 10;
 
 const STRICTNESS = [Decision.APPLY, Decision.REPORT, Decision.FAIL];
 

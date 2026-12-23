@@ -667,6 +667,69 @@ func TestTableRebuildIsApprovedThroughItsTable(t *testing.T) {
 	}
 }
 
+// approvalCodeOf returns the one approval code of the plan.
+func approvalCodeOf(t *testing.T, db *sql.DB, script string, policy core.ReconcilePolicy) string {
+	t.Helper()
+	r, err := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+		Policy(policy).DesiredState(core.DesiredStateOfScript(script)).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := r.Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codes []string
+	for _, c := range plan.Changes {
+		if c.ApprovalCode != "" {
+			codes = append(codes, c.ApprovalCode)
+		}
+	}
+	if len(codes) != 1 {
+		t.Fatalf("codes = %v, want one", codes)
+	}
+	return codes[0]
+}
+
+func TestAnApprovalCodeAllowsOneRebuildAndNoLaterOneOfTheSameTable(t *testing.T) {
+	db := openFileDB(t)
+	mustExec(t, db, "CREATE TABLE t(v TEXT, w TEXT, x TEXT)", "INSERT INTO t VALUES ('007', 'a', 'b')")
+	first := "CREATE TABLE t(v INTEGER, w TEXT)"
+	prune := core.DefaultPolicy().WithPrune(true)
+	approved, err := prune.WithApprovedChange(approvalCodeOf(t, db, first, prune))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the same new table, but it would convert or drop something else as well
+	for _, other := range []string{"CREATE TABLE t(v INTEGER, w INTEGER)", "CREATE TABLE t(v INTEGER)",
+		"CREATE TABLE t(v INTEGER, w TEXT NOT NULL)", "CREATE TABLE t(v INTEGER, w TEXT) STRICT"} {
+		if _, err := approvingRun(t, db, other, approved); !errors.Is(err, core.ErrPolicyViolation) {
+			t.Errorf("%s: err = %v, want ErrPolicyViolation", other, err)
+		}
+	}
+	// the code covers the column that the rebuild drops
+	report, err := approvingRun(t, db, first, approved)
+	if err != nil || !strings.Contains(report.Applied[0].Reason, "drops column x") {
+		t.Fatalf("applied = %v, err = %v", report.Applied, err)
+	}
+	if _, err := approvingRun(t, db, "CREATE TABLE t(v INTEGER, w INTEGER)", approved); !errors.Is(err, core.ErrPolicyViolation) {
+		t.Fatalf("err = %v, want ErrPolicyViolation", err)
+	}
+}
+
+func TestAnApprovalCodeOfARebuildDependsOnTheOldDefinitionOfWhatItChanges(t *testing.T) {
+	seen := map[string]string{}
+	for _, old := range []string{"v TEXT, w TEXT", "v TEXT, w REAL", "v TEXT, w INTEGER", "v TEXT, w TEXT, UNIQUE (w)"} {
+		db := openFileDB(t)
+		mustExec(t, db, "CREATE TABLE t("+old+")")
+		code := approvalCodeOf(t, db, "CREATE TABLE t(v INTEGER, w INTEGER)", core.DefaultPolicy().WithPrune(true))
+		if other, ok := seen[code]; ok {
+			t.Errorf("%q and %q share the code %s", old, other, code)
+		}
+		seen[code] = old
+	}
+}
+
 func TestConstraintDroppedByARebuildIsApprovedThroughItsTable(t *testing.T) {
 	db := openFileDB(t)
 	script := "CREATE TABLE t(a INTEGER, b INTEGER)"

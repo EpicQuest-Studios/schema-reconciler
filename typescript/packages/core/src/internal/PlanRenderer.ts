@@ -42,6 +42,9 @@ export const PlanRenderer = {
             }
             out.push("\n");
             out.push("-- " + change.reason + "\n");
+            if (change.approvalCode !== undefined) {
+                out.push("-- approval code: " + change.approvalCode + "\n");
+            }
             for (const statement of change.statements) {
                 out.push(statement.trim());
                 if (!statement.trimEnd().endsWith(";")) {

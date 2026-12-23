@@ -13,6 +13,8 @@ const DESTRUCTIVE_CATEGORY = new RegExp("^(" + Object.values(ObjectKind)
         .filter(kind => kind !== ObjectKind.OTHER).map(kind => kind.toLowerCase()).join("|")
         + ")(:(create|alter|drop|recreate))?$");
 
+const APPROVAL_CODE = /^[0-9a-f]{32}$/;
+
 /**
  * Policy governing what a plan may do with each safety class of change, and
  * with {@code UNSUPPORTED} differences (spec 3.3). {@code unsupported} governs
@@ -27,7 +29,9 @@ const DESTRUCTIVE_CATEGORY = new RegExp("^(" + Object.values(ObjectKind)
  * {@code destructive} can be narrowed: {@code destructiveObjects} decides for
  * one object, {@code destructiveCategories} for a kind and action
  * ({@code "column:alter"}) or a whole kind ({@code "column"}). The most
- * specific entry wins.
+ * specific entry wins. These approvals stay valid for every later change they
+ * describe. {@code approvedChanges} approves single changes instead, by the
+ * {@code approvalCode} the plan shows, and comes before all of them.
  */
 export class ReconcilePolicy {
     readonly additive: Decision;
@@ -39,6 +43,8 @@ export class ReconcilePolicy {
     readonly prune: boolean;
     /** Overrides of {@code destructive} per {@code <kind>} or {@code <kind>:<action>}. */
     readonly destructiveCategories: ReadonlyMap<string, Decision>;
+    /** The {@code approvalCode} of every change that is approved on its own. */
+    readonly approvedChanges: ReadonlySet<string>;
     private readonly destructiveObjects_: ObjectMap<Decision>;
 
     constructor(additive: Decision, rebuild: Decision, destructive: Decision,
@@ -46,7 +52,8 @@ export class ReconcilePolicy {
                 unsupportedCategories?: ReadonlyMap<string, Decision>,
                 prune = false,
                 destructiveCategories?: ReadonlyMap<string, Decision>,
-                destructiveObjects?: Iterable<readonly [ObjectId, Decision]>) {
+                destructiveObjects?: Iterable<readonly [ObjectId, Decision]>,
+                approvedChanges?: Iterable<string>) {
         for (const [name, v] of Object.entries({ additive, rebuild, destructive, unsupported })) {
             if (v == null) {
                 throw new TypeError(name + " is required");
@@ -72,6 +79,13 @@ export class ReconcilePolicy {
                 throw new TypeError("decision is required");
             }
         }
+        const codes = new Set(approvedChanges ?? []);
+        for (const code of codes) {
+            if (!APPROVAL_CODE.test(code)) {
+                throw new IllegalArgumentError("invalid approval code '" + code
+                        + "', expected 32 lowercase hexadecimal digits");
+            }
+        }
         this.additive = additive;
         this.rebuild = rebuild;
         this.destructive = destructive;
@@ -79,6 +93,7 @@ export class ReconcilePolicy {
         this.unsupportedCategories = categories;
         this.prune = prune;
         this.destructiveCategories = approvals;
+        this.approvedChanges = codes;
         this.destructiveObjects_ = new ObjectMap(
                 [...(destructiveObjects ?? [])].map(([id, d]): [ObjectId, Decision] => [id, d]));
         Object.freeze(this);
@@ -101,7 +116,8 @@ export class ReconcilePolicy {
     private with(changed: Partial<ReconcilePolicy>): ReconcilePolicy {
         const p = { ...this, destructiveObjects: this.destructiveObjects, ...changed };
         return new ReconcilePolicy(p.additive, p.rebuild, p.destructive, p.unsupported,
-                p.unsupportedCategories, p.prune, p.destructiveCategories, p.destructiveObjects);
+                p.unsupportedCategories, p.prune, p.destructiveCategories, p.destructiveObjects,
+                p.approvedChanges);
     }
 
     withAdditive(decision: Decision): ReconcilePolicy {
@@ -133,6 +149,15 @@ export class ReconcilePolicy {
         }
         return this.with({ destructiveObjects: [...this.destructiveObjects_,
                 [id, required(decision)]] });
+    }
+
+    /**
+     * Approves one exact {@code DESTRUCTIVE} change by its
+     * {@code PlannedChange.approvalCode}, whatever the other entries say. A
+     * change from or to another definition has another code.
+     */
+    withApprovedChange(approvalCode: string): ReconcilePolicy {
+        return this.with({ approvedChanges: new Set([...this.approvedChanges, approvalCode]) });
     }
 
     withUnsupported(decision: Decision): ReconcilePolicy {

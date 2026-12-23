@@ -32,12 +32,17 @@ type changeJSON struct {
 	Reason           string       `json:"reason"`
 	NonTransactional bool         `json:"nonTransactional"`
 	Hazard           ChangeHazard `json:"hazard"`
+	ApprovalCode     *string      `json:"approvalCode"`
 }
 
 func changeToJSON(c PlannedChange) changeJSON {
 	statements := c.Statements
 	if statements == nil {
 		statements = []string{}
+	}
+	var approvalCode *string
+	if c.ApprovalCode != "" {
+		approvalCode = &c.ApprovalCode
 	}
 	return changeJSON{
 		Order:            c.Order,
@@ -49,6 +54,7 @@ func changeToJSON(c PlannedChange) changeJSON {
 		Reason:           c.Reason,
 		NonTransactional: c.NonTransactional,
 		Hazard:           c.Hazard,
+		ApprovalCode:     approvalCode,
 	}
 }
 
@@ -204,7 +210,7 @@ func (c PlannedChange) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON reads the change object with the field rules of
 // ReconcilePlan.fromJson: order, target, action, safety, statements and
 // reason are required; expected is a definition string or null; hazard and
-// its members default.
+// its members default, and approvalCode is a string, null or absent.
 func (c *PlannedChange) UnmarshalJSON(data []byte) error {
 	var aux struct {
 		Order            json.Number      `json:"order"`
@@ -216,6 +222,7 @@ func (c *PlannedChange) UnmarshalJSON(data []byte) error {
 		Reason           *string          `json:"reason"`
 		NonTransactional bool             `json:"nonTransactional"`
 		Hazard           *json.RawMessage `json:"hazard"`
+		ApprovalCode     string           `json:"approvalCode"`
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return invalidArgf("%s", err)
@@ -258,6 +265,7 @@ func (c *PlannedChange) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
+	parsed.ApprovalCode = aux.ApprovalCode
 	*c = parsed
 	return nil
 }

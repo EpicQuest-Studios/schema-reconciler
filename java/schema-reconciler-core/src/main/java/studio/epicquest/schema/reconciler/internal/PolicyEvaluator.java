@@ -1,13 +1,13 @@
 package studio.epicquest.schema.reconciler.internal;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import studio.epicquest.schema.reconciler.Decision;
 import studio.epicquest.schema.reconciler.DestructiveAction;
 import studio.epicquest.schema.reconciler.PolicyViolationException;
@@ -34,6 +34,9 @@ final class PolicyEvaluator {
             Map<PlannedChange, Decision> decisions,
             Map<PlannedChange, ObjectId> demotedBy) { }
 
+    /** How many refused changes and objects the error message names. */
+    private static final int MAX_REFUSED = 10;
+
     private final ReconcilePolicy policy;
     private final Dialect dialect;
 
@@ -43,11 +46,10 @@ final class PolicyEvaluator {
     }
 
     Evaluation evaluate(ReconcilePlan plan, SchemaSnapshot actual, SchemaSnapshot desired) {
-        final var byTarget = new HashMap<ObjectId, List<PlannedChange>>();
-        plan.changes().forEach(c -> byTarget.computeIfAbsent(c.target(), k -> new ArrayList<>()).add(c));
+        final var byTarget = ApprovalCodes.byTarget(plan.changes());
 
         final var decisions = new LinkedHashMap<PlannedChange, Decision>();
-        var fail = false;
+        final var refused = new LinkedHashSet<String>();
         for (final var change : plan.changes()) {
             var decision = decisionFor(change, byTarget.get(change.target()));
             if (change.isManual() && decision == Decision.APPLY) {
@@ -55,16 +57,20 @@ final class PolicyEvaluator {
             }
             decisions.put(change, decision);
             if (decision == Decision.FAIL) {
-                fail = true;
+                refused.add(describe(change, byTarget.get(change.target())));
             }
         }
-        final var unsupported = plan.differences().stream()
-                .anyMatch(d -> d.type() == DifferenceType.UNSUPPORTED
-                        && policy.unsupportedDecision(d) == Decision.FAIL);
-        if (fail || unsupported) {
+        plan.differences().stream()
+                .filter(d -> d.type() == DifferenceType.UNSUPPORTED
+                        && policy.unsupportedDecision(d) == Decision.FAIL)
+                .forEach(d -> refused.add("unsupported " + d.id()));
+        if (!refused.isEmpty()) {
+            final var more = refused.size() - MAX_REFUSED;
             throw new PolicyViolationException(
                     "namespace '" + plan.targetNamespace()
-                            + "': plan contains changes or unsupported differences mapped to FAIL",
+                            + "': plan contains changes or unsupported differences mapped to FAIL: "
+                            + refused.stream().limit(MAX_REFUSED).collect(Collectors.joining(", "))
+                            + (more > 0 ? " and " + more + " more" : ""),
                     plan);
         }
 
@@ -115,27 +121,24 @@ final class PolicyEvaluator {
         return new Evaluation(decisions, demotedBy);
     }
 
-    /**
-     * A {@code DESTRUCTIVE} change answers to the object it really affects:
-     * both halves of a recreate share one action, a pair that keeps the object
-     * alters it, and a compound change is approved through its owner.
-     */
+    /** An approved code decides first; else the entries for the object the change answers for. */
     private Decision decisionFor(PlannedChange change, List<PlannedChange> siblings) {
         if (change.safety() != ChangeSafety.DESTRUCTIVE) {
             return policy.decisionFor(change.safety());
         }
-        final var target = dialect.approvalTarget(change);
-        final var drop = siblings.stream().filter(c -> c.action() == ChangeAction.DROP).findFirst();
-        final DestructiveAction action;
-        if (!target.equals(change.target()) || drop.filter(dialect::keepsObject).isPresent()) {
-            action = DestructiveAction.ALTER;
-        } else if (change.action() != ChangeAction.ALTER && drop.isPresent()
-                && siblings.stream().anyMatch(c -> c.action() == ChangeAction.CREATE)) {
-            action = DestructiveAction.RECREATE;
-        } else {
-            action = DestructiveAction.valueOf(change.action().name());
-        }
-        return policy.destructiveDecision(target, action);
+        return change.approvalCode().filter(policy.approvedChanges()::contains).isPresent()
+                ? Decision.APPLY
+                : policy.destructiveDecision(dialect.approvalTarget(change),
+                        ApprovalCodes.action(dialect, change, siblings));
+    }
+
+    /** A refused change in the error message: never its statements. */
+    private String describe(PlannedChange change, List<PlannedChange> siblings) {
+        final var recreated = change.safety() == ChangeSafety.DESTRUCTIVE
+                && ApprovalCodes.action(dialect, change, siblings) == DestructiveAction.RECREATE;
+        return (recreated ? "RECREATE" : change.action().name()) + " " + change.target()
+                + (change.isManual() ? " (manual: " + change.reason() + ")"
+                        : change.approvalCode().map(code -> " (approval code " + code + ")").orElse(""));
     }
 
     private static boolean equalInActual(Difference difference, SchemaSnapshot actual) {

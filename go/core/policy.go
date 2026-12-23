@@ -1,6 +1,9 @@
 package reconciler
 
 import (
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
@@ -17,7 +20,10 @@ import (
 //
 // The destructive decision can be narrowed: DestructiveObjects decides for one
 // object, DestructiveCategories for a kind and action ("column:alter") or a
-// whole kind ("column"). The most specific entry wins.
+// whole kind ("column"). The most specific entry wins. These approvals stay
+// valid for every later change they describe. ApprovedChanges approves single
+// changes instead, by the ApprovalCode the plan shows, and comes before all of
+// them.
 //
 // Build policies from DefaultPolicy or ReportOnlyPolicy and adjust them with
 // the WithXxx methods, or validate a fully specified policy with
@@ -31,7 +37,10 @@ type ReconcilePolicy struct {
 	prune                 bool
 	destructiveCategories map[string]Decision
 	destructiveObjects    map[model.ObjectId]Decision
+	approvedChanges       map[string]struct{}
 }
+
+var approvalCodePattern = regexp.MustCompile("^[0-9a-f]{32}$")
 
 // DestructiveAction is what a DESTRUCTIVE change does to its target (spec 3.3).
 type DestructiveAction string
@@ -137,6 +146,11 @@ func (p ReconcilePolicy) DestructiveObjects() map[model.ObjectId]Decision {
 	return cloneMap(p.destructiveObjects)
 }
 
+// ApprovedChanges are the codes of the changes approved on their own, sorted.
+func (p ReconcilePolicy) ApprovedChanges() []string {
+	return slices.Sorted(maps.Keys(p.approvedChanges))
+}
+
 // cloneMap copies m; unlike maps.Clone it never returns nil.
 func cloneMap[K comparable](m map[K]Decision) map[K]Decision {
 	out := make(map[K]Decision, len(m))
@@ -201,6 +215,30 @@ func (p ReconcilePolicy) WithDestructiveObject(id model.ObjectId, d Decision) (R
 	q := p.copy()
 	q.destructiveObjects[id] = d
 	return q, nil
+}
+
+// WithApprovedChange approves one exact DESTRUCTIVE change by its
+// PlannedChange.ApprovalCode, whatever the other entries say. A change from or
+// to another definition has another code. A malformed code is rejected
+// (ErrInvalidArgument).
+func (p ReconcilePolicy) WithApprovedChange(approvalCode string) (ReconcilePolicy, error) {
+	if !approvalCodePattern.MatchString(approvalCode) {
+		return ReconcilePolicy{}, model.InvalidArgumentErrorf(
+			"invalid approval code '%s', expected 32 lowercase hexadecimal digits", approvalCode)
+	}
+	q := p.copy()
+	q.approvedChanges = maps.Clone(p.approvedChanges)
+	if q.approvedChanges == nil {
+		q.approvedChanges = map[string]struct{}{}
+	}
+	q.approvedChanges[approvalCode] = struct{}{}
+	return q, nil
+}
+
+// approves reports whether the change is approved by its own code.
+func (p ReconcilePolicy) approves(change model.PlannedChange) bool {
+	_, ok := p.approvedChanges[change.ApprovalCode]
+	return ok
 }
 
 // WithUnsupported returns a copy with the unsupported decision replaced;

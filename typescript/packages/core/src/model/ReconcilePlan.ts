@@ -95,6 +95,7 @@ export class ReconcilePlan {
                     validatesRows: c.hazard.validatesRows,
                     notes: [...c.hazard.notes],
                 },
+                approvalCode: c.approvalCode ?? null,
             })),
         });
     }
@@ -152,7 +153,9 @@ export class ReconcilePlan {
                             hz["rewritesTable"] === true,
                             hz["validatesRows"] === true,
                             requireStrings(hz["notes"] ?? [],
-                                    "changes[" + i + "].hazard.notes")));
+                                    "changes[" + i + "].hazard.notes")),
+                    cc["approvalCode"] == null ? undefined
+                            : requireString(cc["approvalCode"], "changes[" + i + "].approvalCode"));
         });
         return new ReconcilePlan(
                 requireString(o["targetNamespace"], "targetNamespace"),

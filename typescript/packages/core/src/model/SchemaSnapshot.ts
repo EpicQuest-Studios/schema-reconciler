@@ -47,16 +47,17 @@ export class SchemaSnapshot {
         ids.sort(ObjectIds.ORDER);
         const digest = createHash("sha256");
         for (const id of ids) {
-            put(digest, id.kind);
-            put(digest, id.parent ?? "");
-            put(digest, id.name);
-            put(digest, objects.get(id)!.definition.canonical);
+            putField(digest, id.kind);
+            putField(digest, id.parent ?? "");
+            putField(digest, id.name);
+            putField(digest, objects.get(id)!.definition.canonical);
         }
         return digest.digest("hex");
     }
 }
 
-function put(digest: Hash, field: string): void {
+/** One length-prefixed field of the format in spec 5.7. */
+export function putField(digest: Hash, field: string): void {
     const bytes = Buffer.from(field, "utf8");
     digest.update(bytes.length.toString(), "ascii");
     digest.update(":");

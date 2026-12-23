@@ -146,7 +146,8 @@ public record ReconcilePolicy(
         Map<String, Decision> unsupportedCategories,// per-category overrides; APPLY is not permitted
         boolean prune,                              // default false; opt-in DROP for UNEXPECTED objects
         Map<String, Decision> destructiveCategories,// overrides destructive per <kind> or <kind>:<action>
-        Map<ObjectId, Decision> destructiveObjects) {// overrides destructive per object
+        Map<ObjectId, Decision> destructiveObjects,// overrides destructive per object
+        Set<String> approvedChanges) {              // approval codes of single DESTRUCTIVE changes
 
     public static ReconcilePolicy defaults() { ... }
     public static ReconcilePolicy reportOnly() { ... }  // REPORT for every class, prune = false
@@ -154,10 +155,11 @@ public record ReconcilePolicy(
     public ReconcilePolicy withDestructive(Decision decision) { ... }
     public ReconcilePolicy withDestructiveCategory(String category, Decision decision) { ... }
     public ReconcilePolicy withDestructiveObject(ObjectId id, Decision decision) { ... }
+    public ReconcilePolicy withApprovedChange(String approvalCode) { ... }
     public Decision destructiveDecision(ObjectId target, DestructiveAction action) { ... }
     public ReconcilePolicy withUnsupportedCategory(String category, Decision decision) { ... }
     public ReconcilePolicy withPrune(boolean prune) { ... }
-    // with... for each component; the shorter 0.11 constructors remain
+    // with... for each component; the shorter constructors of earlier versions remain
 }
 
 public enum DestructiveAction { CREATE, ALTER, DROP, RECREATE }
@@ -353,7 +355,8 @@ public record PlannedChange(
         Optional<Definition> expected,      // definition the target must have after apply; empty for DROP changes and changes against unexpected objects
         String reason,                      // human-readable cause, e.g. "definition drift", "dependency of <id>"
         boolean nonTransactional,           // true when change must run post-commit with autoCommit=true (e.g. CONCURRENTLY)
-        ChangeHazard hazard) { }            // estimated lock/rewrite/validation hazard metadata
+        ChangeHazard hazard,                // estimated lock/rewrite/validation hazard metadata
+        Optional<String> approvalCode) { }  // identifies this exact change (SPEC.md 5.7); set by the core; the shorter constructors leave it empty
 
 public record ReconcilePlan(
         String targetNamespace,
@@ -560,7 +563,7 @@ The PostgreSQL implementation is `studio.epicquest.schema.reconciler.postgresql.
 
 ## Conformance suite
 
-`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-69 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
+`studio.epicquest.schema:schema-reconciler-tck` provides the abstract JUnit Jupiter class `studio.epicquest.schema.reconciler.tck.DialectConformanceTest`. A dialect implementation supplies a disposable database and lifecycle hooks in a subclass; the scenarios are C-01 through C-70 of the root specification. `TrackingDataSource` supports session-leak assertions. Skips are allowed only for undeclared kinds/capabilities and must be reported.
 
 ## Compatibility
 

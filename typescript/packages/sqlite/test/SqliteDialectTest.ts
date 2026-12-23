@@ -750,6 +750,41 @@ test("a constraint dropped by a rebuild is approved through its table", async ()
             .withDestructiveCategory("table:alter", Decision.APPLY)).reconcile()).outcome, "RECONCILED");
 });
 
+/** The one approval code of a plan. */
+async function approvalCode(ds: SqliteDataSource, script: string, policy: ReconcilePolicy): Promise<string> {
+    const codes = (await approving(ds, script, policy).plan()).changes
+            .flatMap(c => c.approvalCode === undefined ? [] : [c.approvalCode]);
+    assert.equal(codes.length, 1);
+    return codes[0]!;
+}
+
+test("an approval code allows one rebuild and no later one of the same table", async () => {
+    const ds = await seeded("CREATE TABLE t(v TEXT, w TEXT, x TEXT); INSERT INTO t VALUES ('007', 'a', 'b')");
+    const first = "CREATE TABLE t(v INTEGER, w TEXT)";
+    const prune = ReconcilePolicy.defaults().withPrune(true);
+    const approved = prune.withApprovedChange(await approvalCode(ds, first, prune));
+    // the same new table, but it would convert or drop something else as well
+    for (const other of ["CREATE TABLE t(v INTEGER, w INTEGER)", "CREATE TABLE t(v INTEGER)",
+            "CREATE TABLE t(v INTEGER, w TEXT NOT NULL)", "CREATE TABLE t(v INTEGER, w TEXT) STRICT"]) {
+        assert.ok(await thrown(approving(ds, other, approved).reconcile())
+                instanceof PolicyViolationException, other);
+    }
+    // the code covers the column that the rebuild drops
+    assert.match((await approving(ds, first, approved).reconcile()).applied[0]!.reason, /drops column x/);
+    const refused = await thrown(approving(ds, "CREATE TABLE t(v INTEGER, w INTEGER)", approved).reconcile());
+    assert.match(refused.message, /ALTER COLUMN t\.w \(approval code [0-9a-f]{32}\)$/);
+});
+
+test("an approval code of a rebuild depends on the old definition of what it changes", async () => {
+    const want = "CREATE TABLE t(v INTEGER, w INTEGER)";
+    const codes = [];
+    for (const old of ["v TEXT, w TEXT", "v TEXT, w REAL", "v TEXT, w INTEGER", "v TEXT, w TEXT, UNIQUE (w)"]) {
+        codes.push(await approvalCode(await seeded("CREATE TABLE t(" + old + ")"), want,
+                ReconcilePolicy.defaults().withPrune(true)));
+    }
+    assert.equal(new Set(codes).size, codes.length, codes.join("\n"));
+});
+
 const GAPS = "CREATE TABLE t(a TEXT, b TEXT); INSERT INTO t VALUES ('x', '1'), ('y', '2'), ('z', '3');"
         + " DELETE FROM t WHERE a = 'x';";
 for (const [name, seed, desired, query, rows] of [

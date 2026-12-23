@@ -50,6 +50,8 @@ public final class PlanRenderer {
             }
             out.append('\n');
             out.append("-- ").append(change.reason()).append('\n');
+            change.approvalCode().ifPresent(
+                    code -> out.append("-- approval code: ").append(code).append('\n'));
             for (final var statement : change.statements()) {
                 out.append(statement.strip());
                 if (!statement.stripTrailing().endsWith(";")) {

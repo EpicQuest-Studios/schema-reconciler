@@ -280,6 +280,37 @@ class ChangesE2ETest {
                 new ObjectId(ObjectKind.COLUMN, "old", "t"), Decision.APPLY));
     }
 
+    /** The approval code of the change to one object. */
+    private String codeOf(String script, String name) {
+        return reconciler(script, DEFAULTS.withPrune(true)).build().plan().changes().stream()
+                .filter(c -> c.target().name().equals(name)).findFirst().orElseThrow()
+                .approvalCode().orElseThrow();
+    }
+
+    private static String refilled(String type) {
+        return "CREATE TABLE t (id int); CREATE VIEW v AS SELECT id::" + type + " AS id FROM t;"
+                + " CREATE MATERIALIZED VIEW m AS SELECT id FROM v";
+    }
+
+    @Test
+    void anApprovalCodeOfARefilledViewDependsOnTheViewThatChanged() {
+        converges(refilled("int"), DEFAULTS);
+        final var approved = DEFAULTS.withApprovedChange(codeOf(refilled("bigint"), "m"));
+        refused(PolicyViolationException.class, refilled("text"), approved);
+        converges(refilled("bigint"), approved);
+    }
+
+    @Test
+    void anApprovalCodeAllowsItsDropNextToARenameAndNothingMore() throws Exception {
+        setup("CREATE TABLE old (id int, gone int, kept int)");
+        final var rename = "-- @reconciler rename TABLE old -> t\n"
+                + "-- @reconciler rename COLUMN old.id -> t.key\n";
+        final var script = rename + "CREATE TABLE t (key int, kept int)";
+        final var approved = DEFAULTS.withPrune(true).withApprovedChange(codeOf(script, "gone"));
+        refused(PolicyViolationException.class, rename + "CREATE TABLE t (key int)", approved);
+        converges(script, approved);
+    }
+
     // ---- DDL lock timeout ---------------------------------------------------
 
     private static final String WIDER = "CREATE TABLE t (id int, extra int)";

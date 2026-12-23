@@ -27,12 +27,21 @@ func evaluatePolicy(d spi.Dialect, policy ReconcilePolicy, plan *model.Reconcile
 		byTarget[c.Target] = append(byTarget[c.Target], i)
 	}
 	decisions := make([]Decision, len(plan.Changes))
-	fail := false
+	var refused []string
+	refuse := func(what string) {
+		if !slices.Contains(refused, what) {
+			refused = append(refused, what)
+		}
+	}
 	for i, change := range plan.Changes {
-		decision := decisionFor(d, policy, plan.Changes, change, byTarget[change.Target])
+		var siblings []model.PlannedChange
+		for _, at := range byTarget[change.Target] {
+			siblings = append(siblings, plan.Changes[at])
+		}
+		decision := decisionFor(d, policy, change, siblings)
 		// a compound change that also drops columns needs their approval too
 		for id, expected := range covered[change.Target] {
-			if id.Kind == model.KindColumn && expected == nil && id != change.Target {
+			if id.Kind == model.KindColumn && expected == nil && id != change.Target && !policy.approves(change) {
 				decision = stricter(decision, policy.DestructiveDecision(id, DestructiveDrop))
 			}
 		}
@@ -41,21 +50,24 @@ func evaluatePolicy(d spi.Dialect, policy ReconcilePolicy, plan *model.Reconcile
 		}
 		decisions[i] = decision
 		if decision == DecisionFail {
-			fail = true
+			refuse(describeRefused(d, change, siblings))
 		}
 	}
-	unsupportedFail := false
 	for _, diff := range plan.Differences {
 		if diff.Type == model.DifferenceUnsupported &&
 			policy.UnsupportedDecision(diff) == DecisionFail {
-			unsupportedFail = true
-			break
+			refuse("unsupported " + diff.ID.String())
 		}
 	}
-	if fail || unsupportedFail {
+	if len(refused) > 0 {
+		more := ""
+		if len(refused) > maxRefused {
+			more = fmt.Sprintf(" and %d more", len(refused)-maxRefused)
+			refused = refused[:maxRefused]
+		}
 		return nil, NewPolicyViolationError(fmt.Sprintf(
-			"namespace '%s': plan contains changes or unsupported differences mapped to FAIL",
-			plan.TargetNamespace), plan)
+			"namespace '%s': plan contains changes or unsupported differences mapped to FAIL: %s%s",
+			plan.TargetNamespace, strings.Join(refused, ", "), more), plan)
 	}
 
 	blocked := model.NewObjectSet()
@@ -143,33 +155,38 @@ func stricter(a, b Decision) Decision {
 	return a
 }
 
-// decisionFor: a DESTRUCTIVE change answers to the object it really affects —
-// both halves of a recreate share one action, a pair that keeps the object
-// alters it, and a compound change is approved through its owner. siblings
-// are the plan indexes of the changes with the same target.
-func decisionFor(d spi.Dialect, policy ReconcilePolicy, changes []model.PlannedChange,
-	change model.PlannedChange, siblings []int) Decision {
+// decisionFor: an approved code decides first, else the entries for the object
+// the change answers for. siblings are the changes with the same target.
+func decisionFor(d spi.Dialect, policy ReconcilePolicy, change model.PlannedChange,
+	siblings []model.PlannedChange) Decision {
 	if change.Safety != model.SafetyDestructive {
 		return policy.DecisionFor(change.Safety)
 	}
-	dropped, created, kept := false, false, false
-	for _, i := range siblings {
-		switch changes[i].Action {
-		case model.ChangeDrop:
-			dropped = true
-			kept = kept || spi.KeepsObject(d, changes[i])
-		case model.ChangeCreate:
-			created = true
-		}
+	if policy.approves(change) {
+		return DecisionApply
 	}
-	target := spi.ApprovalTarget(d, change)
-	action := DestructiveAction(strings.ToLower(change.Action.String()))
-	if target != change.Target || kept {
-		action = DestructiveAlter
-	} else if change.Action != model.ChangeAlter && dropped && created {
-		action = DestructiveRecreate
+	return policy.DestructiveDecision(spi.ApprovalTarget(d, change), destructiveAction(d, change, siblings))
+}
+
+// maxRefused is how many refused changes and objects the error message names.
+const maxRefused = 10
+
+// describeRefused names a refused change in the error message, never its
+// statements.
+func describeRefused(d spi.Dialect, change model.PlannedChange, siblings []model.PlannedChange) string {
+	action := change.Action.String()
+	if change.Safety == model.SafetyDestructive &&
+		destructiveAction(d, change, siblings) == DestructiveRecreate {
+		action = "RECREATE"
 	}
-	return policy.DestructiveDecision(target, action)
+	what := action + " " + change.Target.String()
+	switch {
+	case change.IsManual():
+		return what + " (manual: " + change.Reason + ")"
+	case change.ApprovalCode != "":
+		return what + " (approval code " + change.ApprovalCode + ")"
+	}
+	return what
 }
 
 func equalInActual(difference model.Difference, actual model.SchemaSnapshot) bool {

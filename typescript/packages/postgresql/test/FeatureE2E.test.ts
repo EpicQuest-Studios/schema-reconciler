@@ -1588,6 +1588,38 @@ describe("FeatureE2ETest", {
                 ReconcilePolicy.defaults().withDestructiveCategory("partition:alter", Decision.APPLY));
     }));
 
+    /** The approval code of the change to one object. */
+    async function codeOf(ns: string, script: string, name: string): Promise<string> {
+        const plan = await reconciler(ns, script, ReconcilePolicy.defaults().withPrune(true))
+                .build().plan();
+        return plan.changes.find(c => c.target.name === name)!.approvalCode!;
+    }
+
+    it("an approval code of a refilled view depends on the view that changed",
+            () => inNamespace(async ns => {
+        const script = (type: string) => "CREATE TABLE t (id int);"
+                + " CREATE VIEW v AS SELECT id::" + type + " AS id FROM t;"
+                + " CREATE MATERIALIZED VIEW m AS SELECT id FROM v";
+        await converges(ns, script("int"));
+        const approved = ReconcilePolicy.defaults()
+                .withApprovedChange(await codeOf(ns, script("bigint"), "m"));
+        await rejects(reconciler(ns, script("text"), approved).build().reconcile(),
+                PolicyViolationException);
+        await converges(ns, script("bigint"), approved);
+    }));
+
+    it("an approval code allows its drop next to a rename and nothing more",
+            () => inNamespace(async ns => {
+        await setup(ns, "CREATE TABLE old (id int, gone int, kept int)");
+        const rename = "-- @reconciler rename TABLE old -> t\n-- @reconciler rename COLUMN old.id -> t.key\n";
+        const script = rename + "CREATE TABLE t (key int, kept int)";
+        const prune = ReconcilePolicy.defaults().withPrune(true);
+        const approved = prune.withApprovedChange(await codeOf(ns, script, "gone"));
+        await rejects(reconciler(ns, rename + "CREATE TABLE t (key int)", approved)
+                .build().reconcile(), PolicyViolationException);
+        await converges(ns, script, approved);
+    }));
+
     // ---- 0.12: DDL lock timeout --------------------------------------------
 
     /** Runs `body` while another session holds an ACCESS SHARE lock on `t`. */

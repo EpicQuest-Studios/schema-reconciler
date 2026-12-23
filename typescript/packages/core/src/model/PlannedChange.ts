@@ -15,6 +15,9 @@ import type { ObjectId } from "./ObjectId.ts";
  * @param nonTransactional the change cannot run inside a transaction —
  *        the engine applies it after the transactional phase commits
  * @param hazard lock/rewrite/validation metadata of the statements
+ * @param approvalCode identifies this exact change in
+ *        {@link ReconcilePolicy.withApprovedChange}; set by the core, on
+ *        executable {@code DESTRUCTIVE} changes only
  */
 export class PlannedChange {
     readonly order: number;
@@ -26,11 +29,13 @@ export class PlannedChange {
     readonly reason: string;
     readonly nonTransactional: boolean;
     readonly hazard: ChangeHazard;
+    readonly approvalCode: string | undefined;
 
     constructor(order: number, target: ObjectId, action: ChangeAction,
                 safety: ChangeSafety, statements: readonly string[],
                 expected: Definition | undefined, reason: string,
-                nonTransactional = false, hazard: ChangeHazard = ChangeHazard.NONE) {
+                nonTransactional = false, hazard: ChangeHazard = ChangeHazard.NONE,
+                approvalCode?: string) {
         if (order < 0) {
             throw new IllegalArgumentError("order must not be negative");
         }
@@ -64,6 +69,7 @@ export class PlannedChange {
         this.reason = reason;
         this.nonTransactional = nonTransactional;
         this.hazard = hazard;
+        this.approvalCode = approvalCode;
         Object.freeze(this);
     }
 

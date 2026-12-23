@@ -457,7 +457,7 @@ export class Engine {
                         change = new PlannedChange(change.order, change.target, change.action,
                                 change.safety, change.statements, change.expected,
                                 change.reason + " (blocked by " + blocker + ")",
-                                change.nonTransactional, change.hazard);
+                                change.nonTransactional, change.hazard, change.approvalCode);
                     }
                     reported.push(change);
                     warn("namespace '" + this.namespace + "': change " + change.order

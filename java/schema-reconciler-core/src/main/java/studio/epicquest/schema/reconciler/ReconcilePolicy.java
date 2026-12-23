@@ -2,9 +2,11 @@ package studio.epicquest.schema.reconciler;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import studio.epicquest.schema.reconciler.model.ChangeSafety;
@@ -26,13 +28,17 @@ import studio.epicquest.schema.reconciler.model.ObjectKind;
  * <p>{@code destructive} can be narrowed: {@code destructiveObjects} decides
  * for one object, {@code destructiveCategories} for a kind and action
  * ({@code "column:alter"}) or a whole kind ({@code "column"}). The most
- * specific entry wins.
+ * specific entry wins. These approvals stay valid for every later change they
+ * describe. {@code approvedChanges} approves single changes instead, by the
+ * {@code approvalCode} the plan shows, and comes before all of them.
  *
  * @param prune opt-in deletion of objects absent from the desired state
  *        (spec 5.5)
  * @param destructiveCategories overrides of {@code destructive} per
  *        {@code <kind>} or {@code <kind>:<create|alter|drop|recreate>}
  * @param destructiveObjects overrides of {@code destructive} for single objects
+ * @param approvedChanges the {@code approvalCode} of every change that is
+ *        approved on its own
  */
 public record ReconcilePolicy(
         Decision additive,
@@ -42,12 +48,15 @@ public record ReconcilePolicy(
         Map<String, Decision> unsupportedCategories,
         boolean prune,
         Map<String, Decision> destructiveCategories,
-        Map<ObjectId, Decision> destructiveObjects) {
+        Map<ObjectId, Decision> destructiveObjects,
+        Set<String> approvedChanges) {
 
     private static final Pattern DESTRUCTIVE_CATEGORY = Pattern.compile("("
             + Arrays.stream(ObjectKind.values()).filter(kind -> kind != ObjectKind.OTHER)
                     .map(ReconcilePolicy::lower).collect(Collectors.joining("|"))
             + ")(:(create|alter|drop|recreate))?");
+
+    private static final Pattern APPROVAL_CODE = Pattern.compile("[0-9a-f]{32}");
 
     public ReconcilePolicy {
         Objects.requireNonNull(additive, "additive");
@@ -73,6 +82,21 @@ public record ReconcilePolicy(
         }
         destructiveObjects = Map.copyOf(
                 Objects.requireNonNull(destructiveObjects, "destructiveObjects"));
+        approvedChanges = Set.copyOf(Objects.requireNonNull(approvedChanges, "approvedChanges"));
+        for (final var code : approvedChanges) {
+            if (!APPROVAL_CODE.matcher(code).matches()) {
+                throw new IllegalArgumentException("invalid approval code '" + code
+                        + "', expected 32 lowercase hexadecimal digits");
+            }
+        }
+    }
+
+    public ReconcilePolicy(Decision additive, Decision rebuild, Decision destructive,
+                           Decision unsupported, Map<String, Decision> unsupportedCategories,
+                           boolean prune, Map<String, Decision> destructiveCategories,
+                           Map<ObjectId, Decision> destructiveObjects) {
+        this(additive, rebuild, destructive, unsupported, unsupportedCategories, prune,
+                destructiveCategories, destructiveObjects, Set.of());
     }
 
     public ReconcilePolicy(Decision additive, Decision rebuild, Decision destructive,
@@ -104,17 +128,17 @@ public record ReconcilePolicy(
 
     public ReconcilePolicy withAdditive(Decision decision) {
         return new ReconcilePolicy(decision, rebuild, destructive, unsupported,
-                unsupportedCategories, prune, destructiveCategories, destructiveObjects);
+                unsupportedCategories, prune, destructiveCategories, destructiveObjects, approvedChanges);
     }
 
     public ReconcilePolicy withRebuild(Decision decision) {
         return new ReconcilePolicy(additive, decision, destructive, unsupported,
-                unsupportedCategories, prune, destructiveCategories, destructiveObjects);
+                unsupportedCategories, prune, destructiveCategories, destructiveObjects, approvedChanges);
     }
 
     public ReconcilePolicy withDestructive(Decision decision) {
         return new ReconcilePolicy(additive, rebuild, decision, unsupported,
-                unsupportedCategories, prune, destructiveCategories, destructiveObjects);
+                unsupportedCategories, prune, destructiveCategories, destructiveObjects, approvedChanges);
     }
 
     /**
@@ -125,14 +149,14 @@ public record ReconcilePolicy(
     public ReconcilePolicy withDestructiveCategory(String category, Decision decision) {
         return new ReconcilePolicy(additive, rebuild, destructive, unsupported,
                 unsupportedCategories, prune, with(destructiveCategories, category, decision),
-                destructiveObjects);
+                destructiveObjects, approvedChanges);
     }
 
     /** Overrides {@code destructive} for the changes to one object. */
     public ReconcilePolicy withDestructiveObject(ObjectId id, Decision decision) {
         return new ReconcilePolicy(additive, rebuild, destructive, unsupported,
                 unsupportedCategories, prune, destructiveCategories,
-                with(destructiveObjects, id, decision));
+                with(destructiveObjects, id, decision), approvedChanges);
     }
 
     private static <K> Map<K, Decision> with(Map<K, Decision> map, K key, Decision decision) {
@@ -141,22 +165,34 @@ public record ReconcilePolicy(
         return out;
     }
 
+    /**
+     * Approves one exact {@code DESTRUCTIVE} change by its
+     * {@code PlannedChange.approvalCode}, whatever the other entries say. A
+     * change from or to another definition has another code.
+     */
+    public ReconcilePolicy withApprovedChange(String approvalCode) {
+        final var codes = new HashSet<>(approvedChanges);
+        codes.add(Objects.requireNonNull(approvalCode, "approvalCode"));
+        return new ReconcilePolicy(additive, rebuild, destructive, unsupported,
+                unsupportedCategories, prune, destructiveCategories, destructiveObjects, codes);
+    }
+
     public ReconcilePolicy withUnsupported(Decision decision) {
         return new ReconcilePolicy(additive, rebuild, destructive, decision,
-                unsupportedCategories, prune, destructiveCategories, destructiveObjects);
+                unsupportedCategories, prune, destructiveCategories, destructiveObjects, approvedChanges);
     }
 
     /** Overrides the {@code unsupported} decision for one difference category. */
     public ReconcilePolicy withUnsupportedCategory(String category, Decision decision) {
         return new ReconcilePolicy(additive, rebuild, destructive, unsupported,
                 with(unsupportedCategories, category, decision), prune,
-                destructiveCategories, destructiveObjects);
+                destructiveCategories, destructiveObjects, approvedChanges);
     }
 
     /** Opt-in deletion of {@code UNEXPECTED} objects (spec 5.5). */
     public ReconcilePolicy withPrune(boolean prune) {
         return new ReconcilePolicy(additive, rebuild, destructive, unsupported,
-                unsupportedCategories, prune, destructiveCategories, destructiveObjects);
+                unsupportedCategories, prune, destructiveCategories, destructiveObjects, approvedChanges);
     }
 
     /** The decision governing a change of the given safety class. */

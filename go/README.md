@@ -13,7 +13,7 @@ for what schema reconciliation is and how the engine works.
 | `…/go/core/spi` | Dialect SPI + the `database/sql` adapter (`spi.NewDB`) |
 | `…/go/postgresql` | PostgreSQL 14+ dialect |
 | `…/go/sqlite` | SQLite 3.37+ dialect and `database/sql` session adapters |
-| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-69) |
+| `…/go/tck` | Dialect conformance suite (`testing`, C-01…C-70) |
 
 Zero runtime dependencies — the core and dialects build on `database/sql`
 alone. `github.com/jackc/pgx/v5` and `modernc.org/sqlite` are **test-only**
@@ -134,7 +134,7 @@ the conversion, for example `converts stored values of v from TEXT to INTEGER
 `VARCHAR(50)` to `VARCHAR(100)`, alters no value and runs under the default
 policy; the table is still copied, which takes time on a large one.
 
-Of the conformance scenarios C-01…C-69, SQLite skips C-10 and
+Of the conformance scenarios C-01…C-70, SQLite skips C-10 and
 C-37…C-67. They cover objects SQLite does not have, such as routines,
 enums, domains, sequences, policies and grants. All others run.
 
@@ -162,6 +162,40 @@ side computes the plan itself and refuses the saved one with `ErrStalePlan` unle
 so an edited file never reaches the database. Use the same desired script, library version and planning
 settings (`WithPrune`, `Rename`, `Retire`, `ConcurrentIndexes` and so on) on both sides. What the
 policy approves may differ.
+
+Approve destructive changes. The default policy refuses anything that can lose data. The error names each
+refused change with its approval code, for example `DROP COLUMN orders.note (approval code 3f9a…)`, and so
+does the saved plan. Pass the code to approve that one change:
+
+```go
+policy, err := core.DefaultPolicy().WithPrune(true).
+	WithApprovedChange("<approval code>")
+```
+
+A change from another old definition or to another new one has another code and is refused again. Codes that
+no longer match anything do no harm, so they can stay in the policy. Three limits:
+
+- A code covers definitions, not rows. It does not notice that a table has gained data.
+- An exact repetition of the same change matches the same code again.
+- The namespace is not part of the code, so a code from staging also works in production. To approve a
+  change in one namespace only, set the policy for that namespace only.
+
+To approve exactly one reviewed plan as a whole, save it and apply it as above: it is refused once the
+schema has changed.
+
+Approvals by object, by kind or for everything are *standing*: they also allow every later change that they
+describe.
+
+```go
+note := model.MustObjectId(model.KindColumn, "note", "orders")
+byObject, err := policy.WithDestructiveObject(note, core.DecisionApply)
+byKind, err := policy.WithDestructiveCategory("column:alter", core.DecisionApply)
+everything := policy.WithDestructive(core.DecisionApply)
+```
+
+`WithPrune(true)` drops objects that the script does not mention. Under the default policy that includes indexes, views,
+triggers and, on PostgreSQL, constraints, because they hold no rows of their own; only drops that lose data need approval.
+To limit it, pass a `PruneFilter`, or leave pruning off and name single objects with `Retire`.
 
 Bootstrap a desired-state script from an existing schema (no `DesiredState` needed):
 

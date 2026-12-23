@@ -45,7 +45,7 @@ import studio.epicquest.schema.reconciler.model.SchemaSnapshot;
 import studio.epicquest.schema.reconciler.spi.Dialect;
 
 /**
- * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-69. A dialect
+ * The dialect conformance suite of spec 9.2 — scenarios C-01 to C-70. A dialect
  * is run by subclassing this class and providing a disposable database plus
  * per-test namespaces via the hooks below. Skips are permitted only for kinds
  * absent from {@code supportedKinds()} or undeclared capabilities, and every
@@ -2144,6 +2144,29 @@ public abstract class DialectConformanceTest {
         assertEquals(2, count("b69"), "the rows must survive");
         assertEquals(ReconcileOutcome.UP_TO_DATE,
                 reconciler(script, approve).reconcile().outcome());
+    }
+
+    @Test
+    @DisplayName("C-70 an approval code allows exactly one destructive change")
+    void c70ApprovalCode() throws Exception {
+        assumeKind(ObjectKind.COLUMN);
+        reconciler("CREATE TABLE a70 (id bigint, gone70 text, kept70 text)").reconcile();
+        execute("INSERT INTO " + qualified("a70") + " VALUES (1, 'x', 'y')");
+        final var prune = ReconcilePolicy.defaults().withPrune(true);
+        final var script = "CREATE TABLE a70 (id bigint, kept70 text)";
+        final var code = reconciler(script, prune).plan().changes().get(0)
+                .approvalCode().orElseThrow();
+        final var refused = assertThrows(PolicyViolationException.class,
+                () -> reconciler(script, prune).reconcile());
+        assertTrue(refused.getMessage().contains(code), refused.getMessage());
+        final var approved = prune.withApprovedChange(code);
+        assertEquals(ReconcileOutcome.RECONCILED,
+                reconciler(script, approved).reconcile().outcome());
+        assertFalse(present(column("a70", "gone70")), "the approved column must be gone");
+        assertThrows(PolicyViolationException.class,
+                () -> reconciler("CREATE TABLE a70 (id bigint)", approved).reconcile());
+        assertTrue(present(column("a70", "kept70")), "the other column must stay");
+        assertEquals(1, count("a70"), "the row must survive");
     }
 
     private static PlannedChange edited(PlannedChange c, ChangeSafety safety,

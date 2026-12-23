@@ -140,6 +140,39 @@ so an edited file never reaches the database. Use the same desired script, libra
 settings (`prune`, `rename`, `retire`, `concurrentIndexes` and so on) on both sides. What the
 policy approves may differ.
 
+Approve destructive changes. The default policy refuses anything that can lose data. The error names each
+refused change with its approval code, for example `DROP COLUMN orders.note (approval code 3f9a…)`, and so
+does the saved plan. Pass the code to approve that one change:
+
+```ts
+const policy = ReconcilePolicy.defaults().withPrune(true)
+        .withApprovedChange("<approval code>");
+```
+
+A change from another old definition or to another new one has another code and is refused again. Codes that
+no longer match anything do no harm, so they can stay in the policy. Three limits:
+
+- A code covers definitions, not rows. It does not notice that a table has gained data.
+- An exact repetition of the same change matches the same code again.
+- The namespace is not part of the code, so a code from staging also works in production. To approve a
+  change in one namespace only, set the policy for that namespace only.
+
+To approve exactly one reviewed plan as a whole, save it and apply it as above: it is refused once the
+schema has changed.
+
+Approvals by object, by kind or for everything are *standing*: they also allow every later change that they
+describe.
+
+```ts
+policy.withDestructiveObject(new ObjectId(ObjectKind.COLUMN, "note", "orders"), Decision.APPLY);
+policy.withDestructiveCategory("column:alter", Decision.APPLY);
+policy.withDestructive(Decision.APPLY);
+```
+
+`withPrune(true)` drops objects that the script does not mention. Under the default policy that includes indexes, views,
+triggers and, on PostgreSQL, constraints, because they hold no rows of their own; only drops that lose data need approval.
+To limit it, pass a `pruneFilter`, or leave pruning off and name single objects with `retire`.
+
 Bootstrap a desired-state script from an existing schema (no `desiredState` needed):
 
 ```ts

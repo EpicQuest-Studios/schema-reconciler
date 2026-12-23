@@ -14,6 +14,9 @@ import java.util.Optional;
  * @param nonTransactional the change cannot run inside a transaction —
  *        the engine applies it after the transactional phase commits
  * @param hazard lock/rewrite/validation metadata of the statements
+ * @param approvalCode identifies this exact change in
+ *        {@code ReconcilePolicy.withApprovedChange}; set by the core, on
+ *        executable {@code DESTRUCTIVE} changes only
  */
 public record PlannedChange(
         int order,
@@ -24,7 +27,8 @@ public record PlannedChange(
         Optional<Definition> expected,
         String reason,
         boolean nonTransactional,
-        ChangeHazard hazard) {
+        ChangeHazard hazard,
+        Optional<String> approvalCode) {
 
     public PlannedChange {
         if (order < 0) {
@@ -37,9 +41,18 @@ public record PlannedChange(
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(reason, "reason");
         Objects.requireNonNull(hazard, "hazard");
+        Objects.requireNonNull(approvalCode, "approvalCode");
         if (action == ChangeAction.DROP && expected.isPresent()) {
             throw new IllegalArgumentException("a DROP change has no expected definition");
         }
+    }
+
+    public PlannedChange(int order, ObjectId target, ChangeAction action,
+            ChangeSafety safety, List<String> statements,
+            Optional<Definition> expected, String reason,
+            boolean nonTransactional, ChangeHazard hazard) {
+        this(order, target, action, safety, statements, expected, reason,
+                nonTransactional, hazard, Optional.empty());
     }
 
     public PlannedChange(int order, ObjectId target, ChangeAction action,

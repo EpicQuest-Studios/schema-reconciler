@@ -525,7 +525,7 @@ public final class Engine {
                         change = new PlannedChange(change.order(), change.target(), change.action(),
                                 change.safety(), change.statements(), change.expected(),
                                 change.reason() + " (blocked by " + blocker + ")",
-                                change.nonTransactional(), change.hazard());
+                                change.nonTransactional(), change.hazard(), change.approvalCode());
                     }
                     reported.add(change);
                     LOG.log(System.Logger.Level.WARNING,

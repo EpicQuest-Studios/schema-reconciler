@@ -27,8 +27,8 @@ func (p ReconcilePlan) IsEmpty() bool {
 // ToSQL renders the plan as reviewable SQL text (spec 4.4): the deterministic
 // header comment naming targetNamespace, dialectId and both fingerprints plus
 // the session context the statements assume, then each change in plan order
-// preceded by a comment with its order, target, action, safety, hazard and
-// reason; manual changes are marked MANUAL. No timestamps — two runs of the
+// preceded by a comment with its order, target, action, safety, hazard, reason
+// and approval code; manual changes are marked MANUAL. No timestamps — two runs of the
 // same input produce byte-identical output.
 func (p ReconcilePlan) ToSQL() string {
 	var out strings.Builder
@@ -65,6 +65,9 @@ func (p ReconcilePlan) ToSQL() string {
 		}
 		out.WriteByte('\n')
 		out.WriteString("-- " + change.Reason + "\n")
+		if change.ApprovalCode != "" {
+			out.WriteString("-- approval code: " + change.ApprovalCode + "\n")
+		}
 		for _, statement := range change.Statements {
 			stmt := strings.TrimSpace(statement)
 			out.WriteString(stmt)

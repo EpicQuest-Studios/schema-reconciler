@@ -9,7 +9,7 @@ import (
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/model"
 )
 
-// ---- C-34 … C-69 -------------------------------------------------------
+// ---- C-34 … C-70 -------------------------------------------------------
 
 func c34(s *suite) {
 	if !s.assumeKind(model.KindColumn) {
@@ -1415,5 +1415,51 @@ func c69(s *suite) {
 	}
 	if got := s.reconcilePolicy(script, approve).Outcome; got != core.OutcomeUpToDate {
 		t.Errorf("re-run = %v", got)
+	}
+}
+
+func c70(s *suite) {
+	if !s.assumeKind(model.KindColumn) {
+		return
+	}
+	t := s.t
+	s.reconcile("CREATE TABLE a70 (id bigint, gone70 text, kept70 text)")
+	s.execute("INSERT INTO " + s.qualified("a70") + " VALUES (1, 'x', 'y')")
+	prune := core.DefaultPolicy().WithPrune(true)
+	script := "CREATE TABLE a70 (id bigint, kept70 text)"
+	plan, err := s.reconciler(script, prune).Plan(s.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := plan.Changes[0].ApprovalCode
+	approved, err := prune.WithApprovedChange(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := s.rejects(core.ErrPolicyViolation, func() error {
+		_, err := s.reconciler(script, prune).Reconcile(s.ctx)
+		return err
+	})
+	if refused == nil || !strings.Contains(refused.Error(), code) {
+		t.Errorf("err = %v, want one with %s", refused, code)
+	}
+	if got := s.reconcilePolicy(script, approved).Outcome; got != core.OutcomeReconciled {
+		t.Errorf("outcome = %v", got)
+	}
+	column := func(name string) model.ObjectId {
+		return model.MustObjectId(model.KindColumn, name, "a70")
+	}
+	if s.present(column("gone70")) {
+		t.Error("the approved column must be gone")
+	}
+	s.rejects(core.ErrPolicyViolation, func() error {
+		_, err := s.reconciler("CREATE TABLE a70 (id bigint)", approved).Reconcile(s.ctx)
+		return err
+	})
+	if !s.present(column("kept70")) {
+		t.Error("the other column must stay")
+	}
+	if got := s.count("a70"); got != 1 {
+		t.Errorf("rows = %d, want 1", got)
 	}
 }

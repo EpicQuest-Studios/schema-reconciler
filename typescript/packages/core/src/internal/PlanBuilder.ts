@@ -19,8 +19,10 @@ import { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
 import { Dialect } from "../spi/Dialect.ts";
 import type { RenderOptions } from "../spi/RenderOptions.ts";
 import { renamedId, renamedSnapshot } from "../spi/RenamedSnapshot.ts";
+import { ApprovalCodes } from "./ApprovalCodes.ts";
 import { Dependencies } from "./Dependencies.ts";
 import { MinHeap } from "./MinHeap.ts";
+import { ANNOTATIONS, PRUNE_CONTAINED, PRUNE_CONTAINERS } from "./ObjectGroups.ts";
 
 /** Result of plan building: the plan plus covered-child expectations per parent. */
 export interface Built {
@@ -33,11 +35,6 @@ const TOKEN = "${namespace}";
 function escaped(text: string): string {
     return text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
-
-/** Annotations that vanish with the object they describe. */
-const ANNOTATIONS: ReadonlySet<ObjectKind> = new Set([
-    ObjectKind.COMMENT, ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP,
-    ObjectKind.PRIVILEGES]);
 
 /** The rename that moves what an annotation describes, and the annotation's new id. */
 function movedAnnotation({ id, dependsOn }: SchemaObject, newIds: ObjectMap<ObjectId>)
@@ -127,17 +124,6 @@ function automaticName(name: string, table: string, newTable: string,
 /** Objects that hold rows: altered in place, never rebuilt for a dependency. */
 const ROW_HOLDERS: ReadonlySet<ObjectKind> = new Set([
     ObjectKind.TABLE, ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE, ObjectKind.COLUMN]);
-
-const PRUNE_CONTAINERS: ReadonlySet<ObjectKind> = new Set([
-    ObjectKind.TABLE, ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE,
-    ObjectKind.VIEW, ObjectKind.MATERIALIZED_VIEW]);
-
-const PRUNE_CONTAINED: ReadonlySet<ObjectKind> = new Set([
-    ObjectKind.COLUMN, ObjectKind.PRIMARY_KEY, ObjectKind.UNIQUE,
-    ObjectKind.FOREIGN_KEY, ObjectKind.CHECK, ObjectKind.EXCLUSION,
-    ObjectKind.INDEX, ObjectKind.TRIGGER, ObjectKind.POLICY,
-    ObjectKind.RULE, ObjectKind.COMMENT, ObjectKind.SECURITY_LABEL,
-    ObjectKind.PRIVILEGES, ObjectKind.OWNERSHIP]);
 
 const PRUNE_MIRRORED: ReadonlySet<ObjectKind> = new Set([
     ObjectKind.COMMENT, ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP,
@@ -360,7 +346,10 @@ export class PlanBuilder {
         this.addDependentRebuilds(changes, coveredByParent, pruned, settled);
         this.validatePairs(changes);
         this.checkNameCollisions(changes);
-        const ordered = this.orderChanges(changes, renameChanges);
+        const codes = new ApprovalCodes(this.dialect, this.moved, this.desired, coveredByParent,
+                new Map(renamed.filter(({ from }) => from.parent === undefined)
+                        .map(({ from, to }) => [to.name, from.name]))).of(changes);
+        const ordered = this.orderChanges(changes, renameChanges, codes);
 
         if (this.settledByRename.length > 0) {
             const verified = coveredByParent.get(renamed[0]!.to) ?? new ObjectMap();
@@ -1328,8 +1317,8 @@ export class PlanBuilder {
      * first, in hint order — a drift fix on the new name cannot touch
      * it before the rename made it exist.
      */
-    private orderChanges(changes: PlannedChange[],
-                         early: PlannedChange[] = []): PlannedChange[] {
+    private orderChanges(changes: PlannedChange[], early: PlannedChange[],
+                         codes: ObjectMap<string>): PlannedChange[] {
         const actualDeps = Dependencies.prerequisitesOf(this.dialect, this.moved);
         const desiredDeps = Dependencies.withPreserved(changes,
                 Dependencies.prerequisitesOf(this.dialect, this.desired), actualDeps);
@@ -1365,7 +1354,8 @@ export class PlanBuilder {
         ordered.push(...this.topologicalOrder(
                 changes.filter(c => late.has(c.target)), actualDependents, kept, 1));
         return ordered.map((c, i) => new PlannedChange(i + 1, c.target, c.action, c.safety,
-                c.statements, c.expected, c.reason, c.nonTransactional, c.hazard));
+                c.statements, c.expected, c.reason, c.nonTransactional, c.hazard,
+                c.safety === ChangeSafety.DESTRUCTIVE ? codes.get(c.target) : undefined));
     }
 
     /**

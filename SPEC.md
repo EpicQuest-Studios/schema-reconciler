@@ -7,7 +7,7 @@
 | **Version** | 0.12, Draft |
 | **Date** | 2026-12-22 |
 | **Reference profile** | PostgreSQL 14+ (Appendix A) |
-| **Conformance scenarios** | C-01 through C-69 (section 9.2) |
+| **Conformance scenarios** | C-01 through C-70 (section 9.2) |
 | **Language bindings** | [Java](java/BINDING.md), [TypeScript](typescript/BINDING.md), [Go](go/BINDING.md) |
 
 This document is the working specification of the schema-reconciler project: the language-neutral contract that cores, database dialects and conformance suites in every implementation language are held to, plus background appendices. It is a draft and may change until version 1.0.
@@ -315,6 +315,7 @@ structure ReconcilePolicy {
     prune: boolean                                          // default false; opt-in DROP for UNEXPECTED objects
     destructiveCategories: map of string to Decision        // default empty; overrides destructive per kind and action
     destructiveObjects: map of ObjectId to Decision         // default empty; overrides destructive per object
+    approvedChanges: set of string                          // default empty; approval codes of single DESTRUCTIVE changes
 }
 ```
 
@@ -323,6 +324,8 @@ structure ReconcilePolicy {
 `unsupportedCategories` overrides `unsupported` per *difference category*. The category of an `UNSUPPORTED` difference is, for an `ObjectKind.OTHER` object, the dialect's documented name prefix before `:` (for example `privileges`, `comment`, `constraint`, `cast`, `inherited`; an `OTHER` name without a prefix is `relation`), and for any other kind the lowercased `ObjectKind` name (for example `table`, `routine`). A policy can therefore tolerate objects it deliberately leaves to other tooling — grants or comments, for example — while still failing on unsupported constructs that carry reconciliation risk, such as inheritance children or uncreatable types. Categories are stable identifiers, never free-text matching: a category not present in the map falls back to `unsupported`, which defaults to `FAIL` — unknown or unclassified objects fail closed. The decision for a difference is the category override when present, otherwise `unsupported`. The PostgreSQL prefix list is in A.5.
 
 `destructiveCategories` and `destructiveObjects` narrow `destructive`, so that a caller can approve one kind of data risk without approving all of them. A category is `<kind>` or `<kind>:<action>`, where `<kind>` is a lowercased `ObjectKind` name other than `other` and `<action>` is `create`, `alter`, `drop` or `recreate`: for example `column:alter` permits `SET NOT NULL` but not `DROP COLUMN`. Construction must reject any other category as an invalid argument, because a misspelt one would silently leave its changes to the fallback. The decision for a `DESTRUCTIVE` change is the first of these that is present: the entry of its object, `<kind>:<action>`, `<kind>`, `destructive`. Its action is `recreate` for both halves of a recreate (4.4), `alter` for a pair that keeps its object (`Dialect.keepsObject`, 6.1), and otherwise the change's own action. When `Dialect.approvalTarget` (6.1) names another object, that object is looked up instead and the action is `alter`. These overrides never apply to `ADDITIVE` or `REBUILD` changes, and never make a manual change executable.
+
+The entries above are *standing* approvals: each stays valid for every later change that it describes, in every namespace the policy is used for. `approvedChanges` approves single changes instead. `withApprovedChange(code)` adds the `approvalCode` of a `PlannedChange` (4.4, 5.7). Construction must reject anything but 32 lowercase hexadecimal digits as an invalid argument. A `DESTRUCTIVE` change whose code is in the set maps to `APPLY`, before any other entry is looked at, and that also covers the columns that a compound change removes. A code that matches no change has no effect. An approved code does not enable `prune`, does not make a manual change executable, and does not exempt a change from the prerequisite closure below.
 
 `additive`, `rebuild` and `destructive` govern *changes* by their `ChangeSafety`. `unsupported` governs *differences*: an `UNSUPPORTED` difference (5.4) never produces a `PlannedChange`, so it is evaluated against `plan.differences`, not `plan.changes`. Semantics of each decision:
 
@@ -336,7 +339,7 @@ A change whose `statements` list is empty is a *manual change*: the dialect can 
 
 **Evaluation** (step 7 of 5.1) proceeds in this order:
 
-1. *Fail check.* Map every change to its decision (its class's, or the override of a `DESTRUCTIVE` change), treating a manual change mapped to `APPLY` as `FAIL`. If any change maps to `FAIL`, or any `UNSUPPORTED` difference resolves to `FAIL` under `unsupported` and `unsupportedCategories`, raise `PolicyViolationError` carrying the plan. A compound change (`coveredByCompoundChange`, 6.1) that also removes columns takes the strictest of its own decision and the decision for the `DROP` of each such column.
+1. *Fail check.* Map every change to its decision (its class's, or the override of a `DESTRUCTIVE` change), treating a manual change mapped to `APPLY` as `FAIL`. If any change maps to `FAIL`, or any `UNSUPPORTED` difference resolves to `FAIL` under `unsupported` and `unsupportedCategories`, raise `PolicyViolationError` carrying the plan. A compound change (`coveredByCompoundChange`, 6.1) that also removes columns takes the strictest of its own decision and the decision for the `DROP` of each such column, unless its own code is in `approvedChanges`.
 2. *Recreate pairing.* The `DROP` and `CREATE` halves of one recreate (4.4) always receive the same decision.
 3. *Prerequisite closure.* A change mapped to `APPLY` must be demoted to `REPORT` when its target depends — through `dependsOn` in the desired snapshot, transitively, or through `ObjectId.parent` — on a *blocked* object. An object is blocked when either:
    - it has a change in the plan that is not applied (mapped to `REPORT`, or demoted), or
@@ -556,6 +559,7 @@ structure PlannedChange {
     reason: string                 // human-readable cause, e.g. "definition drift", "dependency of <id>"
     nonTransactional: boolean      // true when change must run post-commit in auto-commit mode (e.g. CONCURRENTLY)
     hazard: ChangeHazard           // estimated lock/rewrite/validation hazard metadata
+    approvalCode: string or absent // identifies this exact change (5.7); present exactly on executable DESTRUCTIVE changes
 }
 
 structure ReconcilePlan {
@@ -573,9 +577,9 @@ Plan operations:
 | Operation | Input | Output | Contract |
 |---|---|---|---|
 | `isEmpty` | none | `boolean` | True exactly when `changes` is empty. |
-| `toSql` | none | UTF-8 `string` | All statements in order, each preceded by a comment with its order, target, action, safety, hazard and reason; manual changes are marked `MANUAL`. |
-| `toJson` | none | UTF-8 JSON `string` | Deterministic JSON representation (`schemaVersion: 1`) for machine review and cross-process apply. |
-| `fromJson` | `json: string` | `ReconcilePlan` | Parses and validates a JSON plan produced by `toJson`; malformed or schema-incompatible input is an invalid-argument failure. |
+| `toSql` | none | UTF-8 `string` | All statements in order, each preceded by a comment with its order, target, action, safety, hazard and reason, and by the line `-- approval code: <code>` when it has one; manual changes are marked `MANUAL`. |
+| `toJson` | none | UTF-8 JSON `string` | Deterministic JSON representation (`schemaVersion: 1`) for machine review and cross-process apply. The key `approvalCode` follows `hazard` in each change and is `null` when absent. |
+| `fromJson` | `json: string` | `ReconcilePlan` | Parses and validates a JSON plan produced by `toJson`; malformed or schema-incompatible input is an invalid-argument failure. A missing `approvalCode` reads as absent. |
 
 Each `PlannedChange` is one unit of execution, placed by its own `order`. Actions:
 
@@ -686,6 +690,24 @@ The fingerprints bind a plan to two states, not to its own content: statements, 
 It follows that both sides must use the same settings wherever a setting shapes the plan: the desired script, `prune`, `pruneFilter`, rename hints, retirements, `filter`, `externalPartitions`, `concurrentIndexes` and `stagedConstraints`. Policy decisions do not shape the plan, so the applying side may, for example, approve destructive changes that the planning side did not. A library version that plans differently refuses the plan as well; the remedy is to plan again.
 
 All implementations must compute the same fingerprint for the same database state. `java/fixtures/fingerprint` holds a script and its expected desired fingerprint for PostgreSQL (`schema.sql`, `expected.txt`) and for SQLite (`sqlite-schema.sql`, `sqlite-expected.txt`); every test suite of a dialect must check its own. A definition must therefore not depend on the session it is read in (A.5).
+
+**Approval codes.** The core, not the dialect, gives every executable `DESTRUCTIVE` change an `approvalCode`, so that a policy can approve that change and no other (3.3). Both halves of a recreate have the same code. No change of a target has one if any change of that target is manual. The code is the first 32 characters of the lowercase hex SHA-256 of these fields, each encoded as above:
+
+1. the dialect id;
+2. the action the policy looks up (3.3): `create`, `alter`, `drop` or `recreate`;
+3. the kind, parent and name of the change's target;
+4. for each *affected object*, in `ObjectId` order: its kind, parent and name, then its canonical definition in the actual and in the desired snapshot. An absent definition is written as the single character `-`, without a length.
+
+The affected objects are:
+
+- the target;
+- for `drop` and `recreate` of a table, partition, foreign table, view or materialized view: every object in either snapshot whose parent it is, also under its former name when a rename is active;
+- the objects that a compound change covers (6.1) and whose definitions differ;
+- only if none of these differ, the objects that the target depends on in either snapshot, directly or transitively, and whose definitions differ. They are the reason why an unchanged object is recreated.
+
+Comments, labels, owners and privileges count only as the target. Objects have the ids and definitions they have after active renames.
+
+A code therefore changes with the old definition, the new definition and the action, but not with the statements, the namespace or unrelated changes. It says nothing about rows, and an exact repetition of a change has the same code again. All implementations must compute the same code for the same change.
 
 ### 5.8 Dependencies and ordering
 
@@ -816,7 +838,7 @@ Two additional abstract categories complete the taxonomy:
 - **`UnsupportedConstructError`** is not normally a terminal error type. Unsupported constructs are first-class `UNSUPPORTED` differences (5.4). When policy resolves such a difference to `FAIL`, the terminal failure is `PolicyViolationError` with reason `unsupported-construct`; when the dialect/model contract itself is broken, the terminal failure is `PlanningError`. A binding may expose `UnsupportedConstructError` as a reason/category marker, but introducing a separate terminal type must not bypass the difference/report semantics.
 - **`DialectError`** denotes a database or driver failure. It is causal information, not an unwrapped public failure: the core must wrap it in the phase-appropriate terminal error (`ConfigurationError`, `DesiredStateError`, `PlanningError`, `ApplyError`, `VerificationError` or `LockTimeoutError`) while preserving the engine's diagnostic message, position, SQLSTATE or vendor code when available. A binding may expose `DialectError` as the wrapped cause's classification.
 
-Every message raised during a run must name the target namespace and, where applicable, the object id; a component that does not know the namespace (a dialect, the dialect resolver) may omit it, and the core then prefixes it. Messages from the builder and the `DesiredState` factories, which run before any namespace is in play, name the offending property or resource. `DesiredStateError` must include the engine's error message and position when the driver provides them. `ReconcileError` itself carries `timings` — the `RunTimings` snapshot taken when the run failed, with the phases that completed and the partial duration of the phase that failed (zero where nothing ran yet, and the unmeasured `RunTimings` value for errors raised outside a run).
+Every message raised during a run must name the target namespace and, where applicable, the object id; a component that does not know the namespace (a dialect, the dialect resolver) may omit it, and the core then prefixes it. The message of a `PolicyViolationError` raised by the fail check (3.3) must name what was refused, after `mapped to FAIL: `, joined by `, `: each change as `<action> <object id>`, with `RECREATE` for both halves of a recreate together, followed by ` (approval code <code>)`, or by ` (manual: <reason>)` for a manual change; then each unsupported object as `unsupported <object id>`. It names at most ten, then ` and <n> more`, and never quotes statements. Messages from the builder and the `DesiredState` factories, which run before any namespace is in play, name the offending property or resource. `DesiredStateError` must include the engine's error message and position when the driver provides them. `ReconcileError` itself carries `timings` — the `RunTimings` snapshot taken when the run failed, with the phases that completed and the partial duration of the phase that failed (zero where nothing ran yet, and the unmeasured `RunTimings` value for errors raised outside a run).
 
 ## 8. Security
 
@@ -905,6 +927,7 @@ Every language binding of this project must provide a conformance suite executab
 | C-67 | Operator, operator family and operator class missing; class member drift | `MISSING` `OPERATOR`/`OPERATOR_FAMILY`/`OPERATOR_CLASS` is `ADDITIVE` (`CREATE OPERATOR …`, member specs inside `CREATE OPERATOR CLASS`); a `DRIFTED` class member list is a `DROP`+`CREATE` `REBUILD` |
 | C-68 | `applyJson` or `apply(plan)` with an edited plan: a statement added, a change removed, every change removed, or a safety class changed | `StalePlanError`; target untouched; the unedited plan still applies |
 | C-69 | Table renamed by a hint while the same script changes a column default, adds a column, a constraint and an index, and drops a constraint under prune | All applied after the rename; rows kept; then `UP_TO_DATE` |
+| C-70 | Column dropped under prune with the default policy, then with its approval code; then a second column of the same table dropped with the same policy | The refusal names the code; the approved drop runs and the row is kept; the second drop is a `PolicyViolationError` |
 
 ### 9.3 Implementation conformance
 

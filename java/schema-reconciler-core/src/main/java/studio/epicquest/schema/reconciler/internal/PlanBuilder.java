@@ -66,7 +66,7 @@ final class PlanBuilder {
             ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE, ObjectKind.COLUMN);
 
     /** Annotations that vanish with the object they describe. */
-    private static final Set<ObjectKind> ANNOTATIONS = Set.of(ObjectKind.COMMENT,
+    static final Set<ObjectKind> ANNOTATIONS = Set.of(ObjectKind.COMMENT,
             ObjectKind.SECURITY_LABEL, ObjectKind.OWNERSHIP, ObjectKind.PRIVILEGES);
 
     private final Dialect dialect;
@@ -227,7 +227,11 @@ final class PlanBuilder {
         addDependentRebuilds(changes, coveredByParent, pruned);
         validatePairs(changes);
         checkNameCollisions(changes);
-        final var ordered = orderChanges(changes, renameChanges);
+        final var codes = new ApprovalCodes(dialect, moved, desired, coveredByParent, renamed.stream()
+                .filter(hint -> hint.from().parent().isEmpty())
+                .collect(Collectors.toMap(hint -> hint.to().name(), hint -> hint.from().name(),
+                        (a, b) -> b))).of(changes);
+        final var ordered = orderChanges(changes, renameChanges, codes);
 
         for (final var d : settledByRename) {
             coveredByParent.computeIfAbsent(renamed.getFirst().to(), k -> new LinkedHashMap<>())
@@ -773,11 +777,11 @@ final class PlanBuilder {
                 .toList();
     }
 
-    private static final Set<ObjectKind> PRUNE_CONTAINERS = Set.of(
+    static final Set<ObjectKind> PRUNE_CONTAINERS = Set.of(
             ObjectKind.TABLE, ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE,
             ObjectKind.VIEW, ObjectKind.MATERIALIZED_VIEW);
 
-    private static final Set<ObjectKind> PRUNE_CONTAINED = Set.of(
+    static final Set<ObjectKind> PRUNE_CONTAINED = Set.of(
             ObjectKind.COLUMN, ObjectKind.PRIMARY_KEY, ObjectKind.UNIQUE,
             ObjectKind.FOREIGN_KEY, ObjectKind.CHECK, ObjectKind.EXCLUSION,
             ObjectKind.INDEX, ObjectKind.TRIGGER, ObjectKind.POLICY,
@@ -1277,7 +1281,8 @@ final class PlanBuilder {
      * it before the rename made it exist.
      */
     private List<PlannedChange> orderChanges(List<PlannedChange> changes,
-                                             List<PlannedChange> early) {
+                                             List<PlannedChange> early,
+                                             Map<ObjectId, String> codes) {
         final var actualDeps = Dependencies.prerequisitesOf(dialect, moved);
         final var desiredDeps = Dependencies.withPreserved(changes,
                 Dependencies.prerequisitesOf(dialect, desired), actualDeps);
@@ -1307,7 +1312,9 @@ final class PlanBuilder {
                     final var c = ordered.get(i);
                     return new PlannedChange(i + 1, c.target(), c.action(), c.safety(),
                             c.statements(), c.expected(), c.reason(),
-                            c.nonTransactional(), c.hazard());
+                            c.nonTransactional(), c.hazard(),
+                            Optional.ofNullable(c.safety() == ChangeSafety.DESTRUCTIVE
+                                    ? codes.get(c.target()) : null));
                 })
                 .toList();
     }

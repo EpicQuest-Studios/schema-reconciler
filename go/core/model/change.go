@@ -229,6 +229,10 @@ type PlannedChange struct {
 	Reason           string
 	NonTransactional bool
 	Hazard           ChangeHazard
+	// ApprovalCode identifies this exact change in a policy's
+	// WithApprovedChange. The core sets it, on executable SafetyDestructive
+	// changes only; it is empty otherwise.
+	ApprovalCode string
 }
 
 // NewPlannedChange builds a validated change (spec 4.4): order must be
