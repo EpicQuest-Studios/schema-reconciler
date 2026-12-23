@@ -57,6 +57,10 @@ final class PlanBuilder {
 
     private static final String TOKEN = "${namespace}";
 
+    /** Objects that a database names after a table and its columns when the script does not. */
+    private static final Set<ObjectKind> NAMED_AFTER_COLUMNS = Set.of(ObjectKind.PRIMARY_KEY,
+            ObjectKind.UNIQUE, ObjectKind.FOREIGN_KEY, ObjectKind.CHECK, ObjectKind.EXCLUSION,
+            ObjectKind.INDEX, ObjectKind.SEQUENCE, ObjectKind.STATISTICS);
     /** Objects that hold rows: altered in place, never rebuilt for a dependency. */
     private static final Set<ObjectKind> ROW_HOLDERS = Set.of(ObjectKind.TABLE,
             ObjectKind.PARTITION, ObjectKind.FOREIGN_TABLE, ObjectKind.COLUMN);
@@ -258,10 +262,116 @@ final class PlanBuilder {
                 active.add(hint);
             }
         }
+        active.addAll(impliedRenames(active));
         // a child is renamed through its parent's new name, so parents go first
         active.sort(Comparator.comparing((RenameHint h) -> h.from().parent().isPresent())
                 .thenComparing(RenameHint::from, ObjectIds.ORDER));
         return active;
+    }
+
+    /**
+     * Renames of what the database named after a renamed table or column, when
+     * the desired state has it under the name that follows, and the renames
+     * leave no other difference.
+     */
+    private List<RenameHint> impliedRenames(List<RenameHint> active) {
+        if (active.isEmpty()) {
+            return List.of();
+        }
+        final var mentioned = new HashSet<>(retireTargets);
+        renameHints.forEach(hint -> mentioned.addAll(List.of(hint.from(), hint.to())));
+        final var implied = new ArrayList<RenameHint>();
+        for (final var object : actual.objects().values()) {
+            final var id = object.id();
+            final var table = id.parent().or(() -> object.dependsOn().stream()
+                    .filter(on -> PRUNE_CONTAINERS.contains(on.kind()))
+                    .min(ObjectIds.ORDER).map(ObjectId::name)).orElse(null);
+            if (!NAMED_AFTER_COLUMNS.contains(id.kind()) || table == null
+                    || desired.objects().containsKey(id) || mentioned.contains(id)) {
+                continue;
+            }
+            final var newTable = active.stream().filter(hint -> PRUNE_CONTAINERS.contains(hint.from().kind())
+                    && hint.from().name().equals(table)).map(hint -> hint.to().name()).findFirst().orElse(table);
+            // t_user_id_idx can be about the columns user and id, or about user_id
+            Stream.of(false, true).map(others -> new ObjectId(id.kind(), automaticName(id.name(), table, newTable,
+                            columnNames(table, active, others)), id.parent().map(parent -> newTable)))
+                    .filter(to -> !to.name().equals(id.name()) && desired.objects().containsKey(to)).findFirst()
+                    .filter(to -> !actual.objects().containsKey(to) && !actual.objects().containsKey(
+                            new ObjectId(id.kind(), to.name(), id.parent()))
+                            && !mentioned.contains(to) && canRename(id, to))
+                    .ifPresent(to -> implied.add(new RenameHint(id, to)));
+        }
+        final var renames = Stream.concat(active.stream(), implied.stream()).toList();
+        return implied.stream().filter(hint -> {
+            if (implied.stream().filter(other -> other.to().equals(hint.to())).count() > 1) {
+                return false;
+            }
+            final var want = desired.objects().get(hint.to());
+            final var have = actual.objects().get(hint.from());
+            return sameButForNames(want, have, renames) || rendersNothing(new Difference(hint.to(),
+                    DifferenceType.DRIFTED, Optional.of(want.definition()), Optional.of(have.definition())), renames);
+        }).toList();
+    }
+
+    /**
+     * The new column names that can be part of a name on {@code table}, and
+     * with {@code others} also those that stay. The columns of a materialized
+     * view follow those of any table.
+     */
+    private Map<String, String> columnNames(String table, List<RenameHint> active, boolean others) {
+        final var names = new HashMap<String, String>();
+        final var isView = actual.objects().containsKey(
+                new ObjectId(ObjectKind.MATERIALIZED_VIEW, table));
+        for (var at = table; at != null;) {
+            final var current = at;
+            if (others) {
+                actual.objects().keySet().stream().filter(id -> id.kind() == ObjectKind.COLUMN
+                        && id.parent().orElse("").equals(current)).forEach(id -> names.putIfAbsent(id.name(), id.name()));
+            }
+            for (final var hint : active) {
+                if (hint.from().kind() == ObjectKind.COLUMN
+                        && (isView || hint.from().parent().orElse("").equals(current))) {
+                    names.put(hint.from().name(), hint.to().name());
+                }
+            }
+            at = actual.objects().keySet().stream()
+                    .filter(id -> id.kind() == ObjectKind.PARTITION && id.name().equals(current))
+                    .findFirst().flatMap(ObjectId::parent).orElse(null);
+        }
+        return names;
+    }
+
+    /** An automatic name like {@code <table>_<column>_<column>_key} with the new names in it. */
+    private static String automaticName(String name, String table, String newTable,
+                                        Map<String, String> columns) {
+        if (!name.startsWith(table + "_")) {
+            return name;
+        }
+        final var out = new StringBuilder(newTable + "_");
+        for (int i = table.length() + 1; i < name.length();) {
+            final var at = i;
+            final var column = columns.keySet().stream().filter(from -> name.startsWith(from + "_", at))
+                    .max(Comparator.comparingInt(String::length));
+            if (column.isPresent()) {
+                out.append(columns.get(column.get())).append('_');
+                i = at + column.get().length() + 1;
+            } else {
+                final var next = name.indexOf('_', at);
+                i = next < 0 ? name.length() : next + 1;
+                out.append(name, at, i);
+            }
+        }
+        return out.toString();
+    }
+
+    private boolean rendersNothing(Difference difference, List<RenameHint> renames) {
+        try {
+            return renderWith(dialect, targetNamespace, difference, desired, actual, new RenderOptions(
+                    options.concurrentIndexes(), options.renamedParents(), options.stagedConstraints(),
+                    approvedDrops, renames)).isEmpty();
+        } catch (PlanningException e) {
+            return false;
+        }
     }
 
     /**
@@ -743,10 +853,9 @@ final class PlanBuilder {
         final var movedTo = movedAnnotations.get(difference.id());
         if (unexpected && movedTo != null) {
             return renderWith(dialect, targetNamespace, new Difference(movedTo, difference.type(),
-                    Optional.empty(), difference.actual()), moved, opts);
+                    Optional.empty(), difference.actual()), desired, moved, opts);
         }
-        final var changes = renderWith(dialect, targetNamespace, difference,
-                unexpected ? actual : from, opts);
+        final var changes = renderWith(dialect, targetNamespace, difference, from, actual, opts);
         if (changes.isEmpty() && !unexpected) {
             settledByRename.add(difference);
         }
@@ -763,11 +872,12 @@ final class PlanBuilder {
 
     private static List<PlannedChange> renderWith(Dialect dialect, String targetNamespace,
                                                   Difference difference,
-                                                  SchemaSnapshot snapshot,
+                                                  SchemaSnapshot desired,
+                                                  SchemaSnapshot actual,
                                                   RenderOptions options) {
         List<PlannedChange> rendered;
         try {
-            rendered = dialect.render(difference, snapshot, targetNamespace, options);
+            rendered = dialect.renderWithActual(difference, desired, actual, targetNamespace, options);
         } catch (PlanningException e) {
             if (e.getMessage() != null && e.getMessage().contains("namespace '" + targetNamespace + "'")) {
                 throw e;

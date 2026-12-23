@@ -332,6 +332,21 @@ test("aRenamedTableKeepsTheChangesInsideIt", async () => {
             + " CREATE COLUMN new.b DEF b; CREATE INDEX new.i DEF v1"), ["ALTER TABLE new"]);
 });
 
+test("aRenameBringsAlongTheNamesMadeFromIt", async () => {
+    const { db, dialect } = fixture();
+    db.executeDirect(NS, "CREATE TABLE old DEF t; CREATE COLUMN old.v DEF c; CREATE COLUMN old.v_id DEF c;"
+            + " CREATE INDEX old.old_v_idx DEF v1; CREATE INDEX old.old_v_id_idx DEF v1;"
+            + " CREATE INDEX old.old_v_key DEF v1; CREATE INDEX old.mine DEF v1");
+    const plan = await reconciler(db, dialect, "-- @reconciler rename TABLE old -> new\n"
+            + "-- @reconciler rename COLUMN old.v -> new.w\n"
+            + "CREATE TABLE new DEF t; CREATE COLUMN new.w DEF c; CREATE COLUMN new.v_id DEF c;"
+            + " CREATE INDEX new.new_w_idx DEF v1; CREATE INDEX new.new_v_id_idx DEF v1;"
+            + " CREATE INDEX new.new_w_key DEF v2; CREATE INDEX new.mine DEF v1").build().plan();
+    // new_w_key has another definition, so it is not the old one under a new name
+    assert.deepEqual(plan.changes.map(c => c.action + " " + c.target).sort(), ["ALTER COLUMN new.w", "ALTER INDEX new.new_v_id_idx", "ALTER INDEX new.new_w_idx",
+        "ALTER TABLE new", "CREATE INDEX new.new_w_key"]);
+});
+
 test("aDialectMayRenderNothingForWhatARenameBringsAlong", async () => {
     const { db, dialect } = fixture();
     const render = dialect.render.bind(dialect);

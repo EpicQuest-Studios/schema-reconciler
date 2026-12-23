@@ -2,7 +2,7 @@ import { ConfigurationException } from "@epicquest-studios/schema-reconciler-cor
 import { DesiredStateException } from "@epicquest-studios/schema-reconciler-core";
 import { LockTimeoutException } from "@epicquest-studios/schema-reconciler-core";
 import type { Difference, ObjectId, PlannedChange, RenderOptions } from "@epicquest-studios/schema-reconciler-core";
-import { ObjectKind } from "@epicquest-studios/schema-reconciler-core";
+import { DifferenceType, ObjectKind } from "@epicquest-studios/schema-reconciler-core";
 import type { SchemaObject, SchemaSnapshot } from "@epicquest-studios/schema-reconciler-core";
 import type { DatabaseMetadata, Dialect } from "@epicquest-studios/schema-reconciler-core";
 import { DialectCapabilities } from "@epicquest-studios/schema-reconciler-core";
@@ -302,6 +302,12 @@ export class PostgreSqlDialect implements Dialect {
     render(difference: Difference, snapshot: SchemaSnapshot,
             targetNamespace: string, options?: RenderOptions): PlannedChange[] {
         return PgRender.render(difference, snapshot, targetNamespace, options);
+    }
+
+    renderWithActual(difference: Difference, desired: SchemaSnapshot, actual: SchemaSnapshot,
+            targetNamespace: string, options?: RenderOptions): PlannedChange[] {
+        return PgRender.render(difference, difference.type === DifferenceType.UNEXPECTED ? actual : desired,
+                targetNamespace, options, actual);
     }
 
     renderRename(from: ObjectId, to: ObjectId, actual: SchemaSnapshot,

@@ -274,7 +274,7 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 					group = fkCanonical[fkOrdinal]
 				}
 				fkOrdinal++
-				canonical = "pragma=" + group + ";" + canonical
+				canonical = "pragma=" + group + ";" + withTableAfter("REFERENCES", canonical, sameTable)
 			}
 			var deps []model.ObjectId
 			if c.HasRef {
@@ -299,7 +299,7 @@ func ReadSnapshot(ctx context.Context, conn spi.Conn, namespace string) (model.S
 			}
 			id := oid(model.KindIndex, row.Name, row.TblName)
 			preserved := NormalizePreserveCase(row.SQL, namespace)
-			put(objects, object(id, Normalize(row.SQL, namespace)+";pragma="+indexMetadata[key(row.Name)], nil, map[string]string{
+			put(objects, object(id, withTableAfter("ON", Normalize(row.SQL, namespace), sameTable)+";pragma="+indexMetadata[key(row.Name)], nil, map[string]string{
 				CreateSQL: anchoredCreateSQL(preserved),
 				DropSQL:   "DROP INDEX " + NamespaceToken + "." + QuoteIdentifier(row.Name),
 			}))

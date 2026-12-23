@@ -13,7 +13,7 @@ import { ObjectMap } from "../model/ObjectMap.ts";
 import { ObjectSet } from "../model/ObjectSet.ts";
 import { PlannedChange } from "../model/PlannedChange.ts";
 import { ReconcilePlan } from "../model/ReconcilePlan.ts";
-import type { RenameHint } from "../model/RenameHint.ts";
+import { RenameHint } from "../model/RenameHint.ts";
 import { SchemaObject } from "../model/SchemaObject.ts";
 import { SchemaSnapshot } from "../model/SchemaSnapshot.ts";
 import { Dialect } from "../spi/Dialect.ts";
@@ -86,6 +86,28 @@ function actionRank(action: ChangeAction): number {
     return action === ChangeAction.ALTER ? 0 : action === ChangeAction.CREATE ? 1 : 2;
 }
 
+
+/** Objects that a database names after a table and its columns when the script does not. */
+const NAMED_AFTER_COLUMNS: ReadonlySet<ObjectKind> = new Set([
+    ObjectKind.PRIMARY_KEY, ObjectKind.UNIQUE, ObjectKind.FOREIGN_KEY, ObjectKind.CHECK,
+    ObjectKind.EXCLUSION, ObjectKind.INDEX, ObjectKind.SEQUENCE, ObjectKind.STATISTICS]);
+
+/** An automatic name like `<table>_<column>_<column>_key` with the new names in it. */
+function automaticName(name: string, table: string, newTable: string,
+                       columns: ReadonlyMap<string, string>): string {
+    if (!name.startsWith(table + "_")) {
+        return name;
+    }
+    const longestFirst = [...columns].sort((a, b) => b[0].length - a[0].length);
+    let out = newTable + "_";
+    for (let at = table.length + 1; at < name.length;) {
+        const column = longestFirst.find(([from]) => name.startsWith(from + "_", at));
+        const next = name.indexOf("_", at) + 1 || name.length;
+        out += column === undefined ? name.substring(at, next) : column[1] + "_";
+        at = column === undefined ? next : at + column[0].length + 1;
+    }
+    return out;
+}
 
 /** Objects that hold rows: altered in place, never rebuilt for a dependency. */
 const ROW_HOLDERS: ReadonlySet<ObjectKind> = new Set([
@@ -482,10 +504,93 @@ export class PlanBuilder {
                 active.push(hint);
             }
         }
+        active.push(...this.impliedRenames(active));
         // a child is renamed through its parent's new name, so parents go first
         active.sort((a, b) => Number(a.from.parent !== undefined) - Number(b.from.parent !== undefined)
                 || ObjectIds.ORDER(a.from, b.from));
         return active;
+    }
+
+    /**
+     * Renames of what the database named after a renamed table or column, when
+     * the desired state has it under the name that follows, and the renames
+     * leave no other difference.
+     */
+    private impliedRenames(active: readonly RenameHint[]): RenameHint[] {
+        if (active.length === 0) {
+            return [];
+        }
+        const { actual, desired } = this;
+        const mentioned = new ObjectSet([...this.retireTargets,
+            ...this.renameHints.flatMap(hint => [hint.from, hint.to])]);
+        const implied: RenameHint[] = [];
+        for (const { id, dependsOn } of actual.objects.values()) {
+            const table = id.parent ?? [...dependsOn].filter(on => PRUNE_CONTAINERS.has(on.kind))
+                    .sort(ObjectIds.ORDER)[0]?.name;
+            if (!NAMED_AFTER_COLUMNS.has(id.kind) || table === undefined || desired.objects.has(id)
+                    || mentioned.has(id)) {
+                continue;
+            }
+            const newTable = active.find(({ from }) =>
+                    PRUNE_CONTAINERS.has(from.kind) && from.name === table)?.to.name ?? table;
+            const parent = id.parent === undefined ? undefined : newTable;
+            // `t_user_id_idx` can be about the columns user and id, or about user_id
+            const to = [false, true].map(others => new ObjectId(id.kind, automaticName(id.name, table, newTable,
+                    this.columnNames(table, active, others)), parent))
+                    .find(({ name }) => name !== id.name && desired.objects.has(new ObjectId(id.kind, name, parent)));
+            if (to !== undefined && !actual.objects.has(to)
+                    && !actual.objects.has(new ObjectId(id.kind, to.name, id.parent))
+                    && !mentioned.has(to) && this.canRename(id, to)) {
+                implied.push(new RenameHint(id, to));
+            }
+        }
+        const renames = [...active, ...implied];
+        return implied.filter(({ from, to }) => {
+            if (implied.some(other => other.to.equals(to) && !other.from.equals(from))) {
+                return false;
+            }
+            const want = desired.objects.get(to)!;
+            const have = actual.objects.get(from)!;
+            return this.sameButForNames(want, have, renames) || this.rendersNothing(new Difference(to,
+                    DifferenceType.DRIFTED, want.definition, have.definition), renames);
+        });
+    }
+
+    /**
+     * The new column names that can be part of a name on `table`, and with
+     * `others` also those that stay. The columns of a materialized view follow
+     * those of any table.
+     */
+    private columnNames(table: string, active: readonly RenameHint[], others: boolean): Map<string, string> {
+        const names = new Map<string, string>();
+        const isView = this.actual.objects.has(new ObjectId(ObjectKind.MATERIALIZED_VIEW, table));
+        for (let at: string | undefined = table; at !== undefined;
+                at = [...this.actual.objects.keys()].find(id =>
+                        id.kind === ObjectKind.PARTITION && id.name === at)?.parent) {
+            for (const { kind, name, parent } of others ? this.actual.objects.keys() : []) {
+                if (kind === ObjectKind.COLUMN && parent === at && !names.has(name)) {
+                    names.set(name, name);
+                }
+            }
+            for (const { from, to } of active) {
+                if (from.kind === ObjectKind.COLUMN && (isView || from.parent === at)) {
+                    names.set(from.name, to.name);
+                }
+            }
+        }
+        return names;
+    }
+
+    private rendersNothing(difference: Difference, renames: readonly RenameHint[]): boolean {
+        try {
+            return renderWith(this.dialect, this.targetNamespace, difference, this.desired,
+                    this.desired, this.actual, { ...this.options, renames }).length === 0;
+        } catch (e) {
+            if (e instanceof PlanningException) {
+                return false;
+            }
+            throw e;
+        }
     }
 
     /**
@@ -772,7 +877,7 @@ export class PlanBuilder {
         if (difference.type === DifferenceType.UNEXPECTED && movedTo !== undefined) {
             return renderWith(this.dialect, this.targetNamespace, new Difference(movedTo,
                     difference.type, undefined, difference.actual), this.moved, desired,
-                    this.actual, options);
+                    this.moved, options);
         }
         const changes = renderWith(this.dialect, this.targetNamespace, difference,
                 difference.type === DifferenceType.UNEXPECTED ? this.actual : desired,

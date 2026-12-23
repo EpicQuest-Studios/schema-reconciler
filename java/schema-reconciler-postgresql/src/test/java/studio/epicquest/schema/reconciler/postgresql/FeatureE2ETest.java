@@ -452,38 +452,39 @@ class FeatureE2ETest {
     }
 
     @Test
-    void aColumnRenameNamesTheHintsItsAutomaticNamesNeedAndIdsGoOn() throws Exception {
-        renameFollowingHints("CREATE TABLE a (id serial, v int)",
-                "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)",
-                1, "a", "ident");
+    void aColumnRenameBringsItsAutomaticNamesAlongAndIdsGoOn() throws Exception {
+        renameAndInsert("CREATE TABLE a (id serial, v int)",
+                "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)", "a", "ident");
     }
 
     @Test
-    void aTableRenameNamesTheHintsItsAutomaticNamesNeedAndIdsGoOn() throws Exception {
-        renameFollowingHints("CREATE TABLE a (id serial PRIMARY KEY, v int)",
-                "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)",
-                2, "b", "id");
+    void aTableRenameBringsItsAutomaticNamesAlongAndIdsGoOn() throws Exception {
+        renameAndInsert("CREATE TABLE a (id serial PRIMARY KEY, v int)",
+                "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)", "b", "id");
     }
 
-    private void renameFollowingHints(String before, String script, int hints, String table,
-                                      String column) throws Exception {
+    @Test
+    void aTableRenameNamesTheHintForAnAutomaticNameWithAnotherDefinition() throws Exception {
+        final var ns = namespace();
+        try {
+            reconciler(ns, "CREATE TABLE a (id int PRIMARY KEY, v int NOT NULL)").build().reconcile();
+            final var renamed = reconciler(ns, "-- @reconciler rename TABLE a -> b\n"
+                    + "CREATE TABLE b (id int, v int, PRIMARY KEY (id, v))").build();
+            final var e = assertThrows(PlanningException.class, renamed::plan);
+            assertTrue(e.getMessage().endsWith(
+                    "add \"-- @reconciler rename PRIMARY_KEY a.a_pkey -> b.b_pkey\""), e.getMessage());
+        } finally {
+            drop(ns);
+        }
+    }
+
+    private void renameAndInsert(String before, String script, String table, String column) throws Exception {
         final var ns = namespace();
         try {
             reconciler(ns, before).build().reconcile();
             execute("INSERT INTO " + q(ns, "a") + " (v) VALUES (1), (2)");
-            var wanted = script;
-            for (int i = 0; i < hints; i++) {
-                final var builder = reconciler(ns, wanted);
-                final var e = assertThrows(PlanningException.class, () -> builder.build().plan());
-                final var hint = java.util.regex.Pattern
-                        .compile("add \"(-- @reconciler rename [^\"]+)\"$").matcher(e.getMessage());
-                assertTrue(hint.find(), e.getMessage());
-                wanted = hint.group(1) + "\n" + wanted;
-            }
-            // a sequence whose owner changes its name needs approval
-            assertEquals(ReconcileOutcome.RECONCILED, reconciler(ns, wanted, ReconcilePolicy.defaults()
-                    .withDestructiveCategory("sequence", Decision.APPLY)).build().reconcile().outcome());
-            assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(ns, wanted).build().reconcile().outcome());
+            assertEquals(ReconcileOutcome.RECONCILED, reconciler(ns, script).build().reconcile().outcome());
+            assertEquals(ReconcileOutcome.UP_TO_DATE, reconciler(ns, script).build().reconcile().outcome());
             try (var c = ds.getConnection(); var s = c.createStatement();
                     var rs = s.executeQuery("INSERT INTO " + q(ns, table) + " (v) VALUES (3) RETURNING "
                             + column)) {
@@ -550,6 +551,18 @@ class FeatureE2ETest {
                         "-- @reconciler rename COLUMN t.v -> w\n-- @reconciler rename COLUMN t.k -> l\nCREATE TABLE t (w int, l int) PARTITION BY RANGE (w); CREATE TABLE p PARTITION OF t FOR VALUES FROM (0) TO (9) PARTITION BY LIST (l); CREATE TABLE q PARTITION OF p FOR VALUES IN (1); CREATE INDEX i ON p (l, w)", 2),
                 new ColumnRename("CREATE TABLE t (v int UNIQUE, CHECK (v > 0)); CREATE TABLE s (r int REFERENCES t (v))",
                         "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\n-- @reconciler rename UNIQUE t.t_v_key -> u.u_w_key\n-- @reconciler rename CHECK t.t_v_check -> u.u_w_check\nCREATE TABLE u (w int UNIQUE, CHECK (w > 0)); CREATE TABLE s (r int REFERENCES u (w))", 4),
+                new ColumnRename("CREATE TABLE t (v int, k int); CREATE TABLE b (v int, q int); CREATE MATERIALIZED VIEW m AS SELECT v, k FROM t WHERE v > 0; CREATE UNIQUE INDEX i ON m (v); CREATE VIEW o AS SELECT m.v, b.q FROM m JOIN b ON m.v = b.v; CREATE VIEW n AS SELECT k FROM t WHERE v > 1",
+                        "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE TABLE b (v int, q int); CREATE MATERIALIZED VIEW m AS SELECT w, k FROM t WHERE w > 0; CREATE UNIQUE INDEX i ON m (w); CREATE VIEW o AS SELECT m.w, b.q FROM m JOIN b ON m.w = b.v; CREATE VIEW n AS SELECT k FROM t WHERE w > 1", 3),
+                new ColumnRename("CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                        "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE VIEW o AS SELECT w, k FROM t; GRANT SELECT (w) ON o TO PUBLIC", 3),
+                new ColumnRename("CREATE TABLE t (v int); CREATE VIEW o AS SELECT s.v FROM (SELECT v FROM t) s",
+                        "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int); CREATE VIEW o AS SELECT s.w FROM (SELECT w FROM t) s", 3),
+                new ColumnRename("CREATE TABLE t (v int, k int); CREATE TABLE b (v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'; CREATE TRIGGER g BEFORE UPDATE OF v, k ON t FOR EACH ROW WHEN (old.v <> new.v) EXECUTE FUNCTION f('v'); CREATE POLICY p ON t USING (v > 0 AND EXISTS (SELECT 1 FROM b WHERE b.v = t.v)); CREATE STATISTICS s ON k, v FROM t; CREATE STATISTICS x ON k, (k + v) FROM t",
+                        "-- @reconciler rename COLUMN t.v -> a\nCREATE TABLE t (a int, k int); CREATE TABLE b (v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'; CREATE TRIGGER g BEFORE UPDATE OF a, k ON t FOR EACH ROW WHEN (old.a <> new.a) EXECUTE FUNCTION f('v'); CREATE POLICY p ON t USING (a > 0 AND EXISTS (SELECT 1 FROM b WHERE b.v = t.a)); CREATE STATISTICS s ON k, a FROM t; CREATE STATISTICS x ON k, (k + a) FROM t", 1),
+                new ColumnRename("CREATE TABLE t (id serial PRIMARY KEY, v int UNIQUE CHECK (v > 0) REFERENCES t (id), k int, UNIQUE (v, k)); CREATE INDEX ON t (k, v)",
+                        "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\nCREATE TABLE u (id serial PRIMARY KEY, w int UNIQUE CHECK (w > 0) REFERENCES u (id), k int, UNIQUE (w, k)); CREATE INDEX ON u (k, w)", 9),
+                new ColumnRename("CREATE TABLE t (v int UNIQUE)",
+                        "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int UNIQUE)", 2),
                 new ColumnRename("CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
                         "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3))) {
             final var ns = namespace();

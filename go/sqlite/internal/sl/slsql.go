@@ -490,3 +490,23 @@ func scanFloat(s string, out *float64) (int, error) {
 var strconvParseFloat = func(s string, bitSize int) (float64, error) {
 	return strconv.ParseFloat(s, bitSize)
 }
+
+var bareName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+
+// withTableAfter is canonical SQL with the table named after keyword in one
+// spelling: a table rename leaves `REFERENCES "Q"` where the script has
+// `REFERENCES Q`.
+func withTableAfter(keyword, sql string, rename func(table string) string) string {
+	toks := Tokens(sql)
+	at := slices.IndexFunc(toks, func(t Token) bool { return t.Upper == keyword })
+	if at < 0 || at+1 >= len(toks) {
+		return sql
+	}
+	name := upperASCII(rename(UnquoteIdentifier(toks[at+1].Text)))
+	if !bareName.MatchString(name) {
+		name = QuoteIdentifier(name)
+	}
+	return ReplaceToken(sql, toks[at+1], name)
+}
+
+func sameTable(table string) string { return table }

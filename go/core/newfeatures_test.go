@@ -556,6 +556,31 @@ func TestFeatARenamedTableKeepsTheChangesInsideIt(t *testing.T) {
 	}
 }
 
+func TestFeatARenameBringsAlongTheNamesMadeFromIt(t *testing.T) {
+	db, dialect := featFixture()
+	db.executeDirect(featNS, "CREATE TABLE old DEF t; CREATE COLUMN old.v DEF c; CREATE COLUMN old.v_id DEF c;"+
+		" CREATE INDEX old.old_v_idx DEF v1; CREATE INDEX old.old_v_id_idx DEF v1;"+
+		" CREATE INDEX old.old_v_key DEF v1; CREATE INDEX old.mine DEF v1")
+	plan, err := mustBuild(t, featReconciler(db, dialect, "-- @reconciler rename TABLE old -> new\n"+
+		"-- @reconciler rename COLUMN old.v -> new.w\n"+
+		"CREATE TABLE new DEF t; CREATE COLUMN new.w DEF c; CREATE COLUMN new.v_id DEF c;"+
+		" CREATE INDEX new.new_w_idx DEF v1; CREATE INDEX new.new_v_id_idx DEF v1;"+
+		" CREATE INDEX new.new_w_key DEF v2; CREATE INDEX new.mine DEF v1")).Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range plan.Changes {
+		got = append(got, c.Action.String()+" "+c.Target.String())
+	}
+	slices.Sort(got)
+	// new_w_key has another definition, so it is not the old one under a new name
+	if want := []string{"ALTER COLUMN new.w", "ALTER INDEX new.new_v_id_idx", "ALTER INDEX new.new_w_idx",
+		"ALTER TABLE new", "CREATE INDEX new.new_w_key"}; !slices.Equal(got, want) {
+		t.Errorf("changes = %v, want %v", got, want)
+	}
+}
+
 // indexSkipper renders nothing for an index.
 type indexSkipper struct{ *fakeDialect }
 

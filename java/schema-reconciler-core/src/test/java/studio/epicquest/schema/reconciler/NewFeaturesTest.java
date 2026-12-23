@@ -348,6 +348,20 @@ class NewFeaturesTest {
     }
 
     @Test
+    void aRenameBringsAlongTheNamesMadeFromIt() {
+        db.executeDirect(NS, "CREATE TABLE old DEF t; CREATE COLUMN old.v DEF c; CREATE COLUMN old.v_id DEF c;"
+                + " CREATE INDEX old.old_v_idx DEF v1; CREATE INDEX old.old_v_id_idx DEF v1;"
+                + " CREATE INDEX old.old_v_key DEF v1; CREATE INDEX old.mine DEF v1");
+        // new_w_key has another definition, so it is not the old one under a new name
+        assertEquals(List.of("ALTER COLUMN new.w", "ALTER INDEX new.new_v_id_idx", "ALTER INDEX new.new_w_idx",
+                        "ALTER TABLE new", "CREATE INDEX new.new_w_key"),
+                plannedRename("-- @reconciler rename COLUMN old.v -> new.w\n"
+                        + "CREATE TABLE new DEF t; CREATE COLUMN new.w DEF c; CREATE COLUMN new.v_id DEF c;"
+                        + " CREATE INDEX new.new_w_idx DEF v1; CREATE INDEX new.new_v_id_idx DEF v1;"
+                        + " CREATE INDEX new.new_w_key DEF v2; CREATE INDEX new.mine DEF v1").stream().sorted().toList());
+    }
+
+    @Test
     void aDialectMayRenderNothingForWhatARenameBringsAlong() {
         final var skipping = new FakeDialect(db) {
             @Override

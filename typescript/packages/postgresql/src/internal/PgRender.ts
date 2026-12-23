@@ -7,7 +7,7 @@ import { ObjectIds, ObjectKind, ObjectSet, PlannedChange } from "@epicquest-stud
 import type { SchemaObject, SchemaSnapshot } from "@epicquest-studios/schema-reconciler-core";
 import * as PgCatalog from "./PgCatalog.ts";
 import * as PgIdentifiers from "./PgIdentifiers.ts";
-import { renamedDefinition } from "./PgRenames.ts";
+import { PgRenames } from "./PgRenames.ts";
 import * as PgSql from "./PgSql.ts";
 
 const TOKEN = "${namespace}";
@@ -28,7 +28,7 @@ const VALIDATES_ONLINE = new ChangeHazard(LockLevel.SHARE_UPDATE_EXCLUSIVE, fals
 const REWRITES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
 
 export function render(difference: Difference, snapshot: SchemaSnapshot,
-        targetNamespace: string, options?: RenderOptions): PlannedChange[] {
+        targetNamespace: string, options?: RenderOptions, actual?: SchemaSnapshot): PlannedChange[] {
     const id = difference.id;
     const want = snapshot.objects.get(id)!;
     switch (difference.type) {
@@ -40,9 +40,10 @@ export function render(difference: Difference, snapshot: SchemaSnapshot,
             if (renames.length === 0 || have === undefined || have.equals(want.definition)) {
                 return drifted(id, want, difference, snapshot, targetNamespace, options);
             }
-            const renamed = new Definition(renamedDefinition(id, have.canonical,
-                    want.definition.canonical, renames, snapshot));
-            return renamed.equals(want.definition) ? [] // the renames do it all
+            const { canonical, outputs } = new PgRenames(options!, snapshot, actual)
+                    .definition(id, have.canonical, want.definition.canonical);
+            const renamed = new Definition(canonical);
+            return renamed.equals(want.definition) ? renamedOutputs(id, outputs, want, targetNamespace)
                     : drifted(id, want, new Difference(id, difference.type, difference.expected, renamed),
                             snapshot, targetNamespace, options);
         }
@@ -404,6 +405,20 @@ function missingPrivileges(id: ObjectId, want: SchemaObject, ns: string): Planne
 }
 
 // ---- DRIFTED ----------------------------------------------------------
+
+/** The renames do the rest; a view's own columns keep their names until told otherwise. */
+function renamedOutputs(id: ObjectId, outputs: ReadonlyMap<string, string>, want: SchemaObject,
+        ns: string): PlannedChange[] {
+    if (outputs.size === 0) {
+        return [];
+    }
+    const alter = "ALTER " + (id.kind === ObjectKind.VIEW ? "VIEW " : "MATERIALIZED VIEW ") + TOKEN + "."
+            + PgIdentifiers.quote(id.name) + " RENAME COLUMN ";
+    return [new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
+            [...outputs].map(([from, to]) => bind(alter + PgIdentifiers.quote(from) + " TO "
+                    + PgIdentifiers.quote(to), ns)),
+            want.definition, "renamed columns of " + id, false, LOCK_EXCLUSIVE)];
+}
 
 /**
  * A.6: a materialized view holds stored rows, so its recreate is

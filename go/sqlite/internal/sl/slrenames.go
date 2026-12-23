@@ -27,9 +27,10 @@ func isBare(column model.ObjectId, desired model.SchemaSnapshot) bool {
 	return len(toks) > 0 && toks[0].Kind == 'w'
 }
 
-// afterRenames is the actual snapshot as the renames leave it. RENAME COLUMN
-// edits the definitions that use the column, and the name of a constraint
-// without one follows its columns: newIDs has those.
+// afterRenames is the actual snapshot as the renames leave it. A table rename
+// edits the foreign keys and indexes of the table, RENAME COLUMN edits the
+// definitions that use the column, and the name of a constraint without one
+// follows its columns: newIDs has those.
 func afterRenames(actual, desired model.SchemaSnapshot, renames []model.RenameHint) (
 	snapshot model.SchemaSnapshot, newIDs map[model.ObjectId]model.ObjectId) {
 	snapshot = spi.RenamedSnapshot(actual, renames)
@@ -43,18 +44,24 @@ func afterRenames(actual, desired model.SchemaSnapshot, renames []model.RenameHi
 			byTable[table][upperASCII(hint.From.Name)] = renamedColumn{hint.To.Name, isBare(hint.To, desired)}
 		}
 	}
-	if len(byTable) == 0 {
+	if len(renames) == 0 {
 		return snapshot, nil
 	}
 	newIDs = map[model.ObjectId]model.ObjectId{}
-	referenced := func(table string) renamedColumns {
-		return byTable[upperASCII(spi.RenamedID(model.ObjectId{Kind: model.KindTable, Name: table}, renames).Name)]
+	columnsOf := func(table string) renamedColumns { return byTable[upperASCII(table)] }
+	tableOf := func(table string) string {
+		for _, hint := range renames {
+			if hint.From.Kind == model.KindTable && upperASCII(hint.From.Name) == upperASCII(table) {
+				return hint.To.Name
+			}
+		}
+		return table
 	}
 	objects := make(map[model.ObjectId]model.SchemaObject, len(snapshot.Objects))
 	for id, object := range snapshot.Objects {
 		want, ok := desired.Objects[id]
 		if id.Parent != "" && !(ok && want.Definition == object.Definition) {
-			object = renamedObject(object, byTable[upperASCII(id.Parent)], referenced)
+			object = renamedObject(object, columnsOf, tableOf)
 		}
 		if object.ID != id {
 			newIDs[id] = object.ID
@@ -64,8 +71,9 @@ func afterRenames(actual, desired model.SchemaSnapshot, renames []model.RenameHi
 	return model.NewSchemaSnapshot(objects), newIDs
 }
 
-func renamedObject(object model.SchemaObject, own renamedColumns,
-	referenced func(string) renamedColumns) model.SchemaObject {
+func renamedObject(object model.SchemaObject, columnsOf func(string) renamedColumns,
+	tableOf func(string) string) model.SchemaObject {
+	own := columnsOf(object.ID.Parent)
 	canonical := object.Definition.Canonical()
 	switch object.ID.Kind {
 	case model.KindColumn:
@@ -97,7 +105,8 @@ func renamedObject(object model.SchemaObject, own renamedColumns,
 			}
 			return `"name":` + string(to) + `,"desc"`
 		})
-		canonical = canonical[:open] + withColumns(canonical[open:at], own) + pragma
+		canonical = withTableAfter("ON", canonical[:open], func(string) string { return object.ID.Parent }) +
+			withColumns(canonical[open:at], own) + pragma
 	case model.KindPrimaryKey, model.KindUnique, model.KindCheck, model.KindForeignKey:
 		at := strings.Index(canonical, "columns=") + len("columns=")
 		end := at + strings.Index(canonical[at:], ";sql=")
@@ -128,19 +137,20 @@ func renamedObject(object model.SchemaObject, own renamedColumns,
 				break
 			}
 		}
-		references := own
+		references := withColumns(sql[split:], own)
 		if table, ok := referencedTable(Tokens(clause)); ok {
-			references = referenced(table)
+			references = withTableAfter("REFERENCES", withColumns(sql[split:], columnsOf(tableOf(table))), tableOf)
 		}
-		canonical = withReferences(canonical[:at], own, referenced) + strings.Join(quoted, ",") +
-			withColumns(sql[:split], own) + withColumns(sql[split:], references)
+		canonical = withReferences(canonical[:at], own, columnsOf, tableOf) + strings.Join(quoted, ",") +
+			withColumns(sql[:split], own) + references
 	}
 	object.Definition = model.Definition(canonical)
 	return object
 }
 
 // withReferences renames in the "pragma=table:from:to:..." groups of a foreign key.
-func withReferences(prefix string, own renamedColumns, referenced func(string) renamedColumns) string {
+func withReferences(prefix string, own renamedColumns, columnsOf func(string) renamedColumns,
+	tableOf func(string) string) string {
 	const tail = ";columns="
 	groups, ok := strings.CutPrefix(prefix, "pragma=")
 	if !ok || !strings.HasSuffix(groups, tail) {
@@ -155,7 +165,8 @@ func withReferences(prefix string, own renamedColumns, referenced func(string) r
 		if column, ok := own[upperASCII(fields[1])]; ok {
 			fields[1] = column.to
 		}
-		if column, ok := referenced(fields[0])[upperASCII(fields[2])]; ok {
+		fields[0] = tableOf(fields[0])
+		if column, ok := columnsOf(fields[0])[upperASCII(fields[2])]; ok {
 			fields[2] = column.to
 		}
 		parts[i] = strings.Join(fields, ":")

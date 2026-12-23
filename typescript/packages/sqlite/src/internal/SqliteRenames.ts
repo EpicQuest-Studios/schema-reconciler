@@ -1,4 +1,4 @@
-import { Definition, ObjectId, ObjectKind, ObjectMap, renamedId, renamedSnapshot, SchemaObject,
+import { Definition, ObjectId, ObjectKind, ObjectMap, renamedSnapshot, SchemaObject,
     SchemaSnapshot } from "@epicquest-studios/schema-reconciler-core";
 import type { RenameHint } from "@epicquest-studios/schema-reconciler-core";
 import * as Catalog from "./SqliteCatalog.ts";
@@ -20,8 +20,9 @@ export function isBare(column: ObjectId, desired: SchemaSnapshot): boolean {
 }
 
 /**
- * The actual snapshot as the renames leave it. RENAME COLUMN edits the
- * definitions that use the column, and the name of a constraint without one
+ * The actual snapshot as the renames leave it. A table rename edits the
+ * foreign keys and indexes of the table, RENAME COLUMN edits the definitions
+ * that use the column, and the name of a constraint without one
  * follows its columns: `newIds` has those.
  */
 export function afterRenames(actual: SchemaSnapshot, desired: SchemaSnapshot,
@@ -36,18 +37,18 @@ export function afterRenames(actual: SchemaSnapshot, desired: SchemaSnapshot,
                     .set(Sql.upperAscii(from.name), { to: to.name, bare: isBare(to, desired) }));
         }
     }
-    if (byTable.size === 0) {
+    if (renames.length === 0) {
         return { snapshot, newIds };
     }
+    const tableOf = (table: string): string => renames.find(({ from }) => from.kind === ObjectKind.TABLE
+            && Sql.upperAscii(from.name) === Sql.upperAscii(table))?.to.name ?? table;
     const columnsOf = (table: string): Columns => byTable.get(Sql.upperAscii(table)) ?? new Map();
-    const referenced = (table: string): Columns =>
-            columnsOf(renamedId(new ObjectId(ObjectKind.TABLE, table), renames).name);
     const objects: [ObjectId, SchemaObject][] = [];
     for (const object of snapshot.objects.values()) {
         const { id, definition } = object;
         const same = desired.objects.get(id)?.definition.equals(definition) === true;
         const renamed = same || id.parent === undefined ? undefined
-                : renamedObject(object, columnsOf(id.parent), referenced);
+                : renamedObject(object, columnsOf, tableOf);
         if (renamed === undefined) {
             objects.push([id, object]);
             continue;
@@ -61,8 +62,10 @@ export function afterRenames(actual: SchemaSnapshot, desired: SchemaSnapshot,
     return { snapshot: SchemaSnapshot.of(objects), newIds };
 }
 
-function renamedObject({ id, definition: { canonical }, attributes }: SchemaObject, own: Columns,
-        referenced: (table: string) => Columns): { id: ObjectId; canonical: string } | undefined {
+function renamedObject({ id, definition: { canonical }, attributes }: SchemaObject,
+        columnsOf: (table: string) => Columns,
+        tableOf: (table: string) => string): { id: ObjectId; canonical: string } | undefined {
+    const own = columnsOf(id.parent!);
     switch (id.kind) {
         case ObjectKind.COLUMN: {
             const at = canonical.indexOf(":", canonical.indexOf(";generated=")) + 1;
@@ -80,7 +83,7 @@ function renamedObject({ id, definition: { canonical }, attributes }: SchemaObje
                         Sql.upperAscii(JSON.parse(name) as string) === from
                                 ? '"name":' + JSON.stringify(to) + ',"desc"' : key);
             }
-            return { id, canonical: canonical.substring(0, open)
+            return { id, canonical: Sql.withTableAfter("ON", canonical.substring(0, open), () => id.parent!)
                     + withColumns(canonical.substring(open, at), own) + pragma };
         }
         case ObjectKind.PRIMARY_KEY:
@@ -105,9 +108,10 @@ function renamedObject({ id, definition: { canonical }, attributes }: SchemaObje
             const table = Catalog.referencedTable(Sql.tokens(clause));
             const split = reference?.start ?? sql.length;
             return { id: new ObjectId(id.kind, name, id.parent),
-                canonical: withReferences(canonical.substring(0, at), own, referenced)
+                canonical: withReferences(canonical.substring(0, at), own, columnsOf, tableOf)
                         + after.map(Sql.quoteIdentifier).join(",") + withColumns(sql.substring(0, split), own)
-                        + withColumns(sql.substring(split), table === undefined ? own : referenced(table)) };
+                        + (table === undefined ? withColumns(sql.substring(split), own) : Sql.withTableAfter("REFERENCES",
+                                withColumns(sql.substring(split), columnsOf(tableOf(table))), tableOf)) };
         }
         default:
             return undefined;
@@ -116,7 +120,7 @@ function renamedObject({ id, definition: { canonical }, attributes }: SchemaObje
 
 /** The "pragma=table:from:to:..." groups of a foreign key. */
 function withReferences(prefix: string, own: Columns,
-        referenced: (table: string) => Columns): string {
+        columnsOf: (table: string) => Columns, tableOf: (table: string) => string): string {
     const match = /^pragma=(.*);columns=$/s.exec(prefix);
     if (match === null) {
         return prefix;
@@ -125,7 +129,8 @@ function withReferences(prefix: string, own: Columns,
         const parts = group.split(":");
         if (parts.length === 6) {
             parts[1] = own.get(Sql.upperAscii(parts[1]!))?.to ?? parts[1]!;
-            parts[2] = referenced(parts[0]!).get(Sql.upperAscii(parts[2]!))?.to ?? parts[2]!;
+            parts[0] = tableOf(parts[0]!);
+            parts[2] = columnsOf(parts[0]).get(Sql.upperAscii(parts[2]!))?.to ?? parts[2]!;
         }
         return parts.join(":");
     }).join(",") + ";columns=";

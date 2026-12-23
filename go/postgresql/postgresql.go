@@ -52,6 +52,7 @@ var (
 	_ spi.SessionNamespaceBinder = Dialect{}
 	_ spi.StatementTimeoutSetter = Dialect{}
 	_ spi.AccessChecker          = Dialect{}
+	_ spi.ActualRenderer         = Dialect{}
 	_ spi.RenameRenderer         = Dialect{}
 	_ spi.StatementDumper        = Dialect{}
 	_ spi.ChildrenCoverer        = Dialect{}
@@ -493,6 +494,13 @@ func (Dialect) ReadSnapshot(ctx context.Context, conn spi.Conn,
 func (Dialect) Render(difference model.Difference, snapshot model.SchemaSnapshot,
 	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
 	return pg.Render(difference, snapshot, targetNamespace, options)
+}
+
+// RenderWithActual renders one difference with both snapshots: a view that
+// selects from another one depends on what the renames do to that.
+func (Dialect) RenderWithActual(difference model.Difference, desired, actual model.SchemaSnapshot,
+	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	return pg.RenderWithActual(difference, desired, actual, targetNamespace, options)
 }
 
 // RenderRename renders an explicit rename (spec 5.5).

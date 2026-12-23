@@ -114,6 +114,21 @@ export function canonicalizeWhitespace(text: string): string {
     return out.trim();
 }
 
+/**
+ * Canonical SQL with the table named after `keyword` in one spelling: a table
+ * rename leaves `REFERENCES "Q"` where the script has `REFERENCES Q`.
+ */
+export function withTableAfter(keyword: "ON" | "REFERENCES", sql: string,
+        rename: (table: string) => string = table => table): string {
+    const ts = tokens(sql);
+    const table = ts[ts.findIndex(t => t.upper === keyword) + 1];
+    if (table === undefined || table === ts[0]) {
+        return sql;
+    }
+    const name = upperAscii(rename(unquoteIdentifier(table.text)));
+    return replaceToken(sql, table, /^[A-Z_][A-Z0-9_]*$/.test(name) ? name : quoteIdentifier(name));
+}
+
 /** A declared type in one spelling: `decimal(10, 2)` is `DECIMAL(10,2)`. */
 export function canonicalType(type: string): string {
     return canonicalizeWhitespace(type).replace(/ ?([(),]) ?/g, "$1");

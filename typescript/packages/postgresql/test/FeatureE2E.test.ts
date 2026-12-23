@@ -397,29 +397,19 @@ describe("FeatureE2ETest", {
         }
     });
 
-    for (const [what, before, script, hints] of [
+    for (const [what, before, script] of [
         ["column", "CREATE TABLE a (id serial, v int)",
-            "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)", 1],
+            "-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)"],
         ["table", "CREATE TABLE a (id serial PRIMARY KEY, v int)",
-            "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)", 2],
+            "-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)"],
     ] as const) {
-        it("a " + what + " rename names the hints its automatic names need, and ids go on", async () => {
+        it("a " + what + " rename brings its automatic names along, and ids go on", async () => {
             const ns = await namespace();
             try {
                 await reconciler(ns, before).build().reconcile();
                 await execute(ds, `INSERT INTO "${ns}".a (v) VALUES (1), (2)`);
-                let wanted: string = script;
-                for (let i = 0; i < hints; i++) {
-                    const e = await rejects(reconciler(ns, wanted).build().plan(), PlanningException);
-                    const hint = /add "(-- @reconciler rename [^"]+)"$/.exec(e.message);
-                    assert.ok(hint, e.message);
-                    wanted = hint[1] + "\n" + wanted;
-                }
-                // a sequence whose owner changes its name needs approval
-                assert.equal((await reconciler(ns, wanted, ReconcilePolicy.defaults()
-                        .withDestructiveCategory("sequence", Decision.APPLY)).build().reconcile()).outcome,
-                        ReconcileOutcome.RECONCILED);
-                assert.equal((await reconciler(ns, wanted).build().reconcile()).outcome,
+                assert.equal((await reconciler(ns, script).build().reconcile()).outcome, ReconcileOutcome.RECONCILED);
+                assert.equal((await reconciler(ns, script).build().reconcile()).outcome,
                         ReconcileOutcome.UP_TO_DATE);
                 const table = what === "table" ? "b" : "a";
                 const c = await ds.connect();
@@ -435,6 +425,18 @@ describe("FeatureE2ETest", {
             }
         });
     }
+
+    it("a table rename names the hint that an automatic name with another definition needs", async () => {
+        const ns = await namespace();
+        try {
+            await reconciler(ns, "CREATE TABLE a (id int PRIMARY KEY, v int NOT NULL)").build().reconcile();
+            const e = await rejects(reconciler(ns, "-- @reconciler rename TABLE a -> b\n"
+                    + "CREATE TABLE b (id int, v int, PRIMARY KEY (id, v))").build().plan(), PlanningException);
+            assert.match(e.message, /add "-- @reconciler rename PRIMARY_KEY a\.a_pkey -> b\.b_pkey"$/);
+        } finally {
+            await drop(ns);
+        }
+    });
 
     it("a renamed index that also changes keeps a comment the script does not have", async () => {
         for (const [script, index] of [
@@ -492,6 +494,18 @@ describe("FeatureE2ETest", {
                 "-- @reconciler rename COLUMN t.v -> w\n-- @reconciler rename COLUMN t.k -> l\nCREATE TABLE t (w int, l int) PARTITION BY RANGE (w); CREATE TABLE p PARTITION OF t FOR VALUES FROM (0) TO (9) PARTITION BY LIST (l); CREATE TABLE q PARTITION OF p FOR VALUES IN (1); CREATE INDEX i ON p (l, w)", 2],
             ["CREATE TABLE t (v int UNIQUE, CHECK (v > 0)); CREATE TABLE s (r int REFERENCES t (v))",
                 "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\n-- @reconciler rename UNIQUE t.t_v_key -> u.u_w_key\n-- @reconciler rename CHECK t.t_v_check -> u.u_w_check\nCREATE TABLE u (w int UNIQUE, CHECK (w > 0)); CREATE TABLE s (r int REFERENCES u (w))", 4],
+            ["CREATE TABLE t (v int, k int); CREATE TABLE b (v int, q int); CREATE MATERIALIZED VIEW m AS SELECT v, k FROM t WHERE v > 0; CREATE UNIQUE INDEX i ON m (v); CREATE VIEW o AS SELECT m.v, b.q FROM m JOIN b ON m.v = b.v; CREATE VIEW n AS SELECT k FROM t WHERE v > 1",
+                "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE TABLE b (v int, q int); CREATE MATERIALIZED VIEW m AS SELECT w, k FROM t WHERE w > 0; CREATE UNIQUE INDEX i ON m (w); CREATE VIEW o AS SELECT m.w, b.q FROM m JOIN b ON m.w = b.v; CREATE VIEW n AS SELECT k FROM t WHERE w > 1", 3],
+            ["CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+                "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE VIEW o AS SELECT w, k FROM t; GRANT SELECT (w) ON o TO PUBLIC", 3],
+            ["CREATE TABLE t (v int); CREATE VIEW o AS SELECT s.v FROM (SELECT v FROM t) s",
+                "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int); CREATE VIEW o AS SELECT s.w FROM (SELECT w FROM t) s", 3],
+            ["CREATE TABLE t (v int, k int); CREATE TABLE b (v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'; CREATE TRIGGER g BEFORE UPDATE OF v, k ON t FOR EACH ROW WHEN (old.v <> new.v) EXECUTE FUNCTION f('v'); CREATE POLICY p ON t USING (v > 0 AND EXISTS (SELECT 1 FROM b WHERE b.v = t.v)); CREATE STATISTICS s ON k, v FROM t; CREATE STATISTICS x ON k, (k + v) FROM t",
+                "-- @reconciler rename COLUMN t.v -> a\nCREATE TABLE t (a int, k int); CREATE TABLE b (v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'; CREATE TRIGGER g BEFORE UPDATE OF a, k ON t FOR EACH ROW WHEN (old.a <> new.a) EXECUTE FUNCTION f('v'); CREATE POLICY p ON t USING (a > 0 AND EXISTS (SELECT 1 FROM b WHERE b.v = t.a)); CREATE STATISTICS s ON k, a FROM t; CREATE STATISTICS x ON k, (k + a) FROM t", 1],
+            ["CREATE TABLE t (id serial PRIMARY KEY, v int UNIQUE CHECK (v > 0) REFERENCES t (id), k int, UNIQUE (v, k)); CREATE INDEX ON t (k, v)",
+                "-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\nCREATE TABLE u (id serial PRIMARY KEY, w int UNIQUE CHECK (w > 0) REFERENCES u (id), k int, UNIQUE (w, k)); CREATE INDEX ON u (k, w)", 9],
+            ["CREATE TABLE t (v int UNIQUE)",
+                "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int UNIQUE)", 2],
             ["CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
                 "-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3],
         ] as const) {

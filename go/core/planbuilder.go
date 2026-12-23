@@ -393,6 +393,11 @@ func (pb *planBuilder) activeRenames() ([]model.RenameHint, error) {
 			active = append(active, hint)
 		}
 	}
+	implied, err := pb.impliedRenames(active)
+	if err != nil {
+		return nil, err
+	}
+	active = append(active, implied...)
 	// a child is renamed through its parent's new name, so parents go first
 	slices.SortFunc(active, func(a, b model.RenameHint) int {
 		if (a.From.Parent == "") != (b.From.Parent == "") {
@@ -404,6 +409,154 @@ func (pb *planBuilder) activeRenames() ([]model.RenameHint, error) {
 		return a.From.Compare(b.From)
 	})
 	return active, nil
+}
+
+// namedAfterColumns are the objects that a database names after a table and
+// its columns when the script does not.
+var namedAfterColumns = map[model.ObjectKind]struct{}{
+	model.KindPrimaryKey: {}, model.KindUnique: {}, model.KindForeignKey: {}, model.KindCheck: {},
+	model.KindExclusion: {}, model.KindIndex: {}, model.KindSequence: {}, model.KindStatistics: {},
+}
+
+// impliedRenames are the renames of what the database named after a renamed
+// table or column, when the desired state has it under the name that follows,
+// and the renames leave no other difference.
+func (pb *planBuilder) impliedRenames(active []model.RenameHint) ([]model.RenameHint, error) {
+	if len(active) == 0 {
+		return nil, nil
+	}
+	mentioned := model.NewObjectSet(pb.retireTargets...)
+	for _, hint := range pb.renameHints {
+		mentioned.Add(hint.From)
+		mentioned.Add(hint.To)
+	}
+	var implied []model.RenameHint
+	sources := map[model.ObjectId]int{}
+	for id, object := range pb.actual.Objects {
+		table := id.Parent
+		for _, on := range object.DependsOn.Sorted() {
+			if _, container := pruneContainers[on.Kind]; container && table == "" {
+				table = on.Name
+			}
+		}
+		if _, named := namedAfterColumns[id.Kind]; !named || table == "" || contains(pb.desired, id) ||
+			mentioned.Has(id) {
+			continue
+		}
+		newTable := table
+		for _, hint := range active {
+			if _, container := pruneContainers[hint.From.Kind]; container && hint.From.Name == table {
+				newTable = hint.To.Name
+				break
+			}
+		}
+		to := model.ObjectId{Kind: id.Kind}
+		if id.Parent != "" {
+			to.Parent = newTable
+		}
+		// "t_user_id_idx" can be about the columns user and id, or about user_id
+		found := false
+		for _, others := range []bool{false, true} {
+			if !found {
+				to.Name = automaticName(id.Name, table, newTable, pb.columnNames(table, active, others))
+				found = to.Name != id.Name && contains(pb.desired, to)
+			}
+		}
+		if !found || contains(pb.actual, to) ||
+			contains(pb.actual, model.ObjectId{Kind: id.Kind, Name: to.Name, Parent: id.Parent}) || mentioned.Has(to) {
+			continue
+		}
+		can, err := pb.canRename(id, to)
+		if err != nil {
+			return nil, err
+		}
+		if can {
+			implied = append(implied, model.RenameHint{From: id, To: to})
+			sources[to]++
+		}
+	}
+	renames := slices.Concat(active, implied)
+	var out []model.RenameHint
+	for _, hint := range implied {
+		want, have := pb.desired.Objects[hint.To], pb.actual.Objects[hint.From]
+		if sources[hint.To] > 1 {
+			continue
+		}
+		settled := pb.sameButForNames(want, have, renames)
+		if !settled {
+			options := pb.options
+			options.Renames = renames
+			changes, err := renderWith(pb.dialect, pb.targetNamespace, model.Difference{ID: hint.To,
+				Type: model.DifferenceDrifted, Expected: &want.Definition, Actual: &have.Definition},
+				pb.desired, pb.desired, pb.actual, options)
+			if err != nil && !errors.Is(err, ErrPlanning) {
+				return nil, err
+			}
+			settled = err == nil && len(changes) == 0
+		}
+		if settled {
+			out = append(out, hint)
+		}
+	}
+	return out, nil
+}
+
+// columnNames are the new column names that can be part of a name on table,
+// and with others also those that stay. The columns of a materialized view
+// follow those of any table.
+func (pb *planBuilder) columnNames(table string, active []model.RenameHint, others bool) map[string]string {
+	names := map[string]string{}
+	isView := contains(pb.actual, model.ObjectId{Kind: model.KindMaterializedView, Name: table})
+	for table != "" {
+		for id := range pb.actual.Objects {
+			if _, known := names[id.Name]; others && !known && id.Kind == model.KindColumn && id.Parent == table {
+				names[id.Name] = id.Name
+			}
+		}
+		for _, hint := range active {
+			if hint.From.Kind == model.KindColumn && (isView || hint.From.Parent == table) {
+				names[hint.From.Name] = hint.To.Name
+			}
+		}
+		parent := ""
+		for id := range pb.actual.Objects {
+			if id.Kind == model.KindPartition && id.Name == table {
+				parent = id.Parent
+			}
+		}
+		table = parent
+	}
+	return names
+}
+
+// automaticName is an automatic name like "<table>_<column>_<column>_key"
+// with the new names in it.
+func automaticName(name, table, newTable string, columns map[string]string) string {
+	rest, ok := strings.CutPrefix(name, table+"_")
+	if !ok {
+		return name
+	}
+	out := newTable + "_"
+	for rest != "" {
+		longest := ""
+		for from := range columns {
+			if len(from) > len(longest) && strings.HasPrefix(rest, from+"_") {
+				longest = from
+			}
+		}
+		if longest != "" {
+			out += columns[longest] + "_"
+			rest = rest[len(longest)+1:]
+			continue
+		}
+		next := strings.Index(rest, "_") + 1
+		if next == 0 {
+			next = len(rest)
+		}
+		out += rest[:next]
+		rest = rest[next:]
+	}
+	return out
 }
 
 // renderRename produces one rename change, then a drift fix on to when the
@@ -1043,14 +1196,14 @@ func (pb *planBuilder) renderFrom(difference model.Difference,
 	if difference.Type == model.DifferenceUnexpected && len(pb.renamedParents) > 0 {
 		options.RenamedParents = pb.renamedParents
 	}
-	snapshot := desired
+	snapshot, actual := desired, pb.actual
 	if difference.Type == model.DifferenceUnexpected {
-		snapshot = pb.actual
 		if to, ok := pb.movedAnnotations[difference.ID]; ok {
-			difference.ID, snapshot = to, pb.moved
+			difference.ID, actual = to, pb.moved
 		}
+		snapshot = actual
 	}
-	changes, err := renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, pb.actual, options)
+	changes, err := renderWith(pb.dialect, pb.targetNamespace, difference, snapshot, desired, actual, options)
 	if err == nil && len(changes) == 0 && difference.Type != model.DifferenceUnexpected {
 		pb.settledByRename = append(pb.settledByRename, difference)
 	}

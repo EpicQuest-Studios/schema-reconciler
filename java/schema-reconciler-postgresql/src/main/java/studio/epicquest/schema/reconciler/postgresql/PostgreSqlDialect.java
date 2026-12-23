@@ -416,6 +416,13 @@ public final class PostgreSqlDialect implements Dialect {
     }
 
     @Override
+    public List<PlannedChange> renderWithActual(Difference difference, SchemaSnapshot desired,
+                                                SchemaSnapshot actual, String targetNamespace,
+                                                RenderOptions options) {
+        return PgRender.renderWithActual(difference, desired, actual, targetNamespace, options);
+    }
+
+    @Override
     public List<PlannedChange> renderRename(ObjectId from, ObjectId to,
                                             SchemaSnapshot actual, SchemaSnapshot desired,
                                             String targetNamespace) {

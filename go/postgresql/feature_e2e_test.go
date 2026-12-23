@@ -9,7 +9,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1103,19 +1102,14 @@ func featureOutcome(t *testing.T, ns, script string, want core.ReconcileOutcome)
 	}
 }
 
-func TestFeatureRenameNamesTheHintsItsAutomaticNamesNeedAndIDsGoOn(t *testing.T) {
+func TestFeatureRenameBringsItsAutomaticNamesAlongAndIDsGoOn(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
-	hintIn := regexp.MustCompile(`add "(-- @reconciler rename [^"]+)"$`)
-	for _, c := range []struct {
-		before, script string
-		hints          int
-		table, column  string
-	}{
+	for _, c := range []struct{ before, script, table, column string }{
 		{"CREATE TABLE a (id serial, v int)",
-			"-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)", 1, "a", "ident"},
+			"-- @reconciler rename COLUMN a.id -> ident\nCREATE TABLE a (ident serial, v int)", "a", "ident"},
 		{"CREATE TABLE a (id serial PRIMARY KEY, v int)",
-			"-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)", 2, "b", "id"},
+			"-- @reconciler rename TABLE a -> b\nCREATE TABLE b (id serial PRIMARY KEY, v int)", "b", "id"},
 	} {
 		t.Run(c.script, func(t *testing.T) {
 			ns := createFeatureNamespace(t)
@@ -1125,32 +1119,8 @@ func TestFeatureRenameNamesTheHintsItsAutomaticNamesNeedAndIDsGoOn(t *testing.T)
 			if err := execute(ctx, "INSERT INTO "+schema+".a (v) VALUES (1), (2)"); err != nil {
 				t.Fatal(err)
 			}
-			script := c.script
-			for range c.hints {
-				_, err := featureReconciler(t, ns, script, false).Plan(ctx)
-				if !errors.Is(err, core.ErrPlanning) {
-					t.Fatalf("err = %v, want a planning error", err)
-				}
-				hint := hintIn.FindStringSubmatch(err.Error())
-				if hint == nil {
-					t.Fatalf("no hint in %q", err)
-				}
-				script = hint[1] + "\n" + script
-			}
-			// a sequence whose owner changes its name needs approval
-			policy, err := core.DefaultPolicy().WithDestructiveCategory("sequence", core.DecisionApply)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := core.NewBuilder().DataSource(dataSource()).Namespace(ns).Policy(policy).
-				DesiredState(core.DesiredStateOfScript(script)).Dialect(postgresql.Dialect{}).Build()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := r.Reconcile(ctx); err != nil {
-				t.Fatal(err)
-			}
-			featureOutcome(t, ns, script, core.OutcomeUpToDate)
+			featureOutcome(t, ns, c.script, core.OutcomeReconciled)
+			featureOutcome(t, ns, c.script, core.OutcomeUpToDate)
 			conn, err := scratchPool.Conn(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -1165,6 +1135,19 @@ func TestFeatureRenameNamesTheHintsItsAutomaticNamesNeedAndIDsGoOn(t *testing.T)
 				t.Errorf("id = %d, want 3", id)
 			}
 		})
+	}
+}
+
+func TestFeatureTableRenameNamesTheHintForAnAutomaticNameWithAnotherDefinition(t *testing.T) {
+	requireDB(t)
+	ns := createFeatureNamespace(t)
+	defer dropFeatureNamespace(t, ns)
+	featureOutcome(t, ns, "CREATE TABLE a (id int PRIMARY KEY, v int NOT NULL)", core.OutcomeReconciled)
+	_, err := featureReconciler(t, ns, "-- @reconciler rename TABLE a -> b\n"+
+		"CREATE TABLE b (id int, v int, PRIMARY KEY (id, v))", false).Plan(context.Background())
+	if !errors.Is(err, core.ErrPlanning) ||
+		!strings.HasSuffix(err.Error(), `add "-- @reconciler rename PRIMARY_KEY a.a_pkey -> b.b_pkey"`) {
+		t.Fatalf("err = %v, want a planning error with the hint", err)
 	}
 }
 
@@ -1229,6 +1212,18 @@ func TestFeatureWhatUsesARenamedColumnIsNotBuiltAgain(t *testing.T) {
 			"-- @reconciler rename COLUMN t.v -> w\n-- @reconciler rename COLUMN t.k -> l\nCREATE TABLE t (w int, l int) PARTITION BY RANGE (w); CREATE TABLE p PARTITION OF t FOR VALUES FROM (0) TO (9) PARTITION BY LIST (l); CREATE TABLE q PARTITION OF p FOR VALUES IN (1); CREATE INDEX i ON p (l, w)", 2},
 		{"CREATE TABLE t (v int UNIQUE, CHECK (v > 0)); CREATE TABLE s (r int REFERENCES t (v))",
 			"-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\n-- @reconciler rename UNIQUE t.t_v_key -> u.u_w_key\n-- @reconciler rename CHECK t.t_v_check -> u.u_w_check\nCREATE TABLE u (w int UNIQUE, CHECK (w > 0)); CREATE TABLE s (r int REFERENCES u (w))", 4},
+		{"CREATE TABLE t (v int, k int); CREATE TABLE b (v int, q int); CREATE MATERIALIZED VIEW m AS SELECT v, k FROM t WHERE v > 0; CREATE UNIQUE INDEX i ON m (v); CREATE VIEW o AS SELECT m.v, b.q FROM m JOIN b ON m.v = b.v; CREATE VIEW n AS SELECT k FROM t WHERE v > 1",
+			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE TABLE b (v int, q int); CREATE MATERIALIZED VIEW m AS SELECT w, k FROM t WHERE w > 0; CREATE UNIQUE INDEX i ON m (w); CREATE VIEW o AS SELECT m.w, b.q FROM m JOIN b ON m.w = b.v; CREATE VIEW n AS SELECT k FROM t WHERE w > 1", 3},
+		{"CREATE TABLE t (v int, k int); CREATE VIEW o AS SELECT v, k FROM t; GRANT SELECT (v) ON o TO PUBLIC",
+			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE VIEW o AS SELECT w, k FROM t; GRANT SELECT (w) ON o TO PUBLIC", 3},
+		{"CREATE TABLE t (v int); CREATE VIEW o AS SELECT s.v FROM (SELECT v FROM t) s",
+			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int); CREATE VIEW o AS SELECT s.w FROM (SELECT w FROM t) s", 3},
+		{"CREATE TABLE t (v int, k int); CREATE TABLE b (v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'; CREATE TRIGGER g BEFORE UPDATE OF v, k ON t FOR EACH ROW WHEN (old.v <> new.v) EXECUTE FUNCTION f('v'); CREATE POLICY p ON t USING (v > 0 AND EXISTS (SELECT 1 FROM b WHERE b.v = t.v)); CREATE STATISTICS s ON k, v FROM t; CREATE STATISTICS x ON k, (k + v) FROM t",
+			"-- @reconciler rename COLUMN t.v -> a\nCREATE TABLE t (a int, k int); CREATE TABLE b (v int); CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'; CREATE TRIGGER g BEFORE UPDATE OF a, k ON t FOR EACH ROW WHEN (old.a <> new.a) EXECUTE FUNCTION f('v'); CREATE POLICY p ON t USING (a > 0 AND EXISTS (SELECT 1 FROM b WHERE b.v = t.a)); CREATE STATISTICS s ON k, a FROM t; CREATE STATISTICS x ON k, (k + a) FROM t", 1},
+		{"CREATE TABLE t (id serial PRIMARY KEY, v int UNIQUE CHECK (v > 0) REFERENCES t (id), k int, UNIQUE (v, k)); CREATE INDEX ON t (k, v)",
+			"-- @reconciler rename TABLE t -> u\n-- @reconciler rename COLUMN t.v -> u.w\nCREATE TABLE u (id serial PRIMARY KEY, w int UNIQUE CHECK (w > 0) REFERENCES u (id), k int, UNIQUE (w, k)); CREATE INDEX ON u (k, w)", 9},
+		{"CREATE TABLE t (v int UNIQUE)",
+			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int UNIQUE)", 2},
 		{"CREATE TABLE t (v int, k int); CREATE INDEX i ON t (v); CREATE INDEX j ON t (k, v)",
 			"-- @reconciler rename COLUMN t.v -> w\nCREATE TABLE t (w int, k int); CREATE UNIQUE INDEX i ON t (w); CREATE INDEX j ON t (k, w)", 3},
 	} {

@@ -44,6 +44,20 @@ var rewrites = model.ChangeHazard{LockLevel: model.LockAccessExclusive, Rewrites
 // drop fragments live there — nothing desired exists to read.
 func Render(difference model.Difference, snapshot model.SchemaSnapshot,
 	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	return render(difference, snapshot, nil, targetNamespace, options)
+}
+
+// RenderWithActual is Render for a caller that has both snapshots.
+func RenderWithActual(difference model.Difference, desired, actual model.SchemaSnapshot,
+	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
+	if difference.Type == model.DifferenceUnexpected {
+		desired = actual
+	}
+	return render(difference, desired, &actual, targetNamespace, options)
+}
+
+func render(difference model.Difference, snapshot model.SchemaSnapshot, actual *model.SchemaSnapshot,
+	targetNamespace string, options spi.RenderOptions) ([]model.PlannedChange, error) {
 	qns, err := Quote(targetNamespace)
 	if err != nil {
 		return nil, err
@@ -59,13 +73,14 @@ func Render(difference model.Difference, snapshot model.SchemaSnapshot,
 		return missing(id, want, snapshot, qns, options)
 	case model.DifferenceDrifted:
 		if len(options.Renames) > 0 && difference.Actual != nil && *difference.Actual != want.Definition {
-			renamed, err := renamedDefinition(id, difference.Actual.Canonical(), want.Definition.Canonical(),
-				options.Renames, snapshot)
+			renames := objectRenames{renames: options.Renames, approvedDrops: options.ApprovedDrops,
+				desired: snapshot, actual: actual}
+			renamed, outputs, err := renames.definition(id, difference.Actual.Canonical(), want.Definition.Canonical())
 			if err != nil {
 				return nil, err
 			}
 			if renamed == want.Definition.Canonical() {
-				return nil, nil // the renames do it all
+				return renamedOutputs(id, outputs, want, qns)
 			}
 			definition := model.Definition(renamed)
 			difference.Actual = &definition
@@ -585,6 +600,37 @@ func missingPrivileges(id model.ObjectId, want model.SchemaObject, qns string) (
 }
 
 // ---- DRIFTED ----------------------------------------------------------
+
+// renamedOutputs is what the renames leave to do: a view's own columns keep
+// their names until told otherwise.
+func renamedOutputs(id model.ObjectId, outputs []outputRename, want model.SchemaObject,
+	qns string) ([]model.PlannedChange, error) {
+	if len(outputs) == 0 {
+		return nil, nil
+	}
+	qName, err := Quote(id.Name)
+	if err != nil {
+		return nil, err
+	}
+	alter := "ALTER VIEW "
+	if id.Kind == model.KindMaterializedView {
+		alter = "ALTER MATERIALIZED VIEW "
+	}
+	var statements []string
+	for _, output := range outputs {
+		from, err := Quote(output.from)
+		if err != nil {
+			return nil, err
+		}
+		to, err := Quote(output.to)
+		if err != nil {
+			return nil, err
+		}
+		statements = append(statements, bind(alter+nsToken+"."+qName+" RENAME COLUMN "+from+" TO "+to, qns))
+	}
+	return []model.PlannedChange{pc(0, id, model.ChangeAlter, model.SafetyRebuild, statements,
+		defOf(want), "renamed columns of "+id.String(), false, lockExclusive)}, nil
+}
 
 // driftedMatview — A.6: a materialized view holds stored rows, so its
 // recreate is `DESTRUCTIVE` (5.6): `DROP`, `CREATE` and, unless

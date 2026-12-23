@@ -169,7 +169,9 @@ export async function read(connection: SqlConnection, namespace: string): Promis
         let fkOrdinal = 0;
         for (const c of t.parsed.constraints) {
             let kindCanonical = "columns=" + c.columns.map(Sql.quoteIdentifier).join(",")
-                    + ";sql=" + Sql.normalize(c.clause, namespace);
+                    + ";sql=" + (c.kind === ObjectKind.FOREIGN_KEY
+                            ? Sql.withTableAfter("REFERENCES", Sql.normalize(c.clause, namespace))
+                            : Sql.normalize(c.clause, namespace));
             if (c.kind === ObjectKind.FOREIGN_KEY) {
                 // Match pragma groups in declaration order; the grouped rows carry the authoritative actions.
                 const group = fkCanonical[fkOrdinal] ?? "";
@@ -193,7 +195,7 @@ export async function read(connection: SqlConnection, namespace: string): Promis
         if (row.type === "index") {
             if (row.sql == null || row.name.startsWith("sqlite_autoindex_")) continue;
             const id = new ObjectId(ObjectKind.INDEX, row.name, row.tbl_name);
-            const normalized = Sql.normalize(row.sql, namespace)
+            const normalized = Sql.withTableAfter("ON", Sql.normalize(row.sql, namespace))
                     + ";pragma=" + (indexMetadata.get(key(row.name)) ?? "");
             const preserved = Sql.normalizePreserveCase(row.sql, namespace);
             put(objects, new SchemaObject(id, new Definition(normalized), [],

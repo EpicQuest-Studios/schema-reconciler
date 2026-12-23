@@ -19,6 +19,7 @@ import studio.epicquest.schema.reconciler.model.ChangeHazard;
 import studio.epicquest.schema.reconciler.model.ChangeSafety;
 import studio.epicquest.schema.reconciler.model.Definition;
 import studio.epicquest.schema.reconciler.model.Difference;
+import studio.epicquest.schema.reconciler.model.DifferenceType;
 import studio.epicquest.schema.reconciler.model.LockLevel;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.ObjectIds;
@@ -72,6 +73,20 @@ public final class PgRender {
 
     public static List<PlannedChange> render(Difference difference, SchemaSnapshot snapshot,
                                              String targetNamespace, RenderOptions options) {
+        return render(difference, snapshot, Optional.empty(), targetNamespace, options);
+    }
+
+    /** {@link #render(Difference, SchemaSnapshot, String, RenderOptions)} for a caller with both snapshots. */
+    public static List<PlannedChange> renderWithActual(Difference difference, SchemaSnapshot desired,
+                                                       SchemaSnapshot actual, String targetNamespace,
+                                                       RenderOptions options) {
+        return render(difference, difference.type() == DifferenceType.UNEXPECTED ? actual : desired,
+                Optional.of(actual), targetNamespace, options);
+    }
+
+    private static List<PlannedChange> render(Difference difference, SchemaSnapshot snapshot,
+                                              Optional<SchemaSnapshot> actual,
+                                              String targetNamespace, RenderOptions options) {
         final var id = difference.id();
         final var want = snapshot.objects().get(id);
         return switch (difference.type()) {
@@ -81,10 +96,11 @@ public final class PgRender {
                         || difference.actual().get().equals(want.definition())) {
                     yield drifted(id, want, difference, snapshot, targetNamespace, options);
                 }
-                final var renamed = new Definition(PgRenames.renamedDefinition(id,
-                        difference.actual().get().canonical(), want.definition().canonical(),
-                        options.renames(), snapshot));
-                yield renamed.equals(want.definition()) ? List.of() // the renames do it all
+                final var after = new PgRenames(options, snapshot, actual).definition(id,
+                        difference.actual().get().canonical(), want.definition().canonical());
+                final var renamed = new Definition(after.canonical());
+                yield renamed.equals(want.definition())
+                        ? renamedOutputs(id, after.outputs(), want, targetNamespace)
                         : drifted(id, want, new Difference(id, difference.type(), difference.expected(),
                                 Optional.of(renamed)), snapshot, targetNamespace, options);
             }
@@ -442,6 +458,20 @@ public final class PgRender {
     }
 
     // ---- DRIFTED ----------------------------------------------------------
+
+    /** The renames do the rest; a view's own columns keep their names until told otherwise. */
+    private static List<PlannedChange> renamedOutputs(ObjectId id, Map<String, String> outputs,
+                                                      SchemaObject want, String ns) {
+        if (outputs.isEmpty()) {
+            return List.of();
+        }
+        final var alter = "ALTER " + (id.kind() == ObjectKind.VIEW ? "VIEW " : "MATERIALIZED VIEW ")
+                + TOKEN + "." + PgIdentifiers.quote(id.name()) + " RENAME COLUMN ";
+        return List.of(new PlannedChange(0, id, ChangeAction.ALTER, ChangeSafety.REBUILD,
+                outputs.entrySet().stream().map(e -> bind(alter + PgIdentifiers.quote(e.getKey()) + " TO "
+                        + PgIdentifiers.quote(e.getValue()), ns)).toList(),
+                Optional.of(want.definition()), "renamed columns of " + id, false, LOCK_EXCLUSIVE));
+    }
 
     /**
      * A.6: a materialized view holds stored rows, so its recreate is

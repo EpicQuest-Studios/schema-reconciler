@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Set;
 import studio.epicquest.schema.reconciler.PlanningException;
 import studio.epicquest.schema.reconciler.model.Difference;
+import studio.epicquest.schema.reconciler.model.DifferenceType;
 import studio.epicquest.schema.reconciler.model.ObjectId;
 import studio.epicquest.schema.reconciler.model.PlannedChange;
 import studio.epicquest.schema.reconciler.model.SchemaObject;
@@ -192,6 +193,19 @@ public interface Dialect {
     default List<PlannedChange> render(Difference difference, SchemaSnapshot snapshot,
                                        String targetNamespace, RenderOptions options) {
         return render(difference, snapshot, targetNamespace);
+    }
+
+    /**
+     * {@link #render(Difference, SchemaSnapshot, String, RenderOptions)} for a
+     * dialect whose DDL needs both snapshots. The core calls this form. The
+     * default passes on the desired snapshot, or the actual one for an
+     * {@code UNEXPECTED} difference.
+     */
+    default List<PlannedChange> renderWithActual(Difference difference, SchemaSnapshot desired,
+                                                 SchemaSnapshot actual, String targetNamespace,
+                                                 RenderOptions options) {
+        return render(difference, difference.type() == DifferenceType.UNEXPECTED ? actual : desired,
+                targetNamespace, options);
     }
 
     /**
