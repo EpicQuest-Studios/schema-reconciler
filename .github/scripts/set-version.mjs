@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Sets the version of all three languages: set-version.mjs <x.y.z>
+// Sets the version of all three languages and of SPEC.md: set-version.mjs <x.y.z>
 import { globSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -50,16 +50,14 @@ edit("typescript/package-lock.json", (s) => {
 });
 
 for (const lang of ["java", "typescript", "go"]) {
-    edit(`${lang}/BINDING.md`, (s) => s.replace(/^\| Implementation version \|.*$/m,
+    edit(`${lang}/BINDING.md`, (s) => s.replace(/^\| (Specification|Implementation) version \|.*$/gm,
         (line) => line.replace(oldText, next)));
     edit(`${lang}/README.md`, (s) => s.replace(oldText, next)); // install commands
 }
-const minor = (v) => v.split(".").slice(0, 2).join(".");
-if (minor(next) !== minor(old)) { // the specification has the same one
-    for (const lang of ["java", "typescript", "go"]) {
-        edit(`${lang}/BINDING.md`, (s) => s.replace(`| Specification version | ${minor(old)} |`,
-            `| Specification version | ${minor(next)} |`));
-    }
-    edit("SPEC.md", (s) => s.replace(`| **Version** | ${minor(old)},`, `| **Version** | ${minor(next)},`));
+if (next !== old) {
+    const versionLine = `| **Version** | ${old},`;
+    if (!read("SPEC.md").includes(versionLine)) throw new Error(`SPEC.md: "${versionLine}" not found`);
+    edit("SPEC.md", (s) => s.replace(versionLine, `| **Version** | ${next},`)
+        .replace(/^\| \*\*Date\*\* \|.*$/m, `| **Date** | ${new Date().toISOString().slice(0, 10)} |`));
 }
 console.log(`${old} -> ${next}`);

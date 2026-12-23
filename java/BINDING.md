@@ -4,7 +4,7 @@ This document is the normative Java binding of the language-neutral [schema-reco
 
 | | |
 |---|---|
-| Specification version | 0.13 |
+| Specification version | 0.13.0 |
 | Implementation version | 0.13.0 |
 | Java baseline | Java SE 21 or later |
 | Build baseline | Maven 3.9+ (the Maven wrapper is included) |

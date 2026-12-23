@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 0.13, Draft |
-| **Date** | 2026-12-22 |
+| **Version** | 0.13.0, Draft |
+| **Date** | 2026-12-23 |
 | **Reference profile** | PostgreSQL 14+ (Appendix A) |
 | **Conformance scenarios** | C-01 through C-70 (section 9.2) |
 | **Language bindings** | [Java](java/BINDING.md), [TypeScript](typescript/BINDING.md), [Go](go/BINDING.md) |
@@ -955,7 +955,7 @@ Package layout, artifact coordinates and publication mechanics are binding-speci
 
 1. Releases follow Semantic Versioning 2.0.0.
 2. Within a major version, the API and model must stay compatible according to the binding's normal source and binary/package compatibility rules. New SPI operations must be optional or otherwise non-breaking for existing dialect implementations. Before 1.0 the SPI may still change signatures, so dialect implementations must be recompiled or otherwise revalidated against each release.
-   - While the major version is 0 the specification version sets the implementation version: a small spec change — an editorial fix, a clarification, a narrow rule — bumps the patch version (`0.9.1`, `0.9.2`); a bigger spec change — new API surface, newly modeled catalog state, a new feature — bumps the minor version (`0.10.0`).
+   - The specification has the version of the release it belongs to, and every release sets both. While the major version is 0, the change to the specification decides which part goes up: a small spec change — an editorial fix, a clarification, a narrow rule — bumps the patch version (`0.9.1`, `0.9.2`); a bigger spec change — new API surface, newly modeled catalog state, a new feature — bumps the minor version (`0.10.0`).
 3. A dialect declares the core major version it was built against via `Dialect.coreMajorVersion` (6.1). The core must refuse, with `ConfigurationError`, a dialect reporting a different major version than its own.
 4. Changing a dialect's normalisation rules is a breaking change for that dialect, because it can turn equal objects into drifted ones.
 5. Every binding must document its minimum runtime/platform version. Implementations must use only stable standard-library facilities available on that baseline and must not rely on preview, experimental, incubator or deprecated-for-removal platform APIs.

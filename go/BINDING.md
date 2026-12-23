@@ -4,7 +4,7 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 
 | | |
 |---|---|
-| Specification version | 0.13 |
+| Specification version | 0.13.0 |
 | Implementation version | v0.13.0 |
 | Module | `github.com/EpicQuest-Studios/schema-reconciler/go` |
 | Go baseline | Go 1.26 or later |

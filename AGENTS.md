@@ -61,7 +61,7 @@ Published on GitHub only, to the `gh-pages` branch (`maven/`, `npm/` and `go/`) 
 - `.github/scripts/check-release.sh` rejects a release that changes or removes a published package. The Go package must have the checksum Go computes from the `go/v<x.y.z>` tag; the build compares them.
 - Signing records the file names, checksums, commit and workflow in Sigstore's public log, permanently. The packages themselves stay on GitHub.
 - Java, TypeScript and Go are always released together: the same version, built from the same commit, even when a change touches only one of them.
-- Versioning: the SPEC.md version sets the implementation version — `0.9.x` patch bumps for small spec changes, bump minor (`0.10.0`) for bigger spec changes (new API surface, newly modeled catalog state, new features).
+- Versioning: `SPEC.md` has the same full version as the packages, and the release sets both, also when `SPEC.md` did not change. Never edit it by hand. The spec change decides which part goes up — `0.9.x` patch bumps for small spec changes, bump minor (`0.10.0`) for bigger spec changes (new API surface, newly modeled catalog state, new features).
 
 ## Key Invariants
 
