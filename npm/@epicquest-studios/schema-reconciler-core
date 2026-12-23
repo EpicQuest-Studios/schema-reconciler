@@ -1,7 +1,7 @@
 {
   "name": "@epicquest-studios/schema-reconciler-core",
   "dist-tags": {
-    "latest": "0.12.3"
+    "latest": "0.13.0"
   },
   "versions": {
     "0.9.0": {
@@ -353,17 +353,68 @@
         "shasum": "f293200e1e8cf10956c21e089865e90cbb66fdd6",
         "unpackedSize": 308935
       }
+    },
+    "0.13.0": {
+      "name": "@epicquest-studios/schema-reconciler-core",
+      "version": "0.13.0",
+      "description": "Vendor-neutral, declarative, data-safe schema reconciliation — API, SPI and engine (TypeScript binding of SPEC.md).",
+      "license": "Apache-2.0",
+      "type": "module",
+      "exports": {
+        ".": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.js"
+        }
+      },
+      "files": [
+        "dist"
+      ],
+      "publishConfig": {
+        "registry": "https://epicquest-studios.github.io/schema-reconciler/npm"
+      },
+      "engines": {
+        "node": ">=22.18"
+      },
+      "scripts": {
+        "build": "tsc -p tsconfig.build.json",
+        "test": "node --test",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
+      },
+      "repository": {
+        "type": "git",
+        "url": "https://github.com/EpicQuest-Studios/schema-reconciler",
+        "directory": "typescript/packages/core"
+      },
+      "bugs": "https://github.com/EpicQuest-Studios/schema-reconciler/issues",
+      "keywords": [
+        "schema",
+        "migration",
+        "reconciler",
+        "declarative",
+        "ddl",
+        "database",
+        "engine"
+      ],
+      "homepage": "https://github.com/EpicQuest-Studios/schema-reconciler#readme",
+      "sideEffects": false,
+      "dist": {
+        "tarball": "https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-core-0.13.0.tgz",
+        "integrity": "sha512-yvpZXpf9Nei6zUfsRejbrhNyOPjVh3aZkC5PhFP4C5+S857X09UfR1L+vu/jrdM4jWy05Kxql24+FuaMCFmDgw==",
+        "shasum": "83a74ac7e3b3dabeee9b234384ded7d80c67e55a",
+        "unpackedSize": 345854
+      }
     }
   },
   "time": {
     "created": "2026-10-31T18:30:48.602Z",
-    "modified": "2026-12-22T17:00:52.308Z",
+    "modified": "2026-12-23T17:11:24.771Z",
     "0.9.0": "2026-10-31T18:30:48.602Z",
     "0.10.0": "2026-11-24T21:32:53.727Z",
     "0.11.0": "2026-12-01T18:36:59.897Z",
     "0.12.0": "2026-12-22T13:49:25.158Z",
     "0.12.1": "2026-12-22T15:53:17.679Z",
     "0.12.2": "2026-12-22T16:22:12.327Z",
-    "0.12.3": "2026-12-22T17:00:52.308Z"
+    "0.12.3": "2026-12-22T17:00:52.308Z",
+    "0.13.0": "2026-12-23T17:11:24.771Z"
   }
 }
