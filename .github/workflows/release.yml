@@ -16,7 +16,7 @@ on:
         type: string
         # Fixed text: GitHub allows no expression here, and does not let a
         # workflow push changes to workflow files. Update it after a release.
-        default: 0.14.0
+        default: 0.14.1
       publish:
         description: Sign and release
         type: boolean
