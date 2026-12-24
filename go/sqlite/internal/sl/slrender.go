@@ -11,15 +11,14 @@ import (
 	"github.com/EpicQuest-Studios/schema-reconciler/go/core/spi"
 )
 
-var rebuildLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true}
+// ALTER TABLE only edits the stored schema, except that DROP COLUMN rewrites the rows.
+var schemaLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive}
+var rewritesLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true}
 var tableRebuildHazard = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true,
 	Notes: []string{"run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
 		"run PRAGMA foreign_key_check before COMMIT"}}
 
-// ADD COLUMN only edits the stored schema; some definitions also have the rows checked.
-var addsLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive}
-var addsCheckedLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, ValidatesRows: true}
-var validatesLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true, ValidatesRows: true}
+var validatesLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, ValidatesRows: true}
 
 func mkchange(target model.ObjectId, action model.ChangeAction, safety model.ChangeSafety,
 	statements []string, expected *model.Definition, reason string,
@@ -552,9 +551,9 @@ func (st *state) missingColumn(target, id model.ObjectId, want model.SchemaObjec
 	alter := bindSQL("ALTER TABLE "+NamespaceToken+"."+QuoteIdentifier(id.Parent)+
 		" ADD COLUMN "+want.Attributes[ColumnSQL], st.ns)
 	expected := st.desired.Objects[target].Definition
-	hazard := addsLock
+	hazard := schemaLock
 	if topLevelWords(want.Attributes[ColumnSQL], "CHECK") > 0 {
-		hazard = addsCheckedLock
+		hazard = validatesLock
 	}
 	if fields["notnull"] != "true" {
 		return mkchange(target, model.ChangeCreate, model.SafetyAdditive, []string{alter}, &expected,
@@ -566,7 +565,7 @@ func (st *state) missingColumn(target, id model.ObjectId, want model.SchemaObjec
 	}
 	// SQLite accepts this on an empty table and refuses it on any other
 	return mkchange(target, model.ChangeCreate, model.SafetyDestructive, []string{alter}, &expected,
-		"missing NOT NULL column "+id.Name+" (fails on existing rows)", addsCheckedLock)
+		"missing NOT NULL column "+id.Name+" (fails on existing rows)", validatesLock)
 }
 
 func (st *state) drifted(id model.ObjectId, want model.SchemaObject) ([]model.PlannedChange, error) {
@@ -575,11 +574,11 @@ func (st *state) drifted(id model.ObjectId, want model.SchemaObject) ([]model.Pl
 	case model.KindIndex, model.KindView, model.KindTrigger:
 		return []model.PlannedChange{
 			onechange(id, model.ChangeDrop, model.SafetyRebuild, []string{bindObj(want, DropSQL, st.ns)},
-				nil, reason, rebuildLock),
+				nil, reason, schemaLock),
 			onechange(id, model.ChangeCreate, model.SafetyRebuild, []string{bindObj(want, CreateSQL, st.ns)},
-				&want.Definition, reason, rebuildLock)}, nil
+				&want.Definition, reason, schemaLock)}, nil
 	case model.KindColumn:
-		op, safety, hazard := "DROP", model.SafetyRebuild, rebuildLock
+		op, safety, hazard := "DROP", model.SafetyRebuild, schemaLock
 		if fieldsOf(want.Definition.Canonical())["notnull"] == "true" {
 			op, safety, hazard = "SET", model.SafetyDestructive, validatesLock
 			reason += " (SET NOT NULL validates existing rows)"
@@ -590,7 +589,7 @@ func (st *state) drifted(id model.ObjectId, want model.SchemaObject) ([]model.Pl
 	case model.KindCheck:
 		return []model.PlannedChange{
 			onechange(id, model.ChangeDrop, model.SafetyRebuild,
-				[]string{bindSQL(dropConstraint(id), st.ns)}, nil, reason, rebuildLock),
+				[]string{bindSQL(dropConstraint(id), st.ns)}, nil, reason, schemaLock),
 			onechange(id, model.ChangeCreate, model.SafetyRebuild,
 				[]string{bindSQL(addConstraint(id, want), st.ns)}, &want.Definition, reason, validatesLock)}, nil
 	default:
@@ -603,13 +602,17 @@ func (st *state) unexpected(id, now model.ObjectId, have model.SchemaObject) ([]
 	if now.Parent != "" && st.approved.Has(tableOID(now.Parent)) {
 		return nil, nil // goes with its table
 	}
-	safety := model.SafetyRebuild
+	safety, hazard := model.SafetyRebuild, schemaLock
 	drop := have.Attributes[DropSQL]
 	switch id.Kind {
 	case model.KindTable:
 		safety = model.SafetyDestructive
 	case model.KindColumn:
 		safety = model.SafetyDestructive
+		// a virtual column has no stored values to remove
+		if !strings.HasPrefix(have.Attributes[Generated], "virtual:") {
+			hazard = rewritesLock
+		}
 		drop = "ALTER TABLE " + NamespaceToken + "." + QuoteIdentifier(now.Parent) +
 			" DROP COLUMN " + QuoteIdentifier(now.Name)
 	case model.KindCheck:
@@ -619,7 +622,7 @@ func (st *state) unexpected(id, now model.ObjectId, have model.SchemaObject) ([]
 		return nil, core.NewPlanningErrorf("unexpected %s has no drop statement", id)
 	}
 	return mkchange(id, model.ChangeDrop, safety, []string{bindSQL(drop, st.ns)}, nil,
-		"unexpected "+id.String(), rebuildLock)
+		"unexpected "+id.String(), hazard)
 }
 
 // rebuildStatements is SQLite's documented safe ordering: create the
@@ -901,7 +904,7 @@ func RenderRename(from, to model.ObjectId, actual, desired model.SchemaSnapshot,
 	expected := have.Definition
 	return mkchange(to, model.ChangeAlter, model.SafetyRebuild,
 		[]string{bindSQL(sqlText, targetNamespace)}, &expected,
-		"renamed "+from.String()+" to "+to.String(), rebuildLock)
+		"renamed "+from.String()+" to "+to.String(), schemaLock)
 }
 
 func CoveredChildren(created model.Difference, desired model.SchemaSnapshot) []model.ObjectId {

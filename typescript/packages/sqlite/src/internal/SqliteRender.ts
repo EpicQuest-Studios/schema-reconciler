@@ -14,14 +14,13 @@ const TOKEN = "${namespace}";
 const TABLE_CONSTRAINTS: ReadonlySet<ObjectKind> = new Set([
         ObjectKind.PRIMARY_KEY, ObjectKind.UNIQUE,
         ObjectKind.FOREIGN_KEY, ObjectKind.CHECK]);
-const LOCK = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
+// ALTER TABLE only edits the stored schema, except that DROP COLUMN rewrites the rows
+const LOCK = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, false);
+const REWRITES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, false);
 const REBUILD_NOTES = [
         "run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
         "run PRAGMA foreign_key_check before COMMIT"];
-const VALIDATES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true);
-/** ADD COLUMN only edits the stored schema; some definitions also have the rows checked. */
-const ADDS = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, false);
-const ADDS_CHECKED = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, true);
+const VALIDATES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, true);
 const DESTRUCTIVE_PRUNE = new Set<ObjectKind>([ObjectKind.TABLE, ObjectKind.COLUMN]);
 
 function sqliteVersion(): number[] {
@@ -412,7 +411,7 @@ function missingColumn(target: ObjectId, id: ObjectId, want: SchemaObject,
     const dflt = fields.get("default") ?? "";
     const expected = state.desired.objects.get(target)!.definition;
     const hazard = topLevelWords(want.attributes.get(Catalog.COLUMN_SQL)!, new Set(["CHECK"])) > 0
-            ? ADDS_CHECKED : ADDS;
+            ? VALIDATES : LOCK;
     if (fields.get("notnull") !== "true") {
         return [change(target, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
                 [bind(alter, ns)], expected,
@@ -428,7 +427,7 @@ function missingColumn(target: ObjectId, id: ObjectId, want: SchemaObject,
     return [change(target, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
             [bind(alter, ns)], expected,
             "missing NOT NULL column " + id.name + " (fails on existing rows)",
-            false, ADDS_CHECKED)];
+            false, VALIDATES)];
 }
 
 function drifted(id: ObjectId, want: SchemaObject, state: State): PlannedChange[] {
@@ -478,8 +477,12 @@ function unexpected(id: ObjectId, now: ObjectId, have: SchemaObject,
     if (sql === undefined) {
         throw new PlanningException("unexpected " + id + " has no drop statement");
     }
+    // a virtual column has no stored values to remove
+    const rewrites = id.kind === ObjectKind.COLUMN
+            && !(have.attributes.get(Catalog.GENERATED) ?? "").startsWith("virtual:");
     return [new PlannedChange(0, id, ChangeAction.DROP, safety,
-            [bind(sql, state.ns)], undefined, "unexpected " + id, false, LOCK)];
+            [bind(sql, state.ns)], undefined, "unexpected " + id, false,
+            rewrites ? REWRITES : LOCK)];
 }
 
 function recreate(id: ObjectId, want: SchemaObject, ns: string,

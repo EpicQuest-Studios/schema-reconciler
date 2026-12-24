@@ -1162,3 +1162,112 @@ func TestNewColumnWarnsOfATableRewriteExactlyWhenThereIsOne(t *testing.T) {
 		})
 	}
 }
+
+func TestAnyOtherChangeWarnsOfATableRewriteExactlyWhenThereIsOne(t *testing.T) {
+	const page = 4096
+	for _, c := range []struct {
+		name, desired string
+		checks        bool
+	}{
+		{"rename a table",
+			"CREATE TABLE u(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"rename a column",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, q TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"set NOT NULL",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT NOT NULL, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			true},
+		{"drop NOT NULL",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"add a check",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0), CONSTRAINT j CHECK (n > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			true},
+		{"change a check",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id >= 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			true},
+		{"drop a check",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"change an index",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(b); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"drop an index",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT);  CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"change a view",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT b FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"change a trigger",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 2; END;",
+			false},
+		{"drop a table",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0));",
+			false},
+		{"drop a virtual column",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+		{"drop a column",
+			"CREATE TABLE t(id INTEGER PRIMARY KEY, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+			false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.db")
+			db, err := sql.Open("sqlite", "file:"+path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mustExec(t, db, fmt.Sprintf("PRAGMA page_size = %d; CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;"+
+				" WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000)"+
+				" INSERT INTO t SELECT x, 'padding padding padding ' || x, 1 FROM n", page))
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			builder := core.NewBuilder().DataSource(sqlite.NewDB(db)).Namespace("main").Dialect(sqlite.New()).
+				Policy(applyAll().WithPrune(true)).DesiredState(core.DesiredStateOfScript(c.desired))
+			switch c.name {
+			case "rename a table":
+				builder.Rename(model.ObjectId{Kind: model.KindTable, Name: "t"},
+					model.ObjectId{Kind: model.KindTable, Name: "u"})
+			case "rename a column":
+				builder.Rename(model.ObjectId{Kind: model.KindColumn, Name: "p", Parent: "t"},
+					model.ObjectId{Kind: model.KindColumn, Name: "q", Parent: "t"})
+			}
+			run, err := builder.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := run.Reconcile(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := 0
+			for at := 0; at < len(before); at += page {
+				if at+page > len(after) || !bytes.Equal(before[at:at+page], after[at:at+page]) {
+					changed++
+				}
+			}
+			// an older SQLite rebuilds the table for NOT NULL and CHECK
+			rewrites := changed > len(before)/page/2 || len(after) > len(before)*3/2
+			if want := c.name == "drop a column"; (want || strings.HasPrefix(c.name, "rename")) && rewrites != want {
+				t.Errorf("SQLite rewrote the table: %t, want %t", rewrites, want)
+			}
+			warns, checks := false, false
+			for _, change := range report.Plan.Changes {
+				warns = warns || change.Hazard.RewritesTable
+				checks = checks || change.Hazard.ValidatesRows
+			}
+			if warns != rewrites || checks != (c.checks && !rewrites) {
+				t.Errorf("warns of a rewrite %t, of a validation %t; %d pages changed: %v",
+					warns, checks, changed, report.Plan.Changes)
+			}
+		})
+	}
+}

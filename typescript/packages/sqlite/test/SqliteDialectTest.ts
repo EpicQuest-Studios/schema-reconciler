@@ -996,3 +996,85 @@ test("a new column warns of a table rewrite exactly when there is one", async t 
         assert.equal(plan.changes.some(c => c.hazard.validatesRows), validates, definition);
     }
 });
+
+test("any other change warns of a table rewrite exactly when there is one", async t => {
+    const page = 4096;
+    for (const [name, desired, checks] of [
+        ["rename a table",
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["rename a column",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, q TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["set NOT NULL",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT NOT NULL, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            true],
+        ["drop NOT NULL",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["add a check",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0), CONSTRAINT j CHECK (n > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            true],
+        ["change a check",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id >= 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            true],
+        ["drop a check",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["change an index",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(b); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["drop an index",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT);  CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["change a view",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT b FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["change a trigger",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 2; END;",
+            false],
+        ["drop a table",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0));",
+            false],
+        ["drop a virtual column",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+        ["drop a column",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;",
+            false],
+    ] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const file = join(dir, "test.db");
+        const seed = new DatabaseSync(file);
+        seed.exec("PRAGMA page_size = " + page + "; CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, n INT NOT NULL, v INT AS (id * 2) VIRTUAL, CONSTRAINT k CHECK (id > 0)); CREATE TABLE z(a INT, b INT); CREATE INDEX ix ON z(a); CREATE VIEW w AS SELECT a FROM z; CREATE TRIGGER g AFTER INSERT ON z BEGIN SELECT 1; END;"
+                + " WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000)"
+                + " INSERT INTO t SELECT x, 'padding padding padding ' || x, 1 FROM n");
+        seed.close();
+        const before = readFileSync(file);
+        const builder = SchemaReconciler.builder().dataSource(new SqliteDataSource(file)).namespace("main")
+                .dialect(dialect).desiredState(DesiredState.ofScript(desired))
+                .policy(ReconcilePolicy.defaults().withPrune(true).withDestructive(Decision.APPLY));
+        if (name === "rename a table") {
+            builder.rename(new ObjectId(ObjectKind.TABLE, "t"), new ObjectId(ObjectKind.TABLE, "u"));
+        } else if (name === "rename a column") {
+            builder.rename(new ObjectId(ObjectKind.COLUMN, "p", "t"), new ObjectId(ObjectKind.COLUMN, "q", "t"));
+        }
+        const run = builder.build();
+        const plan = await run.plan();
+        await run.apply(plan);
+        const after = readFileSync(file);
+        let changed = 0;
+        for (let at = 0; at < before.length; at += page) {
+            changed += before.subarray(at, at + page).equals(after.subarray(at, at + page)) ? 0 : 1;
+        }
+        // an older SQLite rebuilds the table for NOT NULL and CHECK
+        const rewrites = changed > before.length / page / 2 || after.length > before.length * 1.5;
+        assert.equal(plan.changes.some(c => c.hazard.rewritesTable), rewrites,
+                name + ": " + changed + " pages changed");
+        assert.equal(plan.changes.some(c => c.hazard.validatesRows), checks && !rewrites, name);
+        if (name === "drop a column" || name.startsWith("rename")) {
+            assert.equal(rewrites, name === "drop a column", name);
+        }
+    }
+});
