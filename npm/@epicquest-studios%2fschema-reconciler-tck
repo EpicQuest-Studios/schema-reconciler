@@ -1,7 +1,7 @@
 {
   "name": "@epicquest-studios/schema-reconciler-tck",
   "dist-tags": {
-    "latest": "0.14.0"
+    "latest": "0.14.1"
   },
   "versions": {
     "0.9.0": {
@@ -489,11 +489,65 @@
         "shasum": "9c1afc5e6f1c006710a329902e7f700e6893e5db",
         "unpackedSize": 121093
       }
+    },
+    "0.14.1": {
+      "name": "@epicquest-studios/schema-reconciler-tck",
+      "version": "0.14.1",
+      "description": "Dialect conformance suite (C-01…C-70) that every schema-reconciler dialect must pass — TypeScript binding.",
+      "license": "Apache-2.0",
+      "type": "module",
+      "exports": {
+        ".": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.js"
+        }
+      },
+      "files": [
+        "dist"
+      ],
+      "publishConfig": {
+        "registry": "https://epicquest-studios.github.io/schema-reconciler/npm"
+      },
+      "engines": {
+        "node": ">=22.18"
+      },
+      "dependencies": {
+        "@epicquest-studios/schema-reconciler-core": "0.14.1"
+      },
+      "scripts": {
+        "build": "tsc -p tsconfig.build.json",
+        "test": "node --test",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
+      },
+      "repository": {
+        "type": "git",
+        "url": "https://github.com/EpicQuest-Studios/schema-reconciler",
+        "directory": "typescript/packages/tck"
+      },
+      "bugs": "https://github.com/EpicQuest-Studios/schema-reconciler/issues",
+      "keywords": [
+        "schema",
+        "migration",
+        "reconciler",
+        "declarative",
+        "ddl",
+        "database",
+        "tck",
+        "conformance"
+      ],
+      "homepage": "https://github.com/EpicQuest-Studios/schema-reconciler#readme",
+      "sideEffects": false,
+      "dist": {
+        "tarball": "https://epicquest-studios.github.io/schema-reconciler/npm/tarballs/schema-reconciler-tck-0.14.1.tgz",
+        "integrity": "sha512-6Mld1tG8rxizLZRdiFAaJl+cBkPnV//b0gNErNnuOrIa1J/GYkNkdK0A2OwGAnrNqQVf+K9BLfm0HBwq4Hjeaw==",
+        "shasum": "2a93ce92777d9812f298160c801f15b9a78e5a08",
+        "unpackedSize": 121093
+      }
     }
   },
   "time": {
     "created": "2026-10-31T18:30:50.838Z",
-    "modified": "2026-12-23T18:02:04.947Z",
+    "modified": "2026-12-24T08:09:42.756Z",
     "0.9.0": "2026-10-31T18:30:50.838Z",
     "0.10.0": "2026-11-24T21:32:56.446Z",
     "0.11.0": "2026-12-01T18:37:01.748Z",
@@ -502,6 +556,7 @@
     "0.12.2": "2026-12-22T16:22:14.196Z",
     "0.12.3": "2026-12-22T17:00:53.005Z",
     "0.13.0": "2026-12-23T17:11:25.749Z",
-    "0.14.0": "2026-12-23T18:02:04.947Z"
+    "0.14.0": "2026-12-23T18:02:04.947Z",
+    "0.14.1": "2026-12-24T08:09:42.756Z"
   }
 }
