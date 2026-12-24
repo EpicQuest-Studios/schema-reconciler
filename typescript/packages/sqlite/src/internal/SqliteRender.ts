@@ -19,6 +19,9 @@ const REBUILD_NOTES = [
         "run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
         "run PRAGMA foreign_key_check before COMMIT"];
 const VALIDATES = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, true, true);
+/** ADD COLUMN only edits the stored schema; some definitions also have the rows checked. */
+const ADDS = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, false);
+const ADDS_CHECKED = new ChangeHazard(LockLevel.ACCESS_EXCLUSIVE, false, true);
 const DESTRUCTIVE_PRUNE = new Set<ObjectKind>([ObjectKind.TABLE, ObjectKind.COLUMN]);
 
 function sqliteVersion(): number[] {
@@ -408,22 +411,24 @@ function missingColumn(target: ObjectId, id: ObjectId, want: SchemaObject,
             + " ADD COLUMN " + want.attributes.get(Catalog.COLUMN_SQL)!;
     const dflt = fields.get("default") ?? "";
     const expected = state.desired.objects.get(target)!.definition;
+    const hazard = topLevelWords(want.attributes.get(Catalog.COLUMN_SQL)!, new Set(["CHECK"])) > 0
+            ? ADDS_CHECKED : ADDS;
     if (fields.get("notnull") !== "true") {
         return [change(target, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
                 [bind(alter, ns)], expected,
-                "missing nullable column " + id.name, false, LOCK)];
+                "missing nullable column " + id.name, false, hazard)];
     }
     if (dflt !== "" && Sql.isConstantDefault(dflt) && !/^NULL$/i.test(dflt)) {
         return [change(target, ChangeAction.CREATE, ChangeSafety.ADDITIVE,
                 [bind(alter, ns)], expected,
                 "missing NOT NULL column " + id.name + " with a constant default",
-                false, VALIDATES)];
+                false, hazard)];
     }
     // SQLite accepts this on an empty table and refuses it on any other
     return [change(target, ChangeAction.CREATE, ChangeSafety.DESTRUCTIVE,
             [bind(alter, ns)], expected,
             "missing NOT NULL column " + id.name + " (fails on existing rows)",
-            false, VALIDATES)];
+            false, ADDS_CHECKED)];
 }
 
 function drifted(id: ObjectId, want: SchemaObject, state: State): PlannedChange[] {

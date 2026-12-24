@@ -15,6 +15,10 @@ var rebuildLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, Rewri
 var tableRebuildHazard = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true,
 	Notes: []string{"run with PRAGMA foreign_keys = OFF set before BEGIN, or dropping the old table fires ON DELETE actions",
 		"run PRAGMA foreign_key_check before COMMIT"}}
+
+// ADD COLUMN only edits the stored schema; some definitions also have the rows checked.
+var addsLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive}
+var addsCheckedLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, ValidatesRows: true}
 var validatesLock = model.ChangeHazard{LockLevel: model.LockAccessExclusive, RewritesTable: true, ValidatesRows: true}
 
 func mkchange(target model.ObjectId, action model.ChangeAction, safety model.ChangeSafety,
@@ -548,17 +552,21 @@ func (st *state) missingColumn(target, id model.ObjectId, want model.SchemaObjec
 	alter := bindSQL("ALTER TABLE "+NamespaceToken+"."+QuoteIdentifier(id.Parent)+
 		" ADD COLUMN "+want.Attributes[ColumnSQL], st.ns)
 	expected := st.desired.Objects[target].Definition
+	hazard := addsLock
+	if topLevelWords(want.Attributes[ColumnSQL], "CHECK") > 0 {
+		hazard = addsCheckedLock
+	}
 	if fields["notnull"] != "true" {
 		return mkchange(target, model.ChangeCreate, model.SafetyAdditive, []string{alter}, &expected,
-			"missing nullable column "+id.Name, rebuildLock)
+			"missing nullable column "+id.Name, hazard)
 	}
 	if dflt := fields["default"]; dflt != "" && IsConstantDefault(dflt) && !strings.EqualFold(dflt, "NULL") {
 		return mkchange(target, model.ChangeCreate, model.SafetyAdditive, []string{alter}, &expected,
-			"missing NOT NULL column "+id.Name+" with a constant default", validatesLock)
+			"missing NOT NULL column "+id.Name+" with a constant default", hazard)
 	}
 	// SQLite accepts this on an empty table and refuses it on any other
 	return mkchange(target, model.ChangeCreate, model.SafetyDestructive, []string{alter}, &expected,
-		"missing NOT NULL column "+id.Name+" (fails on existing rows)", validatesLock)
+		"missing NOT NULL column "+id.Name+" (fails on existing rows)", addsCheckedLock)
 }
 
 func (st *state) drifted(id model.ObjectId, want model.SchemaObject) ([]model.PlannedChange, error) {

@@ -1,6 +1,7 @@
 package sqlite_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -1097,5 +1098,67 @@ func TestWhatUsesARenamedColumnIsNotBuiltAgain(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestNewColumnWarnsOfATableRewriteExactlyWhenThereIsOne(t *testing.T) {
+	const page = 4096
+	for _, c := range []struct {
+		definition          string
+		rewrites, validates bool
+	}{
+		{"int", false, false},
+		{"int DEFAULT 5", false, false},
+		{"text NOT NULL DEFAULT 'x'", false, false},
+		{"int REFERENCES t(id)", false, false},
+		{"int GENERATED ALWAYS AS (id * 2) VIRTUAL", false, false},
+		{"int CHECK (c > 0)", false, true},
+		{"int NOT NULL DEFAULT 1 CHECK (c > 0)", false, true},
+		{"int GENERATED ALWAYS AS (id * 2) VIRTUAL NOT NULL", false, true},
+		{"int GENERATED ALWAYS AS (id * 2) STORED", true, false},
+		{"text DEFAULT CURRENT_TIMESTAMP", true, false},
+	} {
+		t.Run(c.definition, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.db")
+			db, err := sql.Open("sqlite", "file:"+path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mustExec(t, db, fmt.Sprintf("PRAGMA page_size = %d; CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT);"+
+				" WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000)"+
+				" INSERT INTO t SELECT x, 'padding padding padding ' || x FROM n", page))
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := approvingRun(t, db,
+				"CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, c "+c.definition+")", applyAll())
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := 0
+			for at := 0; at < len(before) && at < len(after); at += page {
+				if !bytes.Equal(before[at:at+page], after[at:at+page]) {
+					changed++
+				}
+			}
+			if got := changed > len(before)/page/2 || len(after) > len(before)*3/2; got != c.rewrites {
+				t.Errorf("SQLite rewrote the table: %t (%d pages changed), want %t", got, changed, c.rewrites)
+			}
+			rewrites, validates := false, false
+			for _, change := range report.Plan.Changes {
+				rewrites = rewrites || change.Hazard.RewritesTable
+				validates = validates || change.Hazard.ValidatesRows
+			}
+			if rewrites != c.rewrites || validates != c.validates {
+				t.Errorf("warns of a rewrite %t, of a validation %t, want %t, %t",
+					rewrites, validates, c.rewrites, c.validates)
+			}
+		})
 	}
 }

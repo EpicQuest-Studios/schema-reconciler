@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApplyException, Decision, DesiredState, DesiredStateException, Duration,
@@ -955,3 +955,44 @@ for (const [before, after, changes] of [
         });
     }
 }
+
+test("a new column warns of a table rewrite exactly when there is one", async t => {
+    const page = 4096;
+    for (const [definition, rewrites, validates] of [
+        ["int", false, false],
+        ["int DEFAULT 5", false, false],
+        ["text NOT NULL DEFAULT 'x'", false, false],
+        ["int REFERENCES t(id)", false, false],
+        ["int GENERATED ALWAYS AS (id * 2) VIRTUAL", false, false],
+        ["int CHECK (c > 0)", false, true],
+        ["int NOT NULL DEFAULT 1 CHECK (c > 0)", false, true],
+        ["int GENERATED ALWAYS AS (id * 2) VIRTUAL NOT NULL", false, true],
+        ["int GENERATED ALWAYS AS (id * 2) STORED", true, false],
+        ["text DEFAULT CURRENT_TIMESTAMP", true, false],
+    ] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "rcl-sqlite-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const file = join(dir, "test.db");
+        const seed = new DatabaseSync(file);
+        seed.exec("PRAGMA page_size = " + page + "; CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT);"
+                + " WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000)"
+                + " INSERT INTO t SELECT x, 'padding padding padding ' || x FROM n");
+        seed.close();
+        const before = readFileSync(file);
+        const run = SchemaReconciler.builder().dataSource(new SqliteDataSource(file)).namespace("main")
+                .dialect(dialect).policy(ReconcilePolicy.defaults().withDestructive(Decision.APPLY))
+                .desiredState(DesiredState.ofScript(
+                        "CREATE TABLE t(id INTEGER PRIMARY KEY, p TEXT, c " + definition + ")")).build();
+        const plan = await run.plan();
+        await run.apply(plan);
+        const after = readFileSync(file);
+        let changed = 0;
+        for (let at = 0; at < before.length; at += page) {
+            changed += before.subarray(at, at + page).equals(after.subarray(at, at + page)) ? 0 : 1;
+        }
+        assert.equal(changed > before.length / page / 2 || after.length > before.length * 1.5,
+                rewrites, definition + ": " + changed + " pages changed");
+        assert.equal(plan.changes.some(c => c.hazard.rewritesTable), rewrites, definition);
+        assert.equal(plan.changes.some(c => c.hazard.validatesRows), validates, definition);
+    }
+});
