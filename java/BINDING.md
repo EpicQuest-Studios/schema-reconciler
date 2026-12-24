@@ -4,8 +4,8 @@ This document is the normative Java binding of the language-neutral [schema-reco
 
 | | |
 |---|---|
-| Specification version | 0.14.0 |
-| Implementation version | 0.14.0 |
+| Specification version | 0.14.1 |
+| Implementation version | 0.14.1 |
 | Java baseline | Java SE 21 or later |
 | Build baseline | Maven 3.9+ (the Maven wrapper is included) |
 | Database access | JDBC 4.3 (`javax.sql.DataSource`, `java.sql.Connection`) |

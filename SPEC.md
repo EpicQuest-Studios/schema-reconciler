@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 0.14.0, Draft |
-| **Date** | 2026-12-23 |
+| **Version** | 0.14.1, Draft |
+| **Date** | 2026-12-24 |
 | **Reference profile** | PostgreSQL 14+ (Appendix A) |
 | **Conformance scenarios** | C-01 through C-77 (section 9.2) |
 | **Language bindings** | [Java](java/BINDING.md), [TypeScript](typescript/BINDING.md), [Go](go/BINDING.md) |

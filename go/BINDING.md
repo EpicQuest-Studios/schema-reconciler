@@ -4,8 +4,8 @@ This document is the normative Go binding of the language-neutral [schema-reconc
 
 | | |
 |---|---|
-| Specification version | 0.14.0 |
-| Implementation version | v0.14.0 |
+| Specification version | 0.14.1 |
+| Implementation version | v0.14.1 |
 | Module | `github.com/EpicQuest-Studios/schema-reconciler/go` |
 | Go baseline | Go 1.26 or later |
 | Database access | `database/sql` through the SPI's `spi.DB`/`spi.Conn` abstraction |
