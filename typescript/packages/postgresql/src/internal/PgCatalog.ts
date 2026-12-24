@@ -28,6 +28,8 @@ export const STORAGE_SQL = "storageSql";
 export const ATTNUM = "attnum";
 export const NOTNULL = "notnull";
 export const DEFAULT = "default";
+/** Present when adding the column to a table makes the server rewrite it. */
+export const ADD_REWRITES = "addRewrites";
 const SIG_ARGS = "sigargs";
 /** `f` function or `p` procedure — ALTER ... OWNER TO applies to both. */
 export const PROKIND = "prokind";
@@ -775,6 +777,9 @@ class Data {
             }
             attrs.set(ATTNUM, str(row.attnum));
             attrs.set(NOTNULL, String(notnull));
+            if (bool(row.addrewrites)) {
+                attrs.set(ADD_REWRITES, "true");
+            }
             if (generated.length > 0) {
                 canonical += ";generated=" + generated + ":" + defexpr;
                 sql += " GENERATED ALWAYS AS (" + defexpr + ") "

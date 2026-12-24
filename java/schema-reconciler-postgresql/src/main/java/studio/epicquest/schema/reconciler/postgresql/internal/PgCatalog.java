@@ -50,6 +50,8 @@ public final class PgCatalog {
     public static final String ATTNUM = "attnum";
     public static final String NOTNULL = "notnull";
     public static final String DEFAULT = "default";
+    /** Present when adding the column to a table makes the server rewrite it. */
+    public static final String ADD_REWRITES = "addRewrites";
     public static final String SIG_ARGS = "sigargs";
     /** {@code f} for a function, {@code p} for a procedure (pg_proc.prokind). */
     public static final String PROKIND = "prokind";
@@ -544,6 +546,9 @@ public final class PgCatalog {
                         }
                         attrs.put(ATTNUM, rs.getString("attnum"));
                         attrs.put(NOTNULL, Boolean.toString(notnull));
+                        if (rs.getBoolean("addrewrites")) {
+                            attrs.put(ADD_REWRITES, "true");
+                        }
                         if (!generated.isEmpty()) {
                             canonical.append(";generated=").append(generated)
                                     .append(":").append(defexpr);

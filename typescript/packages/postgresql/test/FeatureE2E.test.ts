@@ -12,6 +12,7 @@ import { Decision, DesiredState, DesiredStateException, DifferenceType, Duration
         from "@epicquest-studios/schema-reconciler-core";
 import { PostgreSqlDialect } from "../src/PostgreSqlDialect.ts";
 import { PgHookStore } from "../src/PgHookStore.ts";
+import * as PgQueries from "../src/internal/PgQueries.ts";
 import { PgTestDataSource, available, database, execute } from "./PgTestDatabase.ts";
 
 /**
@@ -559,6 +560,77 @@ describe("FeatureE2ETest", {
             } finally {
                 await drop(ns);
             }
+        }
+    });
+
+    it("a new column warns of a table rewrite exactly when there is one", async () => {
+        const ns = await namespace();
+        try {
+            const q = dialect.quoteIdentifier(ns);
+            const cases: [string, boolean][] = [
+                ["int", false],
+                ["int DEFAULT 1", false],
+                ["timestamptz DEFAULT now()", false],
+                ["text DEFAULT lower('X')", false],
+                ["int NOT NULL DEFAULT 1", false],
+                ["plain_d", false],
+                ["default_d", false],
+                ["uuid DEFAULT gen_random_uuid()", true],
+                ["timestamptz DEFAULT clock_timestamp()", true],
+                ["bigint DEFAULT nextval('sq')", true],
+                ["float8 DEFAULT 1 + random()", true],
+                ["int GENERATED ALWAYS AS (id * 2) STORED", true],
+                ["checked_d", true],
+                ["checked_d NOT NULL DEFAULT 1", true],
+                ["nested_d", true],
+                ["volatile_d", true],
+            ];
+            const c = await ds.connect();
+            try {
+                if ((await c.metadata()).databaseMajorVersion >= 18) {
+                    cases.push(["int GENERATED ALWAYS AS (id * 2) VIRTUAL", false]);
+                }
+                const types = "CREATE SEQUENCE sq;"
+                        + "CREATE DOMAIN plain_d AS int;"
+                        + "CREATE DOMAIN default_d AS int DEFAULT 5;"
+                        + "CREATE DOMAIN checked_d AS int CHECK (VALUE > 0);"
+                        + "CREATE DOMAIN nested_d AS checked_d;"
+                        + "CREATE DOMAIN volatile_d AS float8 DEFAULT random();";
+                const files = async () => new Map((await c.query<{ name: string, file: string }>(
+                        "SELECT relname AS name, relfilenode::text AS file FROM pg_class"
+                                + " WHERE relnamespace = $1::regnamespace AND relkind = 'r'", [q]))
+                        .map(r => [r.name, r.file]));
+                await c.execute("SET search_path = " + q + ";" + types
+                        + cases.map((_, i) => "CREATE TABLE t" + i + " (id int);"
+                                + "INSERT INTO t" + i + " VALUES (1), (2);").join(""));
+                const before = await files();
+                const run = reconciler(ns, types + cases.map(([def], i) =>
+                        "CREATE TABLE t" + i + " (id int, c " + def + ");").join("")).build();
+                const plan = await run.plan();
+                await run.apply(plan);
+                const after = await files();
+                for (const [i, [def, rewrites]] of cases.entries()) {
+                    const change = plan.changes.find(x => x.target.parent === "t" + i)!;
+                    assert.equal(before.get("t" + i) !== after.get("t" + i), rewrites, def);
+                    assert.equal(change.hazard.rewritesTable, rewrites, def);
+                }
+            } finally {
+                await c.close();
+            }
+        } finally {
+            await drop(ns);
+        }
+    });
+
+    it("the relations query does not scan pg_type for every relation", async () => {
+        const c = await ds.connect();
+        try {
+            // pg_type has no index on typrelid, so a lookup by it reads the whole table
+            const plan = await c.query("EXPLAIN " + PgQueries.get("relations")
+                    .replaceAll("$1", "'pg_catalog'"));
+            assert.doesNotMatch(JSON.stringify(plan), /pg_type/);
+        } finally {
+            await c.close();
         }
     });
 

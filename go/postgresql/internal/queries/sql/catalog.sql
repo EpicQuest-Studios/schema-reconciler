@@ -72,8 +72,7 @@ SELECT c.oid, c.relname, c.relkind, c.relpersistence,
          WHERE i.inhrelid = c.oid) AS parentkinds,
        (SELECT ic.relname FROM pg_index ix JOIN pg_class ic ON ic.oid = ix.indexrelid
          WHERE ix.indrelid = c.oid AND ix.indisreplident) AS replindex,
-       (SELECT t.oid FROM pg_type t
-         WHERE t.typrelid = c.oid) AS typeoid,
+       nullif(c.reltype, 0) AS typeoid,
        s.srvname AS ftserver, f.ftoptions::text AS ftoptions
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_foreign_table f ON f.ftrelid = c.oid
@@ -93,6 +92,21 @@ SELECT c.relname AS parent, c.oid AS reloid, a.attnum,
            WHERE cn.conrelid = a.attrelid AND cn.contype = 'n'
              AND a.attnum = ANY(cn.conkey))) AS notnull,
        pg_get_expr(d.adbin, d.adrelid) AS defexpr,
+       -- whether adding this column to a table makes the server rewrite it: a value
+       -- that differs per row, or a domain whose constraints it checks for each row
+       (a.attgenerated = 's' OR a.attidentity <> ''
+        OR CASE WHEN coalesce(d.adbin, t.typdefaultbin) IS NOT NULL THEN EXISTS (
+           SELECT 1 FROM regexp_matches(coalesce(d.adbin, t.typdefaultbin)::text,
+                                        ':(op)*funcid ([0-9]+)', 'g') f
+           WHERE (SELECT p.provolatile FROM pg_proc p WHERE p.oid = f[2]::oid) = 'v') ELSE false END
+        OR CASE WHEN t.typtype = 'd' THEN EXISTS (
+           WITH RECURSIVE dom AS (
+               SELECT t.oid, t.typbasetype, t.typnotnull
+               UNION ALL
+               SELECT b.oid, b.typbasetype, b.typnotnull
+               FROM dom JOIN pg_type b ON b.oid = dom.typbasetype)
+           SELECT 1 FROM dom WHERE dom.typnotnull OR EXISTS (
+               SELECT 1 FROM pg_constraint k WHERE k.contypid = dom.oid)) ELSE false END) AS addrewrites,
        format_type(ids.seqtypid, NULL) AS idtype,
        ids.seqincrement, ids.seqmin, ids.seqmax,
        ids.seqstart, ids.seqcache, ids.seqcycle

@@ -337,7 +337,8 @@ public final class PgRender {
         owned.forEach(seq -> statements.add(bind(seq, PgCatalog.OWNED_SQL, ns)));
         final var defexpr = want.attributes().get(PgCatalog.DEFAULT);
         var safety = ChangeSafety.ADDITIVE;
-        var hazard = LOCK_EXCLUSIVE;
+        var hazard = want.attributes().containsKey(PgCatalog.ADD_REWRITES)
+                ? REWRITES : LOCK_EXCLUSIVE;
         final String reason;
         if (!Boolean.parseBoolean(want.attributes().get(PgCatalog.NOTNULL))) {
             reason = "missing nullable column " + id.name();

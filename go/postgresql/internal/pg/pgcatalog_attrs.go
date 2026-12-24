@@ -16,7 +16,10 @@ const (
 	AttrAttnum     = "attnum"
 	AttrNotnull    = "notnull"
 	AttrDefault    = "default"
-	attrSigArgs    = "sigargs"
+	// AttrAddRewrites is present when adding the column to a table makes the
+	// server rewrite it.
+	AttrAddRewrites = "addRewrites"
+	attrSigArgs     = "sigargs"
 	// AttrProkind — `f` function or `p` procedure — ALTER ... OWNER TO
 	// applies to both.
 	AttrProkind    = "prokind"

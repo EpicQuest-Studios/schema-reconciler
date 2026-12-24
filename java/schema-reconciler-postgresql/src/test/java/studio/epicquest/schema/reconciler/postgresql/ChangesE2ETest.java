@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -131,6 +132,60 @@ class ChangesE2ETest {
         refused(PolicyViolationException.class, script, DEFAULTS);
         converges(script, APPROVE_ALL);
         assertEquals("2", value("SELECT count(DISTINCT u) FROM $ns.t"));
+    }
+
+    @Test
+    void aNewColumnWarnsOfATableRewriteExactlyWhenThereIsOne() throws Exception {
+        final var cases = new LinkedHashMap<String, Boolean>();
+        cases.put("int", false);
+        cases.put("int DEFAULT 1", false);
+        cases.put("timestamptz DEFAULT now()", false);
+        cases.put("text DEFAULT lower('X')", false);
+        cases.put("int NOT NULL DEFAULT 1", false);
+        cases.put("plain_d", false);
+        cases.put("default_d", false);
+        cases.put("uuid DEFAULT gen_random_uuid()", true);
+        cases.put("timestamptz DEFAULT clock_timestamp()", true);
+        cases.put("bigint DEFAULT nextval('sq')", true);
+        cases.put("float8 DEFAULT 1 + random()", true);
+        cases.put("int GENERATED ALWAYS AS (id * 2) STORED", true);
+        cases.put("checked_d", true);
+        cases.put("checked_d NOT NULL DEFAULT 1", true);
+        cases.put("nested_d", true);
+        cases.put("volatile_d", true);
+        if (Integer.parseInt(value("SHOW server_version_num")) >= 180000) {
+            cases.put("int GENERATED ALWAYS AS (id * 2) VIRTUAL", false);
+        }
+        final var types = "CREATE SEQUENCE sq;"
+                + "CREATE DOMAIN plain_d AS int;"
+                + "CREATE DOMAIN default_d AS int DEFAULT 5;"
+                + "CREATE DOMAIN checked_d AS int CHECK (VALUE > 0);"
+                + "CREATE DOMAIN nested_d AS checked_d;"
+                + "CREATE DOMAIN volatile_d AS float8 DEFAULT random();";
+        final var before = new StringBuilder(types);
+        final var script = new StringBuilder(types);
+        var i = 0;
+        for (final var definition : cases.keySet()) {
+            before.append("CREATE TABLE t" + i + " (id int); INSERT INTO t" + i + " VALUES (1), (2);");
+            script.append("CREATE TABLE t" + i++ + " (id int, c " + definition + ");");
+        }
+        setup(before.toString());
+        final var files = new ArrayList<String>();
+        for (var t = 0; t < i; t++) {
+            files.add(value("SELECT pg_relation_filenode('$ns.t" + t + "')"));
+        }
+        final var run = reconciler(script.toString(), DEFAULTS).build();
+        final var plan = run.plan();
+        run.apply(plan);
+        i = 0;
+        for (final var expected : cases.entrySet()) {
+            final var table = "t" + i;
+            final var change = plan.changes().stream()
+                    .filter(c -> c.target().parent().orElse("").equals(table)).findFirst().orElseThrow();
+            assertEquals(expected.getValue(), !files.get(i++).equals(
+                    value("SELECT pg_relation_filenode('$ns." + table + "')")), expected.getKey());
+            assertEquals(expected.getValue(), change.hazard().rewritesTable(), expected.getKey());
+        }
     }
 
     @Test

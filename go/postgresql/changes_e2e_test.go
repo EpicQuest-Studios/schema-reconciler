@@ -146,6 +146,71 @@ func TestChangeAddsVolatileDefaultColumnOnceApproved(t *testing.T) {
 	r.wantValue("2", "SELECT count(DISTINCT u) FROM $ns.t")
 }
 
+func TestChangeNewColumnWarnsOfATableRewriteExactlyWhenThereIsOne(t *testing.T) {
+	r := newChangeRun(t)
+	cases := []struct {
+		definition string
+		rewrites   bool
+	}{
+		{"int", false},
+		{"int DEFAULT 1", false},
+		{"timestamptz DEFAULT now()", false},
+		{"text DEFAULT lower('X')", false},
+		{"int NOT NULL DEFAULT 1", false},
+		{"plain_d", false},
+		{"default_d", false},
+		{"uuid DEFAULT gen_random_uuid()", true},
+		{"timestamptz DEFAULT clock_timestamp()", true},
+		{"bigint DEFAULT nextval('sq')", true},
+		{"float8 DEFAULT 1 + random()", true},
+		{"int GENERATED ALWAYS AS (id * 2) STORED", true},
+		{"checked_d", true},
+		{"checked_d NOT NULL DEFAULT 1", true},
+		{"nested_d", true},
+		{"volatile_d", true},
+	}
+	if r.value("SELECT current_setting('server_version_num')::int >= 180000") == "true" {
+		cases = append(cases, struct {
+			definition string
+			rewrites   bool
+		}{"int GENERATED ALWAYS AS (id * 2) VIRTUAL", false})
+	}
+	types := "CREATE SEQUENCE sq;" +
+		"CREATE DOMAIN plain_d AS int;" +
+		"CREATE DOMAIN default_d AS int DEFAULT 5;" +
+		"CREATE DOMAIN checked_d AS int CHECK (VALUE > 0);" +
+		"CREATE DOMAIN nested_d AS checked_d;" +
+		"CREATE DOMAIN volatile_d AS float8 DEFAULT random();"
+	before, script := types, types
+	for i, c := range cases {
+		before += fmt.Sprintf("CREATE TABLE t%d (id int); INSERT INTO t%d VALUES (1), (2);", i, i)
+		script += fmt.Sprintf("CREATE TABLE t%d (id int, c %s);", i, c.definition)
+	}
+	r.setup(before)
+	file := func(i int) string {
+		return r.value(fmt.Sprintf("SELECT pg_relation_filenode('$ns.t%d')", i))
+	}
+	var files []string
+	for i := range cases {
+		files = append(files, file(i))
+	}
+	report := r.converges(script, core.DefaultPolicy())
+	for i, c := range cases {
+		n := slices.IndexFunc(report.Plan.Changes, func(p model.PlannedChange) bool {
+			return p.Target.Parent == fmt.Sprintf("t%d", i)
+		})
+		if n < 0 {
+			t.Fatalf("%s: no change", c.definition)
+		}
+		if got := files[i] != file(i); got != c.rewrites {
+			t.Errorf("%s: PostgreSQL rewrote the table: %t, want %t", c.definition, got, c.rewrites)
+		}
+		if got := report.Plan.Changes[n].Hazard.RewritesTable; got != c.rewrites {
+			t.Errorf("%s: warns of a rewrite: %t, want %t", c.definition, got, c.rewrites)
+		}
+	}
+}
+
 func TestChangeAddsColumnWithoutDefaultToAnEmptyTableOnly(t *testing.T) {
 	r := newChangeRun(t)
 	script := "CREATE TABLE t (id int, must int NOT NULL)"

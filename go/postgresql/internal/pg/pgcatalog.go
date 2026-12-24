@@ -899,6 +899,9 @@ func (d *catalogData) loadColumns(ctx context.Context, conn spi.Conn) error {
 			AttrAttnum:  str(r["attnum"]),
 			AttrNotnull: strconv.FormatBool(notnull),
 		}
+		if boolOf(r["addrewrites"]) {
+			attrs[AttrAddRewrites] = "true"
+		}
 		// storage and compression are emitted only when they deviate
 		// from the type default (like a custom collation). STORAGE in
 		// a column definition needs PostgreSQL 16, so it is set apart;

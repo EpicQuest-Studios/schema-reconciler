@@ -443,17 +443,21 @@ func missingColumn(id model.ObjectId, want model.SchemaObject,
 		return []model.PlannedChange{pc(0, id, model.ChangeCreate, safety, statements,
 			defOf(want), reason, false, hazard)}
 	}
+	hazard := lockExclusive
+	if _, ok := want.Attributes[AttrAddRewrites]; ok {
+		hazard = rewrites
+	}
 	if want.Attributes[AttrNotnull] != "true" {
-		return add(model.SafetyAdditive, "missing nullable column "+id.Name, lockExclusive), nil
+		return add(model.SafetyAdditive, "missing nullable column "+id.Name, hazard), nil
 	}
 	defexpr, hasDefault := want.Attributes[AttrDefault]
 	if hasDefault && IsConstantDefault(defexpr) {
 		return add(model.SafetyAdditive, "missing NOT NULL column "+id.Name+
-			" with a constant default", lockExclusive), nil
+			" with a constant default", hazard), nil
 	}
 	if hasDefault && IsTransactionTimeDefault(defexpr) {
 		return add(model.SafetyAdditive, "missing NOT NULL column "+id.Name+
-			" with a transaction-time default", lockExclusive), nil
+			" with a transaction-time default", hazard), nil
 	}
 	// PostgreSQL fills the rows or, with nothing to fill them with, refuses a
 	// table that has any; either way the stored data survives

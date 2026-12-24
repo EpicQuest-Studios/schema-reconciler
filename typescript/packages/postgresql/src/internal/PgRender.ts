@@ -287,12 +287,13 @@ function missingColumn(id: ObjectId, want: SchemaObject,
         statements.unshift(bindObj(seq, PgCatalog.CREATE_SQL, ns));
         statements.push(bindObj(seq, PgCatalog.OWNED_SQL, ns));
     }
+    const hazard = want.attributes.has(PgCatalog.ADD_REWRITES) ? REWRITES : LOCK_EXCLUSIVE;
     const notnull = want.attributes.get(PgCatalog.NOTNULL) === "true";
     if (!notnull) {
         return [new PlannedChange(0, id, ChangeAction.CREATE,
                 ChangeSafety.ADDITIVE, statements,
                 want.definition, "missing nullable column " + id.name,
-                false, LOCK_EXCLUSIVE)];
+                false, hazard)];
     }
     const defexpr = want.attributes.get(PgCatalog.DEFAULT);
     if (defexpr !== undefined && PgIdentifiers.isConstantDefault(defexpr)) {
@@ -300,13 +301,13 @@ function missingColumn(id: ObjectId, want: SchemaObject,
                 ChangeSafety.ADDITIVE, statements,
                 want.definition,
                 "missing NOT NULL column " + id.name + " with a constant default",
-                false, LOCK_EXCLUSIVE)];
+                false, hazard)];
     }
     if (defexpr !== undefined && PgIdentifiers.isTransactionTimeDefault(defexpr)) {
         return [new PlannedChange(0, id, ChangeAction.CREATE,
                 ChangeSafety.ADDITIVE, statements, want.definition,
                 "missing NOT NULL column " + id.name + " with a transaction-time default",
-                false, LOCK_EXCLUSIVE)];
+                false, hazard)];
     }
     // PostgreSQL fills the rows or, with nothing to fill them with, refuses a
     // table that has any; either way the stored data survives
