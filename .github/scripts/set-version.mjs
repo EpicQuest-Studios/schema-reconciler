@@ -54,6 +54,7 @@ for (const lang of ["java", "typescript", "go"]) {
         (line) => line.replace(oldText, next)));
     edit(`${lang}/README.md`, (s) => s.replace(oldText, next)); // install commands
 }
+edit("README.md", (s) => s.replace(oldText, next)); // quick start
 if (next !== old) {
     const versionLine = `| **Version** | ${old},`;
     if (!read("SPEC.md").includes(versionLine)) throw new Error(`SPEC.md: "${versionLine}" not found`);

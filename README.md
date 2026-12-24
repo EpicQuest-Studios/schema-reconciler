@@ -6,6 +6,207 @@ Declarative, data-safe schema reconciliation for relational databases. Brings a 
 
 Inspired by the Kubernetes model: a manifest is the single source of truth and a reconciler drives actual state toward it. Here the manifest is `schema.sql` and the state is the database catalog — reconciled on demand, at startup or deploy time.
 
+## Quick start
+
+This example uses TypeScript and SQLite, so you need nothing but Node 22.18 or later. For [Java](#java-and-postgresql) and [Go](#go-and-sqlite), see below.
+
+**1. Install.** The packages are served from this repository's GitHub Pages site, not from npmjs:
+
+```bash
+mkdir quickstart && cd quickstart
+npm init -y
+echo "@epicquest-studios:registry=https://epicquest-studios.github.io/schema-reconciler/npm" > .npmrc
+npm install @epicquest-studios/schema-reconciler-core @epicquest-studios/schema-reconciler-sqlite
+```
+
+**2. Describe the schema you want** in `schema.sql`:
+
+```sql
+CREATE TABLE customers (
+    id    INTEGER PRIMARY KEY,
+    email TEXT NOT NULL
+);
+```
+
+**3. Plan and apply it** with `migrate.mjs`:
+
+```js
+import { DesiredState, ReconcilePolicy, SchemaReconciler } from "@epicquest-studios/schema-reconciler-core";
+import { SqliteDataSource, SqliteDialect } from "@epicquest-studios/schema-reconciler-sqlite";
+
+const reconciler = SchemaReconciler.builder()
+        .dataSource(new SqliteDataSource("app.db"))
+        .namespace("main")
+        .dialect(new SqliteDialect())
+        .desiredState(DesiredState.ofPath("schema.sql"))
+        .policy(ReconcilePolicy.defaults().withPrune(true))
+        .build();
+
+const plan = await reconciler.plan();
+console.log(plan.toSql());
+
+const report = await reconciler.apply(plan);
+console.log(report.outcome);
+```
+
+```bash
+node migrate.mjs
+```
+
+The first run creates the table and prints `RECONCILED`. Run it again and it prints `UP_TO_DATE`.
+
+**4. Change the schema.** Edit the same file, there is no migration to write:
+
+```sql
+CREATE TABLE customers (
+    id    INTEGER PRIMARY KEY,
+    email TEXT NOT NULL,
+    name  TEXT
+);
+CREATE UNIQUE INDEX customers_email ON customers (email);
+```
+
+The next run plans and applies only the difference:
+
+```sql
+-- [1] CREATE COLUMN customers.name (ADDITIVE); hazard: lock ACCESS_EXCLUSIVE
+-- missing nullable column name
+ALTER TABLE "main"."customers" ADD COLUMN name TEXT;
+
+-- [2] CREATE INDEX customers.customers_email (ADDITIVE)
+-- missing INDEX customers.customers_email
+CREATE UNIQUE INDEX "main".customers_email ON customers (email);
+```
+
+**5. Try to lose data.** Remove the `name` line again (and the comma before it). The run now stops before it changes anything:
+
+```text
+PolicyViolationException: namespace 'main': plan contains changes or unsupported differences mapped to FAIL: DROP COLUMN customers.name (approval code 9e61dcea4e79014fac6b0149baf83410)
+```
+
+If you do want to drop the column, approve exactly that change with its code:
+
+```js
+.policy(ReconcilePolicy.defaults().withPrune(true)
+        .withApprovedChange("9e61dcea4e79014fac6b0149baf83410"))
+```
+
+`withPrune(true)` lets the run drop what the script no longer mentions. It drops tables and columns only with your approval, but indexes, views and triggers without asking, because they hold no rows of their own. Leave it out when the database also holds objects that the script does not know.
+
+**Renaming** needs a hint, because a new name otherwise looks like one column dropped and another added. Put it in `schema.sql` next to the new definition, and the rows keep their values:
+
+```sql
+-- @reconciler rename COLUMN customers.email -> address
+```
+
+To use PostgreSQL from TypeScript, you also need a small [adapter for the `pg` driver](typescript/packages/postgresql/README.md).
+
+### Java and PostgreSQL
+
+Java 21 or later. Add the repository, the dialect and the PostgreSQL driver to `pom.xml`:
+
+```xml
+<repositories>
+    <repository>
+        <id>epicquest-github</id>
+        <url>https://epicquest-studios.github.io/schema-reconciler/maven</url>
+    </repository>
+</repositories>
+
+<dependencies>
+    <dependency>
+        <groupId>studio.epicquest.schema</groupId>
+        <artifactId>schema-reconciler-postgresql</artifactId>
+        <version>0.14.1</version>
+    </dependency>
+    <dependency>
+        <groupId>org.postgresql</groupId>
+        <artifactId>postgresql</artifactId>
+        <version>42.7.13</version>
+    </dependency>
+</dependencies>
+```
+
+The PostgreSQL schema named by `namespace` must exist already. In `public`, the run also logs a warning about the grants that PostgreSQL puts there; it leaves them unchanged.
+
+```java
+import java.nio.file.Path;
+import org.postgresql.ds.PGSimpleDataSource;
+import studio.epicquest.schema.reconciler.DesiredState;
+import studio.epicquest.schema.reconciler.SchemaReconciler;
+
+public class Migrate {
+    public static void main(String[] args) {
+        var dataSource = new PGSimpleDataSource();
+        dataSource.setUrl("jdbc:postgresql://localhost:5432/postgres");
+        dataSource.setUser("postgres");
+        dataSource.setPassword("secret");
+
+        var reconciler = SchemaReconciler.builder()
+                .dataSource(dataSource)
+                .namespace("public")
+                .desiredState(DesiredState.ofPath(Path.of("schema.sql")))
+                .build();
+
+        System.out.println(reconciler.reconcile().outcome());
+    }
+}
+```
+
+### Go and SQLite
+
+Go 1.26 or later. `GOPRIVATE` makes Go fetch the module straight from GitHub:
+
+```bash
+go mod init quickstart
+export GOPRIVATE='github.com/EpicQuest-Studios/*'
+go get github.com/EpicQuest-Studios/schema-reconciler/go@latest modernc.org/sqlite@latest
+```
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+
+	core "github.com/EpicQuest-Studios/schema-reconciler/go/core"
+	"github.com/EpicQuest-Studios/schema-reconciler/go/sqlite"
+	_ "modernc.org/sqlite"
+)
+
+func main() {
+	db, err := sql.Open("sqlite", "file:app.db")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	desired, err := core.DesiredStateOfPath("schema.sql")
+	if err != nil {
+		log.Fatal(err)
+	}
+	reconciler, err := core.NewBuilder().
+		DataSource(sqlite.NewDB(db)).
+		Namespace("main").
+		Dialect(sqlite.New()).
+		DesiredState(desired).
+		Build()
+	if err != nil {
+		log.Fatal(err)
+	}
+	report, err := reconciler.Reconcile(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(report.Outcome)
+}
+```
+
+**Next:** the [Java](java/README.md#usage), [TypeScript](typescript/README.md#usage) and [Go](go/README.md#usage) guides show how to save a plan for review, prove it on a copy, and create the script from an existing database.
+
 ## The problem
 
 A long-lived service typically owns a relational schema that must evolve with the code. Common approaches leave a gap:
